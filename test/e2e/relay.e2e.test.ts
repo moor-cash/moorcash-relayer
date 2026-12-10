@@ -141,7 +141,9 @@ function scannerFor(keys: ShieldedKeys): Promise<Scanner> {
   });
 }
 
-/** What the app does: active relayers from the registry, the URL each registered, and the fees it publishes. */
+/**
+ * What the app does: active relayers from the registry, the URL and stake each registered, and the fees it publishes.
+ */
 async function relayersFromRegistry(): Promise<RelayerListing[]> {
   const active = await client.readContract({
     address: registry,
@@ -151,7 +153,7 @@ async function relayersFromRegistry(): Promise<RelayerListing[]> {
   });
   return Promise.all(
     active.map(async (address) => {
-      const { url } = await client.readContract({
+      const { url, staked } = await client.readContract({
         address: registry,
         abi: relayerRegistryAbi,
         functionName: 'relayerInfo',
@@ -168,7 +170,7 @@ async function relayersFromRegistry(): Promise<RelayerListing[]> {
           Object.fromEntries(Object.entries(fees).map(([token, fee]) => [token, BigInt(fee)])),
         ]),
       );
-      return { address, url, feeByChain };
+      return { address, url, stake: staked, feeByChain };
     }),
   );
 }
@@ -318,6 +320,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     // Only the real relayer this time, the way the app lists it from the registry.
     const listed = await relayersFromRegistry();
     expect(listed.map((r) => r.address)).toEqual([hotWallet, wallets[6]!.account.address]);
+    expect(listed.map((r) => r.stake)).toEqual([MIN_STAKE, MIN_STAKE]);
     const real = listed.filter((r) => r.address === hotWallet);
 
     const bobAddress = encodeAddress(newPaymentAddress(bob));
@@ -380,8 +383,8 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     expect(log.toLowerCase()).not.toContain(aliceWallet.account.address.slice(2).toLowerCase());
 
     // Failover 1: a relayer at the same fee answers 500; the same proof goes to the next one, without asking the user.
-    // Both are in the price band, so the random pick is pinned (index 0 keeps the listed order) to try the broken one
-    // first.
+    // Both are in the price band with equal stakes, so the stake-weighted draw is a point below their total stake;
+    // it is pinned to 0, which lands on the first listed (the broken one).
     broken!.mode = 'error';
     broken!.fee = RELAYER_FEE;
     const fallback = await relayersFromRegistry();
@@ -390,6 +393,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
       fallback.find((r) => r.address === hotWallet)!,
     ];
     const prepared: bigint[] = [];
+    const drawBounds: bigint[] = [];
     const asked: FeeIncrease[] = [];
     const confirmFeeIncrease = (increase: FeeIncrease) => {
       asked.push(increase);
@@ -398,7 +402,10 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     const first = await new RelayClient({
       ...onChain,
       relayers: sameFee,
-      randomIndex: () => 0,
+      randomBelow: (bound) => {
+        drawBounds.push(bound);
+        return 0n;
+      },
       confirmFeeIncrease,
     }).submit({
       prepare: (relay) => {
@@ -408,6 +415,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
       release: (tx) => alicePool.release(tx),
     });
     expect(prepared).toEqual([RELAYER_FEE]);
+    expect(drawBounds).toEqual([2n * MIN_STAKE]);
     expect(asked).toEqual([]);
     expect(broken!.posts).toBe(1);
     expect(first.relayer.address).toBe(hotWallet);
@@ -417,7 +425,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     await aliceScanner.sync();
 
     // Failover 2: the broken relayer now quotes less. The real relayer's fee is 1.5 times that, outside the 1.2x
-    // band, so the broken one is the only band member and goes first, whatever the random draw. It never answers;
+    // band, so the broken one is the only band member and goes first, whatever the draw and the stakes. It never answers;
     // after the timeout the user is asked to accept the higher fee, and the transaction is proved again with it.
     broken!.mode = 'silent';
     broken!.fee = CHEAP_FEE;
