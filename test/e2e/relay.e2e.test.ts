@@ -2,7 +2,8 @@
  * UNSAFE TEST KEYS. A private send relayed end to end on a local Anvil chain: Pool, mock USDC, the UNSAFE verifier, a
  * mock stake token and RelayerRegistry; this relayer service in its own process with Anvil account 5 as its hot wallet,
  * registered and staked with the operator CLI; Alice's wallet built with @moor/shielded and sent through the relayer
- * with RelayClient. Then two failovers against a broken relayer. Run with `pnpm test:e2e`.
+ * with RelayClient. Then two failovers against a broken relayer, the second one at a higher fee the user confirms,
+ * and a declined fee increase. Run with `pnpm test:e2e`.
  */
 import { createServer } from 'node:http';
 import type { Server } from 'node:http';
@@ -29,6 +30,7 @@ import {
   walletSubmitter,
 } from '@moor/shielded';
 import type {
+  FeeIncrease,
   PoolContext,
   Prover,
   RelayProgress,
@@ -86,7 +88,8 @@ const mintAbi = [
 
 let anvil: Process;
 let relayerProcess: Process | undefined;
-let broken: { server: Server; url: string; mode: 'error' | 'silent'; posts: number } | undefined;
+let broken:
+  { server: Server; url: string; mode: 'error' | 'silent'; fee: bigint; posts: number } | undefined;
 let client: PublicClient;
 let wallets: Wallet[];
 let pool: PoolContext;
@@ -170,22 +173,22 @@ async function relayersFromRegistry(): Promise<RelayerListing[]> {
   );
 }
 
-/** A relayer that is listed and staked but answers every relay with HTTP 500, or never answers at all. */
+/** A relayer that is listed and staked, quotes `fee`, and answers every relay with HTTP 500, or never answers at all. */
 async function startBrokenRelayer(): Promise<NonNullable<typeof broken>> {
   const state = {
     server: undefined as unknown as Server,
     url: '',
     mode: 'error' as 'error' | 'silent',
+    fee: RELAYER_FEE,
     posts: 0,
   };
   state.server = createServer((req, res) => {
     if (req.url?.endsWith('/fees')) {
-      const fee = state.mode === 'silent' ? CHEAP_FEE : RELAYER_FEE;
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
         JSON.stringify({
           version: 1,
-          fees: { [foundry.id]: { [NATIVE_FEE_KEY]: fee.toString() } },
+          fees: { [foundry.id]: { [NATIVE_FEE_KEY]: state.fee.toString() } },
         }),
       );
       return;
@@ -376,15 +379,28 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     expect(log).not.toContain(bobAddress);
     expect(log.toLowerCase()).not.toContain(aliceWallet.account.address.slice(2).toLowerCase());
 
-    // Failover 1: a relayer at the same fee, tried first, answers 500; the same proof goes to the next one.
+    // Failover 1: a relayer at the same fee answers 500; the same proof goes to the next one, without asking the user.
+    // Both are in the price band, so the random pick is pinned (index 0 keeps the listed order) to try the broken one
+    // first.
     broken!.mode = 'error';
+    broken!.fee = RELAYER_FEE;
     const fallback = await relayersFromRegistry();
     const sameFee = [
       fallback.find((r) => r.url === broken!.url)!,
       fallback.find((r) => r.address === hotWallet)!,
     ];
     const prepared: bigint[] = [];
-    const first = await new RelayClient({ ...onChain, relayers: sameFee }).submit({
+    const asked: FeeIncrease[] = [];
+    const confirmFeeIncrease = (increase: FeeIncrease) => {
+      asked.push(increase);
+      return Promise.resolve(true);
+    };
+    const first = await new RelayClient({
+      ...onChain,
+      relayers: sameFee,
+      randomIndex: () => 0,
+      confirmFeeIncrease,
+    }).submit({
       prepare: (relay) => {
         prepared.push(relay.relayerFee);
         return alicePool.send({ to: bobAddress, token: usdc, amount: 100n * USDC_UNIT, relay });
@@ -392,6 +408,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
       release: (tx) => alicePool.release(tx),
     });
     expect(prepared).toEqual([RELAYER_FEE]);
+    expect(asked).toEqual([]);
     expect(broken!.posts).toBe(1);
     expect(first.relayer.address).toBe(hotWallet);
     expect((await client.getTransactionReceipt({ hash: first.txHash })).from.toLowerCase()).toBe(
@@ -399,14 +416,17 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     );
     await aliceScanner.sync();
 
-    // Failover 2: the broken relayer now quotes less, so it goes first, and never answers; after the timeout the
-    // transaction is proved again with the next relayer's fee.
+    // Failover 2: the broken relayer now quotes less. The real relayer's fee is 1.5 times that, outside the 1.2x
+    // band, so the broken one is the only band member and goes first, whatever the random draw. It never answers;
+    // after the timeout the user is asked to accept the higher fee, and the transaction is proved again with it.
     broken!.mode = 'silent';
+    broken!.fee = CHEAP_FEE;
     const cheapFirst = await relayersFromRegistry();
     const second = await new RelayClient({
       ...onChain,
       relayers: cheapFirst,
       ackTimeoutMs: 3_000,
+      confirmFeeIncrease,
     }).submit({
       prepare: (relay) => {
         prepared.push(relay.relayerFee);
@@ -418,9 +438,37 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     expect(broken!.posts).toBe(2);
     expect(second.relayer.address).toBe(hotWallet);
     expect(second.tx.fees.relayerFee).toBe(RELAYER_FEE);
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toMatchObject({ previousFee: CHEAP_FEE, newFee: RELAYER_FEE });
+    expect(asked[0]!.relayer.address).toBe(hotWallet);
 
     await bobScanner.sync();
     expect(bobScanner.balance(usdcAsset)).toBe(400n * USDC_UNIT);
+    await aliceScanner.sync();
+    expect(aliceScanner.balance(usdcAsset)).toBe(600n * USDC_UNIT);
+
+    // A declined increase: the cheap relayer answers 500, the user refuses the real relayer's higher fee, and nothing
+    // reaches it. The notes are freed, since no relayer holds the transaction.
+    broken!.mode = 'error';
+    const declinedNonce = await client.getTransactionCount({ address: hotWallet });
+    const declinedReleases: bigint[] = [];
+    await expect(
+      new RelayClient({
+        ...onChain,
+        relayers: await relayersFromRegistry(),
+        confirmFeeIncrease: () => Promise.resolve(false),
+      }).submit({
+        prepare: (relay) =>
+          alicePool.send({ to: bobAddress, token: usdc, amount: 5n * USDC_UNIT, relay }),
+        release: (tx) => {
+          declinedReleases.push(tx.fees.relayerFee);
+          alicePool.release(tx);
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'fee_increase_declined' });
+    expect(declinedReleases).toEqual([CHEAP_FEE]);
+    expect(broken!.posts).toBe(3);
+    expect(await client.getTransactionCount({ address: hotWallet })).toBe(declinedNonce);
     await aliceScanner.sync();
     expect(aliceScanner.balance(usdcAsset)).toBe(600n * USDC_UNIT);
 

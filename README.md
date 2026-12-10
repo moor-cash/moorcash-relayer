@@ -16,11 +16,11 @@ independent review that must happen before real funds.
 wallet (@moor/shielded RelayClient)                  relayer (this repo)                   chain
   reads RelayerRegistry: active relayers + URLs
   GET {url}/fees  ─────────────────────────────────▶  fee per chain, native coin
-  proves with relayerFee = cheapest quote
+  picks at random among fees <= 1.2x cheapest, proves with that fee
   POST {url}/v1/relay  ────────────────────────────▶  validate, eth_call, send  ──────────▶  Pool.transact
   GET {url}/v1/status/:id  ◀───────────────────────  pending / submitted / confirmed / failed
   checks Pool.isSpent on its own RPC before believing "confirmed"
-  on timeout or error: next relayer (re-proves if its fee differs)
+  on timeout or error: next relayer (re-proves if its fee differs; a higher fee needs the user's OK)
 ```
 
 The HTTP contract is [docs/api.md](docs/api.md).
@@ -126,7 +126,7 @@ the cost of being listed (see `RelayerRegistry.sol`).
 The relayer uses `@moor/contracts` (Pool and RelayerRegistry ABIs) at run time, pinned to a moor-core commit:
 
 ```json
-"@moor/contracts": "github:moorcash/moor-core#641516221d636fa5c922bb907de83e31ae6f1c8c&path:packages/contracts"
+"@moor/contracts": "github:moorcash/moor-core#f27b3915eeb3b808708314c6aded3fd61ad2842e&path:packages/contracts"
 ```
 
 To move to a newer moor-core, change the commit in that line and run `pnpm install`. For local development against
@@ -155,5 +155,6 @@ and USDC herself, then sends 250 USDC to Bob through the relayer with `RelayClie
 sender is the relayer's hot wallet, that the hot wallet gained exactly `relayerFee` minus the gas it paid, that the
 native vault accrued exactly `feeLaneMoorFee`, and that Bob's scanner finds the note. Then two failovers: the broken
 relayer at the same fee answers 500 and the same proof goes to the real one; the broken relayer quotes less and never
-answers, and after the timeout the send is proved again with the real relayer's fee. Every process is stopped at the
-end.
+answers, and after the timeout the user is asked to accept the real relayer's higher fee (the test's callback says
+yes) and the send is proved again with it; then a declined increase stops the send with `fee_increase_declined`,
+frees the notes and sends nothing to the real relayer. Every process is stopped at the end.

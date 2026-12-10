@@ -216,8 +216,12 @@ transaction that is wrong in itself. The last column says what the code means fo
 
 ## Failover (what wallets do)
 
-A wallet sends a transaction to **one relayer at a time**, the cheapest active relayer that quotes the chain's native
-coin first. Before the first relayer sees it, the wallet runs the transaction with `eth_call` on its own RPC; a revert
+A wallet sends a transaction to **one relayer at a time**, among the active relayers that quote the chain's native
+coin. Per transaction it picks one uniformly at random among those whose fee is at most 1.2 times the cheapest quote
+(`fee <= floor(cheapest * 12 / 10)` in wei), which reduces how many transactions any one relayer sees (not measured);
+failover tries the rest of that band in random order, then the relayers above it from the lowest fee up (MOOR
+ADR-0028). When the next relayer charges more than the fee the user accepted, the wallet shows the new fee and goes on
+only if the user confirms; an equal or lower fee goes ahead without asking. Before the first relayer sees it, the wallet runs the transaction with `eth_call` on its own RPC; a revert
 there ends the attempt. After that, it moves to the next relayer when the POST is not answered within about 8 s, is
 answered with any error, the job ends `failed`, or the transaction does not show up on chain in time.
 
