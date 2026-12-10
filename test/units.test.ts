@@ -1,0 +1,140 @@
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { describe, expect, it } from 'vitest';
+
+import { ConfigError, loadConfig } from '../src/config';
+import { createLogger } from '../src/log';
+import { RateLimiter } from '../src/rate-limit';
+import { ValidationError, parseRelayRequest } from '../src/validate';
+import { POOL, relayBody } from './helpers';
+
+// A throwaway key for parsing tests (keccak of a label would do as well); it never signs anything.
+const KEY = `0x${'42'.repeat(32)}`;
+
+const baseEnv = () => ({
+  RELAYER_CHAINS: '31337',
+  RELAYER_31337_RPC_URL: 'http://127.0.0.1:8545',
+  RELAYER_31337_POOLS: POOL.toLowerCase(),
+  RELAYER_31337_FEE: '3000000000000000',
+  RELAYER_31337_MAX_GAS_PRICE: '50000000000',
+  RELAYER_PRIVATE_KEY: KEY,
+});
+
+describe('loadConfig', () => {
+  it('reads chains, pools, fees and defaults', () => {
+    const env: Record<string, string | undefined> = baseEnv();
+    const config = loadConfig(env);
+    expect(config.chains.get(31337)).toEqual({
+      chainId: 31337,
+      rpcUrl: 'http://127.0.0.1:8545',
+      pools: [POOL],
+      fee: 3_000_000_000_000_000n,
+      maxGasPrice: 50_000_000_000n,
+      minBalance: 0n,
+    });
+    expect(config).toMatchObject({
+      host: '127.0.0.1',
+      port: 8080,
+      relayRateLimit: 6,
+      trustProxyHops: 0,
+    });
+    expect(config.privateKey).toBe(KEY);
+    expect(env.RELAYER_PRIVATE_KEY).toBeUndefined();
+  });
+
+  it('reads the key from a file', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'relayer-'));
+    writeFileSync(join(dir, 'key'), `${KEY.slice(2)}\n`);
+    const { RELAYER_PRIVATE_KEY: _, ...env } = baseEnv();
+    expect(loadConfig({ ...env, RELAYER_PRIVATE_KEY_FILE: join(dir, 'key') }).privateKey).toBe(KEY);
+  });
+
+  it.each([
+    ['no chains', { RELAYER_CHAINS: '' }],
+    ['a bad pool', { RELAYER_31337_POOLS: '0x1234' }],
+    ['a fee with decimals', { RELAYER_31337_FEE: '0.003' }],
+    ['a short key', { RELAYER_PRIVATE_KEY: '0x1234' }],
+    ['both key sources', { RELAYER_PRIVATE_KEY_FILE: '/nonexistent' }],
+    ['a bad port', { RELAYER_PORT: '70000' }],
+  ])('refuses %s without echoing the key', (_name, change) => {
+    const env = { ...baseEnv(), ...change };
+    try {
+      loadConfig(env);
+      expect.unreachable();
+    } catch (error) {
+      expect(error).toBeInstanceOf(ConfigError);
+      expect((error as Error).message).not.toContain('42424242');
+    }
+  });
+});
+
+describe('parseRelayRequest', () => {
+  it('turns decimal strings into bigints and lowercases bytes', () => {
+    const body = relayBody({ extAmount: '-5', recipient: POOL.toLowerCase() });
+    const request = parseRelayRequest(body);
+    expect(request.extData.extAmount).toBe(-5n);
+    expect(request.extData.recipient).toBe(POOL);
+    expect(request.transaction.nullifiers).toEqual([11n, 12n, 13n]);
+  });
+
+  it.each([
+    ['a number instead of a string', { relayerFee: 5 }],
+    ['a leading zero', { relayerFee: '05' }],
+    ['a negative unsigned value', { refund: '-1' }],
+    ['a value past uint256', { deadline: (1n << 256n).toString() }],
+    ['a bad address', { token: '0x12' }],
+    ['two hashes', { ciphertextHashes: ['0x' + '00'.repeat(32), '0x' + '00'.repeat(32)] }],
+  ])('refuses %s', (_name, overrides) => {
+    expect(() => parseRelayRequest(relayBody(overrides))).toThrow(ValidationError);
+  });
+
+  it('refuses odd-length hex, oversized ciphertexts and a fractional chain id', () => {
+    const body = relayBody();
+    expect(() => parseRelayRequest({ ...body, ciphertexts: ['0x1', '0x22', '0x33'] })).toThrow(
+      ValidationError,
+    );
+    expect(() =>
+      parseRelayRequest({ ...body, ciphertexts: ['0x' + '00'.repeat(1025), '0x22', '0x33'] }),
+    ).toThrow(ValidationError);
+    expect(() => parseRelayRequest({ ...body, chainId: 1.5 })).toThrow(ValidationError);
+    expect(() => parseRelayRequest([])).toThrow(ValidationError);
+  });
+});
+
+describe('RateLimiter', () => {
+  it('counts per client within a window and starts over in the next', () => {
+    let now = 0;
+    const limiter = new RateLimiter(2, 60_000, () => now);
+    expect(limiter.take('a')).toBe(0);
+    expect(limiter.take('a')).toBe(0);
+    expect(limiter.take('a')).toBe(60);
+    expect(limiter.take('b')).toBe(0);
+    expect(limiter.size).toBe(2);
+    now = 60_000;
+    expect(limiter.take('a')).toBe(0);
+    expect(limiter.size).toBe(1);
+  });
+});
+
+describe('createLogger', () => {
+  it('drops fields that could carry addresses, bodies or keys', () => {
+    const lines: string[] = [];
+    const log = createLogger('info', (l) => lines.push(l));
+    log.info('x', {
+      id: 'j',
+      ip: '1.2.3.4',
+      remoteAddress: '1.2.3.4',
+      body: '{}',
+      privateKey: KEY,
+      relayer: '0xabc',
+      fee: 5n,
+    });
+    log.debug('hidden');
+    expect(lines).toHaveLength(1);
+    const entry = JSON.parse(lines[0]!) as Record<string, unknown>;
+    expect(entry).toMatchObject({ level: 'info', msg: 'x', id: 'j', relayer: '0xabc', fee: '5' });
+    expect(Object.keys(entry).sort()).toEqual(['fee', 'id', 'level', 'msg', 'relayer', 'time']);
+  });
+});

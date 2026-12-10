@@ -1,0 +1,382 @@
+import { request as httpRequest } from 'node:http';
+import type { Server } from 'node:http';
+
+import { decodeFunctionData } from 'viem';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { poolAbi } from '@moor/contracts';
+
+import { createLogger } from '../src/log';
+import { NATIVE_FEE_KEY, Relayer } from '../src/relayer';
+import type { ChainRuntime } from '../src/relayer';
+import { createRelayServer } from '../src/server';
+import { parseRelayRequest } from '../src/validate';
+import { CHAIN_ID, FEE, FakeChain, GWEI, POOL, RELAYER, chainConfig, relayBody } from './helpers';
+
+let server: Server | undefined;
+let logs: string[] = [];
+
+afterEach(async () => {
+  if (server) {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server!.close(() => resolve()));
+  }
+  server = undefined;
+  logs = [];
+});
+
+async function start(chain = new FakeChain(), limits = { relay: 100, read: 100 }) {
+  const log = createLogger('debug', (line) => logs.push(line));
+  const chains = new Map<number, ChainRuntime>([
+    [CHAIN_ID, { config: chainConfig, backend: chain }],
+  ]);
+  const relayer = new Relayer({ chains, minDeadlineSeconds: 60, confirmations: 1, log });
+  server = createRelayServer({
+    relayer,
+    chains,
+    relayRateLimit: limits.relay,
+    readRateLimit: limits.read,
+    trustProxyHops: 0,
+    log,
+  });
+  await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (typeof address !== 'object' || !address) throw new Error('no port');
+  const base = `http://127.0.0.1:${address.port}`;
+  const post = (body: unknown, headers: Record<string, string> = {}) =>
+    fetch(`${base}/v1/relay`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: typeof body === 'string' ? body : JSON.stringify(body),
+    });
+  return { base, chain, post };
+}
+
+async function errorOf(response: Response) {
+  const json = (await response.json()) as {
+    error: { code: string; reason?: string; requiredFee?: string };
+  };
+  return { status: response.status, ...json.error };
+}
+
+describe('GET /fees and /health', () => {
+  it('serves the fee document the app reads, with CORS', async () => {
+    const { base } = await start();
+    const response = await fetch(`${base}/fees`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('access-control-allow-origin')).toBe('*');
+    expect(await response.json()).toEqual({
+      version: 1,
+      fees: { [String(CHAIN_ID)]: { [NATIVE_FEE_KEY]: FEE.toString() } },
+    });
+  });
+
+  it('reports readiness without balances', async () => {
+    const { base, chain } = await start();
+    chain.feeQuote = { ...chain.feeQuote, gasPrice: 100n * GWEI };
+    const body = (await (await fetch(`${base}/health`)).json()) as Record<string, unknown>;
+    expect(body).toEqual({
+      status: 'degraded',
+      api: 'v1',
+      relayer: RELAYER,
+      chains: [{ chainId: CHAIN_ID, pools: [POOL], fee: FEE.toString(), ready: false }],
+    });
+  });
+
+  it('answers a CORS preflight', async () => {
+    const { base } = await start();
+    const response = await fetch(`${base}/v1/relay`, { method: 'OPTIONS' });
+    expect(response.status).toBe(204);
+    expect(response.headers.get('access-control-allow-methods')).toContain('POST');
+    expect(response.headers.get('access-control-allow-headers')).toBe('content-type');
+  });
+});
+
+describe('POST /v1/relay', () => {
+  it('simulates, sends from the hot wallet and tracks the job to confirmed', async () => {
+    const { base, chain, post } = await start();
+    const response = await post(relayBody());
+    expect(response.status).toBe(200);
+    const { id, txHash } = (await response.json()) as { id: string; txHash: string };
+    expect(id).toMatch(/^[0-9a-f]{32}$/);
+    expect(chain.sent).toHaveLength(1);
+    const sent = chain.sent[0]!;
+    expect(sent.call.to).toBe(POOL);
+    expect(sent.gas).toBe(720_000n);
+    expect(sent.maxFeePerGas).toBe(4n * GWEI);
+    const { functionName, args } = decodeFunctionData({ abi: poolAbi, data: sent.call.data });
+    if (functionName !== 'transact') throw new Error('not a transact call');
+    expect(args[1].relayerFee).toBe(FEE);
+    expect(args[0].nullifiers).toEqual([11n, 12n, 13n]);
+    // The simulation runs at the gas price the transaction pays, not at zero.
+    expect(chain.simulatedWith).toEqual([
+      { maxFeePerGas: 4n * GWEI, maxPriorityFeePerGas: GWEI },
+      { maxFeePerGas: 4n * GWEI, maxPriorityFeePerGas: GWEI },
+    ]);
+
+    const status = async () =>
+      (await (await fetch(`${base}/v1/status/${id}`)).json()) as Record<string, unknown>;
+    expect(await status()).toEqual({ id, status: 'submitted', txHash });
+    chain.mine();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await status()).toEqual({ id, status: 'confirmed', txHash, blockNumber: '7' });
+
+    const text = logs.join('\n');
+    expect(text).not.toContain('127.0.0.1');
+    expect(text).not.toContain('ab'.repeat(64));
+  });
+
+  it('returns the same job for the same transaction and refuses another spending the same notes', async () => {
+    const { chain, post } = await start();
+    const first = (await (await post(relayBody())).json()) as { id: string };
+    const again = (await (await post(relayBody())).json()) as { id: string };
+    expect(again.id).toBe(first.id);
+    const conflicting = await post(relayBody({ refund: '0', relayerFee: (FEE + 1n).toString() }));
+    expect(await errorOf(conflicting)).toMatchObject({ status: 409, code: 'conflict' });
+    expect(chain.sent).toHaveLength(1);
+  });
+
+  it.each([
+    ['a deposit', { extAmount: '5' }, 400, 'unsupported_transaction'],
+    ['a relayer other than zero', { relayer: RELAYER }, 400, 'relayer_must_be_zero'],
+    ['a fee below the quote', { relayerFee: (FEE - 1n).toString() }, 400, 'fee_too_low'],
+    ['a deadline too close', { deadline: '1900000030' }, 400, 'deadline_too_soon'],
+    [
+      'a ciphertext hash that does not match',
+      {
+        ciphertextHashes: ['0x' + '00'.repeat(32), '0x' + '00'.repeat(32), '0x' + '00'.repeat(32)],
+      },
+      400,
+      'ciphertext_mismatch',
+    ],
+  ])('refuses %s', async (_name, overrides, status, code) => {
+    const { chain, post } = await start();
+    expect(await errorOf(await post(relayBody(overrides)))).toMatchObject({ status, code });
+    expect(chain.sent).toHaveLength(0);
+  });
+
+  it('reports the fee it needs', async () => {
+    const { post } = await start();
+    const error = await errorOf(await post(relayBody({ relayerFee: '1' })));
+    expect(error.requiredFee).toBe(FEE.toString());
+  });
+
+  it('refuses an unknown chain or pool', async () => {
+    const { post } = await start();
+    expect(await errorOf(await post({ ...relayBody(), chainId: 1 }))).toMatchObject({
+      code: 'unsupported_chain',
+    });
+    expect(
+      await errorOf(
+        await post({ ...relayBody(), pool: '0x00000000000000000000000000000000000000bb' }),
+      ),
+    ).toMatchObject({ code: 'unsupported_pool' });
+  });
+
+  it('passes on the revert the simulation found and sends nothing', async () => {
+    const chain = new FakeChain();
+    chain.revert = 'NullifierAlreadySpent';
+    const { post } = await start(chain);
+    expect(await errorOf(await post(relayBody()))).toEqual({
+      status: 422,
+      code: 'simulation_failed',
+      message: 'the pool would revert with NullifierAlreadySpent',
+      reason: 'NullifierAlreadySpent',
+    });
+    expect(chain.sent).toHaveLength(0);
+  });
+
+  it('refuses while gas is above its limit, below cost, or the hot wallet is short', async () => {
+    const chain = new FakeChain();
+    const { post } = await start(chain);
+    chain.feeQuote = {
+      gasPrice: 60n * GWEI,
+      maxFeePerGas: 120n * GWEI,
+      maxPriorityFeePerGas: GWEI,
+    };
+    expect(await errorOf(await post(relayBody()))).toMatchObject({
+      status: 503,
+      code: 'gas_price_too_high',
+    });
+    chain.feeQuote = { gasPrice: 5n * GWEI, maxFeePerGas: 10n * GWEI, maxPriorityFeePerGas: GWEI };
+    expect(await errorOf(await post(relayBody()))).toMatchObject({
+      status: 400,
+      code: 'fee_too_low',
+    });
+    // Priced at the most the transaction may pay per gas, not at today's price.
+    chain.feeQuote = { gasPrice: 2n * GWEI, maxFeePerGas: 5n * GWEI, maxPriorityFeePerGas: GWEI };
+    expect(await errorOf(await post(relayBody()))).toMatchObject({
+      status: 400,
+      code: 'fee_too_low',
+      requiredFee: (720_000n * 5n * GWEI).toString(),
+    });
+    chain.feeQuote = { gasPrice: 2n * GWEI, maxFeePerGas: 4n * GWEI, maxPriorityFeePerGas: GWEI };
+    chain.wallet = 1000n;
+    expect(await errorOf(await post(relayBody()))).toMatchObject({
+      status: 503,
+      code: 'insufficient_relayer_balance',
+    });
+    expect(chain.sent).toHaveLength(0);
+  });
+
+  it('caps the fee per gas it offers at its own limit', async () => {
+    const chain = new FakeChain();
+    chain.feeQuote = {
+      gasPrice: 2n * GWEI,
+      maxFeePerGas: 80n * GWEI,
+      maxPriorityFeePerGas: 90n * GWEI,
+    };
+    chain.gas = 40_000n;
+    const { post } = await start(chain);
+    expect((await post(relayBody())).status).toBe(200);
+    expect(chain.sent[0]!.maxFeePerGas).toBe(50n * GWEI);
+  });
+
+  it('refuses native-coin payouts to a contract or delegated account, but relays token payouts', async () => {
+    const chain = new FakeChain();
+    const contract = '0x00000000000000000000000000000000000000c0';
+    const delegated = '0x00000000000000000000000000000000000000d0';
+    chain.codes.set(contract, '0x6000');
+    chain.codes.set(delegated, `0xef0100${'11'.repeat(20)}`);
+    const { post } = await start(chain);
+    const nativeWithdrawal = { extAmount: '-1000', recipient: contract };
+    expect(await errorOf(await post(relayBody(nativeWithdrawal)))).toMatchObject({
+      status: 400,
+      code: 'unsupported_transaction',
+      reason: 'contract_recipient',
+    });
+    const refund = { extAmount: '-1000', refund: '5', recipient: delegated, token: POOL };
+    expect(await errorOf(await post(relayBody(refund, ['31', '32', '33'])))).toMatchObject({
+      code: 'unsupported_transaction',
+      reason: 'contract_recipient',
+    });
+    expect(chain.sent).toHaveLength(0);
+    const tokenWithdrawal = { extAmount: '-1000', recipient: contract, token: POOL };
+    expect((await post(relayBody(tokenWithdrawal, ['41', '42', '43']))).status).toBe(200);
+    expect(chain.sent).toHaveLength(1);
+  });
+
+  it('answers a repeated request that arrives while the first is still pending with the same sent job', async () => {
+    const chain = new FakeChain();
+    const relayer = new Relayer({
+      chains: new Map([[CHAIN_ID, { config: chainConfig, backend: chain }]]),
+      minDeadlineSeconds: 60,
+      confirmations: 1,
+      log: createLogger('error', () => undefined),
+    });
+    const request = parseRelayRequest(relayBody());
+    const [first, second] = await Promise.all([relayer.relay(request), relayer.relay(request)]);
+    expect(second.id).toBe(first.id);
+    expect(second.txHash).toBeDefined();
+    expect(chain.sent).toHaveLength(1);
+  });
+
+  it('drops a request that waited in the queue longer than a wallet waits for an answer', async () => {
+    const chain = new FakeChain();
+    let now = 1_000_000;
+    let unblock: () => void = () => undefined;
+    const blocked = new Promise<void>((resolve) => (unblock = resolve));
+    const timestamp = chain.blockTimestamp.bind(chain);
+    let calls = 0;
+    chain.blockTimestamp = async () => {
+      if (calls++ === 0) await blocked;
+      return timestamp();
+    };
+    const relayer = new Relayer({
+      chains: new Map([[CHAIN_ID, { config: chainConfig, backend: chain }]]),
+      minDeadlineSeconds: 60,
+      confirmations: 1,
+      log: createLogger('error', () => undefined),
+      now: () => now,
+    });
+    const first = relayer.relay(parseRelayRequest(relayBody()));
+    const second = relayer.relay(parseRelayRequest(relayBody({}, ['51', '52', '53'])));
+    // Let the first one start sending (and block) before the clock moves on.
+    await new Promise((r) => setTimeout(r, 0));
+    now += 6_000;
+    unblock();
+    const [sent, dropped] = await Promise.allSettled([first, second]);
+    expect(sent).toMatchObject({ status: 'fulfilled', value: { status: 'submitted' } });
+    expect(dropped).toMatchObject({ status: 'rejected', reason: { code: 'unavailable' } });
+    expect(chain.sent).toHaveLength(1);
+  });
+
+  it('marks a reverted transaction failed', async () => {
+    const chain = new FakeChain();
+    chain.receipt = { status: 'reverted', blockNumber: 9n, gasUsed: 1n, effectiveGasPrice: 1n };
+    const { base, post } = await start(chain);
+    const { id } = (await (await post(relayBody())).json()) as { id: string };
+    chain.mine();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await (await fetch(`${base}/v1/status/${id}`)).json()).toMatchObject({
+      status: 'failed',
+      code: 'reverted',
+    });
+  });
+
+  it.each([
+    ['malformed JSON', '{', 'bad_request'],
+    ['a missing field', { ...relayBody(), ciphertexts: undefined }, 'bad_request'],
+    ['an extra field', { ...relayBody(), note: 'hi' }, 'bad_request'],
+    [
+      'a short proof',
+      { ...relayBody(), transaction: { ...relayBody().transaction, proof: '0x00' } },
+      'bad_request',
+    ],
+  ])('refuses %s', async (_name, body, code) => {
+    const { post } = await start();
+    expect(await errorOf(await post(body))).toMatchObject({ status: 400, code });
+  });
+
+  it('refuses a body over the size limit and a body that is not JSON', async () => {
+    const { post } = await start();
+    expect(await errorOf(await post('x'.repeat(40_000)))).toMatchObject({
+      status: 413,
+      code: 'payload_too_large',
+    });
+    expect(await errorOf(await post('{}', { 'content-type': 'text/plain' }))).toMatchObject({
+      status: 415,
+      code: 'unsupported_media_type',
+    });
+  });
+
+  it('answers 413 to a streamed body as soon as it passes the limit', async () => {
+    const { base } = await start();
+    const url = new URL(`${base}/v1/relay`);
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        { host: url.hostname, port: url.port, path: url.pathname, method: 'POST' },
+        (res) => resolve(res.statusCode ?? 0),
+      );
+      req.on('error', reject);
+      req.setHeader('content-type', 'application/json');
+      // Chunked, with no content-length, and never ended: only an early answer settles this.
+      req.write('x'.repeat(40_000));
+    });
+    expect(status).toBe(413);
+  });
+
+  it('rate limits relay requests per client', async () => {
+    const { post } = await start(new FakeChain(), { relay: 2, read: 100 });
+    await post(relayBody());
+    await post(relayBody());
+    const third = await post(relayBody());
+    expect(third.status).toBe(429);
+    expect(Number(third.headers.get('retry-after'))).toBeGreaterThan(0);
+  });
+});
+
+describe('GET /v1/status/:id', () => {
+  it('answers 404 for an unknown or malformed id', async () => {
+    const { base } = await start();
+    expect((await fetch(`${base}/v1/status/${'0'.repeat(32)}`)).status).toBe(404);
+    expect((await fetch(`${base}/v1/status/..%2Ffees`)).status).toBe(404);
+  });
+
+  it('refuses other methods', async () => {
+    const { base } = await start();
+    const response = await fetch(`${base}/fees`, { method: 'POST' });
+    expect(response.status).toBe(405);
+    expect(response.headers.get('allow')).toBe('GET, OPTIONS');
+  });
+});

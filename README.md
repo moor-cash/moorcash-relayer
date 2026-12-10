@@ -1,0 +1,159 @@
+# moor-relayer
+
+A reference relayer for the MOOR shielded pool. A wallet proves a private send or a withdrawal and posts it here; the
+relayer checks it, simulates it, and submits `Pool.transact` from its own hot wallet, so the user's 0x address never
+shows up as the sender. The pool pays the relayer a fixed fee in the chain's native coin from the user's fee lane.
+
+MOOR runs no relayer (ADR-0016). This repository is the reference that anyone can run with their own hot wallet and
+list in RelayerRegistry. The repository is private for now.
+
+Experimental. It has run against a local chain with the UNSAFE test verifier only. Nothing here has had the
+independent review that must happen before real funds.
+
+## How it fits
+
+```
+wallet (@moor/shielded RelayClient)                  relayer (this repo)                   chain
+  reads RelayerRegistry: active relayers + URLs
+  GET {url}/fees  ─────────────────────────────────▶  fee per chain, native coin
+  proves with relayerFee = cheapest quote
+  POST {url}/v1/relay  ────────────────────────────▶  validate, eth_call, send  ──────────▶  Pool.transact
+  GET {url}/v1/status/:id  ◀───────────────────────  pending / submitted / confirmed / failed
+  checks Pool.isSpent on its own RPC before believing "confirmed"
+  on timeout or error: next relayer (re-proves if its fee differs)
+```
+
+The HTTP contract is [docs/api.md](docs/api.md).
+
+## Run it
+
+Needs Node 24 and pnpm 11, and a moor-core checkout next to this folder (see "moor-core dependency").
+
+```sh
+pnpm install
+cp .env.example .env          # then edit, or set the variables in your process manager
+set -a; . ./.env; set +a
+pnpm start
+```
+
+It listens on `127.0.0.1:8080` by default. Put it behind a TLS reverse proxy (Caddy, nginx) that serves the public
+`https://` URL you register, and set `RELAYER_TRUST_PROXY_HOPS=1` so the rate limit sees client addresses rather than
+the proxy's. Configure the proxy not to write access logs, or to drop the client address from them.
+
+## Configuration
+
+All configuration is environment variables. Amounts are in wei of the chain's native coin.
+
+| Variable                          | Default              | Meaning                                                                       |
+| --------------------------------- | -------------------- | ----------------------------------------------------------------------------- |
+| `RELAYER_CHAINS`                  | required             | Chain ids served, comma separated                                             |
+| `RELAYER_<chainId>_RPC_URL`       | required             | RPC endpoint (http(s) or ws(s))                                               |
+| `RELAYER_<chainId>_POOLS`         | required             | Pool addresses on that chain, comma separated                                 |
+| `RELAYER_<chainId>_FEE`           | required             | Fixed fee per transaction, published at `/fees`                               |
+| `RELAYER_<chainId>_MAX_GAS_PRICE` | required             | Refuse to submit while gas is above this, and never offer more per gas        |
+| `RELAYER_<chainId>_MIN_BALANCE`   | `0`                  | Keep at least this on the hot wallet after paying a transaction's maximum gas |
+| `RELAYER_PRIVATE_KEY_FILE`        |                      | File holding the hot wallet key (preferred)                                   |
+| `RELAYER_PRIVATE_KEY`             |                      | The key itself; removed from the environment once read                        |
+| `RELAYER_HOST` / `RELAYER_PORT`   | `127.0.0.1` / `8080` | Listen address                                                                |
+| `RELAYER_RATE_LIMIT`              | `6`                  | Relay requests per client per minute                                          |
+| `RELAYER_READ_RATE_LIMIT`         | `120`                | Other requests per client per minute                                          |
+| `RELAYER_TRUST_PROXY_HOPS`        | `0`                  | Reverse proxies in front whose `X-Forwarded-For` entries are trusted          |
+| `RELAYER_MIN_DEADLINE_SECONDS`    | `60`                 | How far ahead a transaction's deadline must be                                |
+| `RELAYER_CONFIRMATIONS`           | `1`                  | Blocks before a job shows `confirmed`                                         |
+| `RELAYER_LOG_LEVEL`               | `info`               | `debug`, `info`, `warn` or `error`                                            |
+
+Pick the fee per chain from the gas a relayed transaction uses: about 1.03 million gas on the local test chain (the
+BLS12-381 pairing check is most of it). The relayer refuses a transaction whose fee would not cover its gas at the
+current price (`fee_too_low` with `requiredFee`), so a fee set too low costs you requests, not money.
+
+## Operator staking
+
+Wallets offer only relayers that are active in RelayerRegistry: registered with a URL and staked at least the
+registry's `minStake` of its stake token. The registry is deployed once and lists relayers for every chain; register
+with the same key the relayer uses, so the listed address is the one that receives the fees on every chain.
+
+```sh
+export REGISTRY_RPC_URL=https://...           # the registry's chain
+export REGISTRY_ADDRESS=0x...                 # RelayerRegistry
+export RELAYER_PRIVATE_KEY_FILE=/run/secrets/moor-relayer-key
+
+pnpm registry status
+pnpm registry register --url https://relay.example --amount <stake in base units>   # approves, then registers
+pnpm registry stake --amount <more>
+pnpm registry set-url --url https://new.example
+pnpm registry request-unstake --amount <units>   # stops counting at once; unlocks after the registry's delay
+pnpm registry cancel-unstake
+pnpm registry withdraw                           # after the delay
+```
+
+The hot wallet then needs a little native coin on the registry's chain for these calls. Stake is never slashed; it is
+the cost of being listed (see `RelayerRegistry.sol`).
+
+## Security notes
+
+- **Hot wallet.** It holds gas money only. It never holds user funds: the pool pays the fee to whoever submits, and the
+  relayer never sends value with a transaction. Refill it from a separate wallet; keep `MIN_BALANCE` and
+  `MAX_GAS_PRICE` at levels you are willing to lose in a bad hour.
+- **Key handling.** Prefer `RELAYER_PRIVATE_KEY_FILE` (a file readable only by the service user, or a mounted
+  secret). The key is never logged and never part of an error message.
+- **What it accepts.** Only `Pool.transact` on the configured pools, only sends and withdrawals (deposits pull money
+  from the sender, so they are refused), only with `extData.relayer == 0` and a fee at or above the quote and above
+  the worst-case gas cost, only after an `eth_call` from the hot wallet at the fee per gas it will pay succeeds. A
+  native-coin withdrawal or any `refund` to an address with code (a contract, or an EIP-7702 delegated account) is
+  refused with `unsupported_transaction` / `contract_recipient`: the pool forwards native coin with a plain call, so
+  such a recipient could pass the simulation and revert once mined, at the relayer's cost, again and again. The user
+  sends those from their own wallet. One transaction at a time per chain, so nonces and the balance check do not
+  race; a request that waited more than 5 s in that queue is dropped, since the wallet has moved on.
+- **Front-running.** `extData.relayer` is zero, so the pool pays the fee to whoever submits first (ADR-0017). On a
+  chain with a public mempool, anyone can copy a pending relay with a higher tip, take the fee, and leave this
+  relayer's transaction to revert with `NullifierAlreadySpent`. The user loses nothing (the payment happens once); the
+  operator pays the reverted gas, capped per transaction by `MAX_GAS_PRICE`. On such chains, point `RELAYER_<chainId>_RPC_URL` at a
+  private transaction RPC or builder endpoint. Rollups whose sequencer keeps a private mempool are less exposed.
+- **Abuse.** A per-client rate limit, a 32 KiB body limit, header and request timeouts, and at most 10,000 jobs in
+  memory. A request that passes validation but fails simulation costs one `eth_call`.
+- **Privacy.** Logs are JSON lines with job ids, chain ids, transaction hashes and error codes; never client
+  addresses, headers or bodies. The rate limiter keeps a salted hash of the client address for one minute and then
+  drops the table and the salt. Jobs live in memory for an hour. See "Privacy" in [docs/api.md](docs/api.md).
+- **Restarts.** Jobs are in memory; a restart forgets them (status 404) while their transactions stay on chain.
+- **Known limits.** There is no fee bumping yet: a transaction that gas outgrows stays in the mempool and holds up the
+  hot wallet's later ones, and it is reported `failed` with `dropped` after 15 minutes even if it lands later. The
+  simulation runs on the latest block at the real gas price, but a transaction can still revert once mined for
+  reasons tied to the block it lands in (timestamp, coinbase, state changed by an earlier transaction); those cannot
+  be ruled out before sending, and their gas is the operator's loss.
+
+## moor-core dependency
+
+The relayer uses `@moor/contracts` (Pool and RelayerRegistry ABIs) at run time, pinned to a moor-core commit:
+
+```json
+"@moor/contracts": "github:moorcash/moor-core#641516221d636fa5c922bb907de83e31ae6f1c8c&path:packages/contracts"
+```
+
+To move to a newer moor-core, change the commit in that line and run `pnpm install`. For local development against
+an unpushed moor-core change, the same line can point at `link:../moor-core/packages/contracts`.
+
+moor-core is private, so the machine installing needs read access to it (an SSH key or a token in git's credential
+helper). The packages ship TypeScript source, which is why the service runs with `tsx`. `@moor/shielded` stays a local
+link: the end-to-end test needs moor-core's Foundry build and UNSAFE proving key anyway, which a git dependency does
+not carry.
+
+## Tests
+
+```sh
+pnpm lint
+pnpm typecheck
+pnpm test        # unit tests: config, validation, rate limit, logging, the HTTP API against a fake chain
+pnpm test:e2e    # local Anvil + real proofs, about 45 s
+```
+
+The end-to-end test needs Foundry (`anvil`, `forge`) and the UNSAFE proving key in moor-core
+(`pnpm --filter @moor/circuits sol:fixtures` there; `MOOR_CORE_DIR` points at another checkout). It starts
+`anvil --hardfork prague`; deploys the UNSAFE verifier, a mock USDC, the Pool, a mock stake token and RelayerRegistry
+(7-day unstake delay); starts this service in its own process with Anvil account 5 as the hot wallet and registers and
+stakes it with the CLI code, next to a second listed relayer that is broken on purpose. Alice (account 1) deposits ETH
+and USDC herself, then sends 250 USDC to Bob through the relayer with `RelayClient`. It checks that the transaction's
+sender is the relayer's hot wallet, that the hot wallet gained exactly `relayerFee` minus the gas it paid, that the
+native vault accrued exactly `feeLaneMoorFee`, and that Bob's scanner finds the note. Then two failovers: the broken
+relayer at the same fee answers 500 and the same proof goes to the real one; the broken relayer quotes less and never
+answers, and after the timeout the send is proved again with the real relayer's fee. Every process is stopped at the
+end.

@@ -1,0 +1,39 @@
+{
+  "name": "moor-relayer",
+  "version": "0.1.0",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "description": "Reference relayer for the MOOR shielded pool: takes a proved transaction over HTTP and submits it from the operator's own hot wallet. Experimental.",
+  "type": "module",
+  "packageManager": "pnpm@11.20.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "tsx src/main.ts",
+    "registry": "tsx src/cli/registry.ts",
+    "lint": "eslint .",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "dependencies": {
+    "@moor/contracts": "github:moorcash/moor-core#641516221d636fa5c922bb907de83e31ae6f1c8c&path:packages/contracts",
+    "tsx": "4.23.15",
+    "viem": "2.58.10"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@moor/shielded": "link:../moor-core/packages/shielded",
+    "@types/node": "24.19.4",
+    "eslint": "10.16.0",
+    "eslint-config-prettier": "10.2.0",
+    "globals": "17.15.0",
+    "prettier": "3.10.2",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.75.0",
+    "vitest": "5.1.2"
+  }
+}

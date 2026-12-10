@@ -1,0 +1,253 @@
+# Relayer HTTP API, version 1
+
+A relayer takes a proved MOOR transaction (a private send or a withdrawal) and submits `Pool.transact` from its own
+hot wallet, so the user's 0x address never appears as the sender. The pool pays the relayer its fee from the user's
+fee lane in the chain's native coin (ADR-0022 D8). This document is the contract between wallets (the MOOR app,
+`RelayClient` in `@moor/shielded`) and any relayer implementation, this repository's included.
+
+MOOR runs no relayer (ADR-0016). Anyone can run one and list it in RelayerRegistry.
+
+## Conventions
+
+- Base URL: the URL the relayer registered in RelayerRegistry, with any path it has. Endpoints are appended to it:
+  `https://relay.example/moor` serves `https://relay.example/moor/fees`.
+- HTTPS only in production. Wallets refuse plain `http` except for `localhost` and `127.0.0.1` in local testing.
+- JSON in both directions, UTF-8. Requests with a body send `content-type: application/json`.
+- Integers that can pass 2^53 (amounts, field elements, deadlines) are **decimal strings**: no sign unless signed, no
+  leading zeros, no exponent. `chainId` is a JSON number.
+- Byte strings are `0x` hex with an even number of digits, any case. Addresses are 20-byte `0x` hex, any case.
+- No authentication, no cookies, no API keys. Every response carries `access-control-allow-origin: *`; preflight
+  (`OPTIONS`) allows `GET, POST` and the `content-type` header. Wallets call with `credentials: 'omit'`.
+- Responses carry `cache-control: no-store` (except `/fees`, which may be cached for 60 s),
+  `x-content-type-options: nosniff` and `referrer-policy: no-referrer`.
+- Versioned paths (`/v1/...`) change only with a new version. `/fees` and `/health` are unversioned because the
+  registry and the app read them as they are; their documents carry their own `version` field where it matters.
+
+## GET /fees
+
+The relayer's fixed fee per transaction, by chain and token. The relayer fee is always paid in the native coin, under
+the key `0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee`. A fee is a fixed amount, never a percentage.
+
+```json
+{
+  "version": 1,
+  "fees": {
+    "84532": { "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee": "200000000000000" }
+  }
+}
+```
+
+- Chain ids are decimal strings without leading zeros; token keys are lowercase addresses; fees are decimal strings
+  in base units (wei for the native coin), at most 39 digits.
+- Wallets skip a document over 16 KiB, with more than 64 chains or 64 tokens per chain, or with anything malformed.
+- The fee is a promise: a relay request whose `extData.relayerFee` is at least this amount must not be refused for its
+  fee alone, except when gas has risen so far that the fee no longer covers it (`fee_too_low` with `requiredFee`).
+- The 0.10% fee-lane MOOR fee (`extData.feeLaneMoorFee`) is not the relayer's: the pool keeps it in the native vault.
+
+## GET /health
+
+```json
+{
+  "status": "ok",
+  "api": "v1",
+  "relayer": "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
+  "chains": [{ "chainId": 84532, "pools": ["0x..."], "fee": "200000000000000", "ready": true }]
+}
+```
+
+`ready` is false while the relayer cannot reach the chain, its hot wallet is at or below its configured minimum, or
+gas is above its limit. `status` is `ok` when every chain is ready, otherwise `degraded`. Balances are not shown.
+The answer may be up to 15 s old.
+
+## POST /v1/relay
+
+Submits one `Pool.transact(Transaction txn, ExtData extData, bytes[3] ciphertexts)`. The body carries exactly the
+three arguments, plus the chain and pool:
+
+```json
+{
+  "chainId": 84532,
+  "pool": "0x...",
+  "transaction": {
+    "proof": "0x...",
+    "root": "1234...",
+    "nullifiers": ["...", "...", "..."],
+    "commitments": ["...", "...", "..."]
+  },
+  "extData": {
+    "recipient": "0x0000000000000000000000000000000000000000",
+    "relayer": "0x0000000000000000000000000000000000000000",
+    "extAmount": "0",
+    "relayerFee": "200000000000000",
+    "refund": "0",
+    "moorFee": "0",
+    "feeLaneMoorFee": "200200200200",
+    "deadline": "1765400000",
+    "token": "0x0000000000000000000000000000000000000000",
+    "ciphertextHashes": ["0x...", "0x...", "0x..."]
+  },
+  "ciphertexts": ["0x...", "0x...", "0x..."]
+}
+```
+
+| Field                      | Type       | Rule                                                                       |
+| -------------------------- | ---------- | -------------------------------------------------------------------------- |
+| `chainId`                  | number     | A chain this relayer serves                                                |
+| `pool`                     | address    | A pool this relayer serves on that chain                                   |
+| `transaction.proof`        | bytes      | Exactly 512 bytes (Groth16 A, B, C in EIP-2537 encoding)                   |
+| `transaction.root`         | uint256    | Merkle root the proof was made against                                     |
+| `transaction.nullifiers`   | uint256[3] | Main-lane inputs, then the fee-lane input                                  |
+| `transaction.commitments`  | uint256[3] | Main-lane outputs, then the fee-lane output                                |
+| `extData.recipient`        | address    | Withdrawal recipient; zero for a private send                              |
+| `extData.relayer`          | address    | Must be zero: whoever submits receives the fee (ADR-0017)                  |
+| `extData.extAmount`        | int256     | Zero (send) or negative (withdrawal). Deposits are refused                 |
+| `extData.relayerFee`       | uint256    | At least the relayer's `/fees` quote for the chain's native coin           |
+| `extData.refund`           | uint256    | Native coin for a withdrawal recipient's gas                               |
+| `extData.moorFee`          | uint256    | MOOR fee of a withdrawal, in the main lane's asset                         |
+| `extData.feeLaneMoorFee`   | uint256    | 0.10% on `relayerFee + refund`, to the pool's native vault                 |
+| `extData.deadline`         | uint256    | Unix seconds; at least 60 s ahead of the latest block when received        |
+| `extData.token`            | address    | Main lane's token for a withdrawal; zero for a private send or native coin |
+| `extData.ciphertextHashes` | bytes32[3] | `keccak256` of each ciphertext                                             |
+| `ciphertexts`              | bytes[3]   | 1 to 1,024 bytes each (316 today)                                          |
+
+Unknown fields are refused, at every level. The body is at most **32 KiB** (a real request is about 6 KB).
+
+What the relayer does, in order: checks the shape; checks the chain and pool; checks `extData.relayer == 0`, that the
+transaction is not a deposit, that `relayerFee` meets its quote, and that every ciphertext matches its hash; returns
+the existing job if the exact same transaction is already in flight, or refuses one that spends a nullifier another
+in-flight job spends; then, one transaction at a time per chain, drops the request if it waited in the queue more
+than 5 s (the wallet has moved on by then), checks the deadline against the latest block, refuses a native-coin
+payout (a native-coin withdrawal, or any `refund`) to an address that has code, reads the gas price and checks it
+against its limit, simulates the call with `eth_call` from its hot wallet at the fee per gas it will pay, estimates
+gas, checks the fee against the worst-case gas cost (gas limit times the highest fee per gas it may pay), checks its
+balance, and sends.
+
+Native-coin payouts to contracts are refused because the pool forwards the coins with a plain call: a recipient
+contract can succeed in the simulation and revert once mined (by checking `tx.gasprice`, the block or the coinbase),
+and the relayer would pay the gas for nothing, as often as someone cares to repeat it. That covers EIP-7702 delegated
+accounts too, whose code starts with `0xef0100`. Such a withdrawal is sent from the user's own wallet.
+
+Success, HTTP 200:
+
+```json
+{ "id": "5f0c1c8e9b7a4d2e8f6a1b3c4d5e6f70", "txHash": "0x..." }
+```
+
+The transaction is in the node's mempool when this answer is sent. Posting the same body again returns the same `id`
+and `txHash`, waiting for the first request to be sent if it is still in progress.
+
+### Front-running
+
+`extData.relayer` is zero, so the pool pays `relayerFee` to whoever submits the transaction first (binding ANY,
+ADR-0017). On a chain with a public mempool anyone can copy a relayer's pending transaction with a higher tip, take
+the fee, and leave the relayer's own transaction to revert with `NullifierAlreadySpent`. This costs the user nothing:
+the payment still happens exactly once. It costs the operator the gas of the reverted transaction, which
+`MAX_GAS_PRICE` caps per transaction. Operators on such chains should send through a private transaction RPC or a
+builder endpoint; rollups whose sequencer keeps a private mempool are less exposed.
+
+## GET /v1/status/:id
+
+```json
+{ "id": "5f0c...", "status": "confirmed", "txHash": "0x...", "blockNumber": "123456" }
+```
+
+| `status`    | Meaning                                                                                                      |
+| ----------- | ------------------------------------------------------------------------------------------------------------ |
+| `pending`   | Accepted, not yet sent (only visible while the POST is still being answered)                                 |
+| `submitted` | Sent; `txHash` is set                                                                                        |
+| `confirmed` | Mined and succeeded with the relayer's configured confirmations; `blockNumber` is set                        |
+| `failed`    | `code` is `reverted` (mined and reverted) or `dropped` (no receipt within 15 minutes); `reason` may say more |
+
+Jobs are kept in memory for an hour after they are created; after that, or after a restart, the answer is 404 and the
+chain is the record. `id` is 32 lowercase hex characters; anything else is a 404.
+
+## Errors
+
+Every error is JSON with the HTTP status below:
+
+```json
+{
+  "error": {
+    "code": "fee_too_low",
+    "message": "the relayer fee is below this relayer's quote",
+    "requiredFee": "200000000000000"
+  }
+}
+```
+
+`reason` is present on `simulation_failed` and carries the Pool's custom error name when the revert decodes (for
+example `NullifierAlreadySpent`, `UnknownRoot`, `InvalidProof`, `Expired`). On `unsupported_transaction` it is
+`contract_recipient` when a native-coin payout goes to an address with code. `requiredFee` is present on
+`fee_too_low`.
+
+A relayer's error never ends a wallet's attempt: a wallet cannot tell an honest refusal from a relayer that refuses
+to keep it from reaching the next one. Every error moves the wallet to the next relayer, up to the number it is
+willing to try. The wallet's own `eth_call` before the first relayer sees the transaction is what catches a
+transaction that is wrong in itself. The last column says what the code means for the wallet.
+
+| Code                           | HTTP | Meaning                                                                     | For the wallet                                           |
+| ------------------------------ | ---- | --------------------------------------------------------------------------- | -------------------------------------------------------- |
+| `bad_request`                  | 400  | Malformed JSON or a field breaks the rules above                            | Next relayer                                             |
+| `payload_too_large`            | 413  | Body over 32 KiB                                                            | Next relayer                                             |
+| `unsupported_media_type`       | 415  | Not `application/json`                                                      | Next relayer                                             |
+| `unsupported_chain`            | 400  | This relayer does not serve the chain                                       | Next relayer                                             |
+| `unsupported_pool`             | 400  | This relayer does not serve the pool                                        | Next relayer                                             |
+| `relayer_must_be_zero`         | 400  | `extData.relayer` is not zero                                               | Next relayer                                             |
+| `unsupported_transaction`      | 400  | A deposit, or a native-coin payout to an address with code (`reason`)       | Next relayer; if all refuse, send from the user's wallet |
+| `fee_too_low`                  | 400  | Below the quote, or below the worst-case gas cost right now (`requiredFee`) | Next relayer                                             |
+| `deadline_too_soon`            | 400  | `deadline` is less than 60 s ahead                                          | Next relayer; if all refuse, prove again                 |
+| `ciphertext_mismatch`          | 400  | A ciphertext does not hash to its `ciphertextHashes` entry                  | Next relayer                                             |
+| `simulation_failed`            | 422  | `eth_call` reverts; see `reason`                                            | Next relayer; check the pool first if it may have landed |
+| `conflict`                     | 409  | Another in-flight transaction here spends one of these nullifiers           | Next relayer                                             |
+| `rate_limited`                 | 429  | Too many requests from this client; `retry-after` header in seconds         | Next relayer                                             |
+| `gas_price_too_high`           | 503  | Gas is above the relayer's limit                                            | Next relayer                                             |
+| `insufficient_relayer_balance` | 503  | The hot wallet cannot pay for gas                                           | Next relayer                                             |
+| `unavailable`                  | 503  | The relayer cannot reach its node, is full, or the request queued over 5 s  | Next relayer                                             |
+| `not_found`                    | 404  | Unknown path or job                                                         |                                                          |
+| `method_not_allowed`           | 405  | Wrong method; `allow` header lists the right one                            |                                                          |
+| `internal`                     | 500  | Anything else                                                               | Next relayer                                             |
+
+## Limits
+
+- Body: 32 KiB. Proof: 512 bytes. Each ciphertext: 1 to 1,024 bytes.
+- Rate limit per client per minute: relay requests (default 6) and everything else (default 120), configurable.
+- Headers must arrive within 10 s and the whole request within 60 s. A body that passes 32 KiB is answered with 413
+  at once and the connection closed; the rest is not read.
+
+## Failover (what wallets do)
+
+A wallet sends a transaction to **one relayer at a time**, the cheapest active relayer that quotes the chain's native
+coin first. Before the first relayer sees it, the wallet runs the transaction with `eth_call` on its own RPC; a revert
+there ends the attempt. After that, it moves to the next relayer when the POST is not answered within about 8 s, is
+answered with any error, the job ends `failed`, or the transaction does not show up on chain in time.
+
+The wallet does not take a relayer's word for the outcome. `confirmed` counts only once the wallet's own RPC shows
+the transaction's nullifiers spent in the pool (`Pool.isSpent`); a relayer that claims success without it is dropped
+at the deadline like one that never answered.
+
+The relayer fee is bound in the proof, so the wallet proves again when the next relayer's fee differs and resends the
+same proof when it does not. A relayer that was given an earlier version may still submit it, so every new version
+must spend at least one note of each earlier one; then at most one version can land. If proving again picks other
+notes (a new incoming note changed the selection), the wallet stops with `conflict` rather than risk paying twice.
+
+After any failure while a relayer may still hold an earlier version, the wallet checks the pool for each version's
+nullifiers. If one landed through a relayer that accepted it, that is the result. If it landed through a relayer that
+never answered, the wallet reports `unknown_outcome`: the payment went through, its hash is unknown, and the app
+rescans rather than offering a retry.
+
+Wallets refuse plain `http` relayer URLs except `localhost` and `127.0.0.1`, and those only when local testing is
+switched on.
+
+## Privacy
+
+What a relayer sees: the request's IP address, the time, and the transaction itself, which is public once it is on
+chain (nullifiers, commitments, ciphertexts, the fee, and for a withdrawal the recipient, token and amount). It does
+not see the sender's 0x address, the notes' values on a private send, or who the recipient of a send is.
+
+What a relayer must not do: keep IP addresses, log request bodies or headers, or link requests to each other beyond
+what rate limiting needs. This implementation counts requests under a salted hash of the address that changes every
+minute and is never written anywhere; its logs hold job ids, chain ids, transaction hashes and error codes.
+
+What users can do: the IP address is the one link a relayer can see. Reaching the relayer through Tor or a VPN keeps
+the relayer from tying the transaction to the user's network address. The status poll comes from the same address as
+the POST, so it should take the same route.
