@@ -37,7 +37,15 @@ import type {
   RelayerListing,
   ShieldedKeys,
 } from '@moor/shielded';
-import { createPublicClient, createWalletClient, http, parseEther, toHex, zeroAddress } from 'viem';
+import {
+  createPublicClient,
+  createWalletClient,
+  http,
+  parseAbi,
+  parseEther,
+  toHex,
+  zeroAddress,
+} from 'viem';
 import type {
   Abi,
   Account,
@@ -113,6 +121,41 @@ async function deploy(
   if (receipt.status !== 'success' || !receipt.contractAddress)
     throw new Error('deployment failed');
   return receipt.contractAddress;
+}
+
+/** TEST ONLY router and WETH9 of moor-core's PrivateSwapMocks.sol: a fixed 1 ETH = 3,000 USDC, from its own balance. */
+const swapMockAbi = parseAbi([
+  'function setRate(address tokenIn, address tokenOut, uint256 numerator, uint256 denominator)',
+  'function deposit() payable',
+  'function transfer(address to, uint256 amount) returns (bool)',
+]);
+
+async function call(
+  address: Address,
+  functionName: 'setRate' | 'deposit' | 'transfer',
+  args: readonly unknown[],
+  value = 0n,
+) {
+  await client.waitForTransactionReceipt({
+    hash: await wallets[0]!.writeContract({
+      address,
+      abi: swapMockAbi,
+      functionName,
+      args,
+      value,
+    } as never),
+  });
+}
+
+async function deploySwapVenue(): Promise<{ weth: Address; router: Address }> {
+  const weth = await deploy(forgeBytecode('PrivateSwapMocks.sol', 'MockWETH9'));
+  const router = await deploy(forgeBytecode('PrivateSwapMocks.sol', 'MockSwapRouter02'));
+  await call(router, 'setRate', [weth, usdc, 3_000n * USDC_UNIT, 10n ** 18n]);
+  await call(router, 'setRate', [usdc, weth, 10n ** 18n, 3_000n * USDC_UNIT]);
+  await mint(usdc, router, 1_000_000n * USDC_UNIT);
+  await call(weth, 'deposit', [], parseEther('100'));
+  await call(weth, 'transfer', [router, parseEther('100')]);
+  return { weth, router };
 }
 
 async function mint(token: Address, to: Address, amount: bigint) {
@@ -239,6 +282,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
       forgeBytecode('JoinSplitVerifier_UNSAFE_TEST_KEYS.sol', 'JoinSplitVerifier_UNSAFE_TEST_KEYS'),
     );
     usdc = await deploy(forgeBytecode('MockTokens.sol', 'MockERC20'));
+    const venue = await deploySwapVenue();
     const poolAddress = await deploy(forgeBytecode('Pool.sol', 'Pool'), poolAbi, [
       verifier,
       parseEther('100'),
@@ -246,6 +290,8 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
       [1_000_000n * USDC_UNIT],
       parseEther('0.01'),
       parseEther('0.001'),
+      venue.router,
+      venue.weth,
     ]);
     pool = await readPoolContext(client, poolAddress);
     const stakeToken = await deploy(forgeBytecode('MockTokens.sol', 'MockERC20'));
@@ -507,5 +553,46 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     ).rejects.toMatchObject({ code: 'unsupported_transaction', reason: 'contract_recipient' });
     expect(released).toEqual([RELAYER_FEE]);
     expect(await client.getTransactionCount({ address: hotWallet })).toBe(nonceBefore);
+
+    // A Private Swap through the relayer: Pool.swap with its swap data, the relayer fee from the fee lane.
+    const ethBefore = aliceScanner.balance(pool.feeAsset);
+    const amount = 30n * USDC_UNIT;
+    const swapFee = await client.readContract({
+      address: pool.address,
+      abi: poolAbi,
+      functionName: 'swapFee',
+      args: [amount],
+    });
+    const ethOut = ((amount - swapFee) * 10n ** 18n) / (3_000n * USDC_UNIT);
+    const swapWith = (minOut: bigint) =>
+      new RelayClient({ ...onChain, relayers: real }).submit({
+        prepare: (relay) =>
+          alicePool.swap({
+            tokenIn: usdc,
+            tokenOut: zeroAddress,
+            amount,
+            minOut,
+            route: { fees: [3000] },
+            relay,
+          }),
+        release: (tx) => alicePool.release(tx),
+      });
+    // A minOut at the quote itself would revert on any price move before inclusion; eth_simulateV1 shows it.
+    await expect(swapWith(ethOut)).rejects.toMatchObject({
+      code: 'simulation_failed',
+      reason: 'slippage_too_tight',
+    });
+    expect(await client.getTransactionCount({ address: hotWallet })).toBe(nonceBefore);
+    const swapped = await swapWith((ethOut * 99n) / 100n);
+    const swapReceipt = await client.getTransactionReceipt({ hash: swapped.txHash });
+    expect(swapReceipt.from.toLowerCase()).toBe(hotWallet.toLowerCase());
+    expect(swapped.tx.kind).toBe('swap');
+    await aliceScanner.sync();
+    expect(aliceScanner.balance(usdcAsset)).toBe(570n * USDC_UNIT);
+    expect(aliceScanner.balance(pool.feeAsset)).toBe(
+      ethBefore - swapped.tx.fees.relayerFee - swapped.tx.fees.feeLaneMoorFee + ethOut,
+    );
+    expect(aliceScanner.swaps()).toHaveLength(1);
+    console.warn(`relayed swap: gas ${swapReceipt.gasUsed}`);
   });
 });

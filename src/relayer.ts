@@ -23,6 +23,12 @@ const MAX_JOBS = 10_000;
  * about 8 s and moves on to another relayer, so sending it late would only race that relayer and pay for a revert.
  */
 const MAX_QUEUE_WAIT_MS = 5_000;
+/**
+ * A swap that reverted once mined is refused for this long when it comes back spending the same notes: the revert paid
+ * this relayer nothing, and the notes are still unspent, so the same swap could otherwise be replayed against it at no
+ * cost. Provisional, as ADR-0030 leaves the relayer's swap handling open.
+ */
+const SWAP_REVERT_COOLDOWN_MS = 24 * 60 * 60_000;
 
 export type ErrorCode =
   | 'bad_request'
@@ -92,6 +98,7 @@ export interface Job {
   createdAt: number;
   calldataHash: Hex;
   nullifiers: readonly bigint[];
+  swap: boolean;
   /** Settles once the transaction is sent (or refused); a repeated POST waits on it while the job is pending. */
   submission?: Promise<Hex>;
 }
@@ -116,6 +123,8 @@ export interface RelayerOptions {
 export class Relayer {
   private readonly jobs = new Map<string, Job>();
   private readonly queues = new Map<number, Promise<unknown>>();
+  /** Nullifiers of swaps that reverted on chain, by chain and nullifier, with the time the refusal ends. */
+  private readonly revertedSwaps = new Map<string, number>();
 
   constructor(private readonly options: RelayerOptions) {}
 
@@ -160,10 +169,28 @@ export class Relayer {
         throw new RelayError('ciphertext_mismatch', `ciphertexts[${i}] does not match its hash`);
       }
     });
+    if (
+      request.swap &&
+      keccak256(request.swap.surplusCiphertext) !== request.swap.data.surplusCiphertextHash
+    ) {
+      throw new RelayError('ciphertext_mismatch', 'surplusCiphertext does not match its hash');
+    }
 
     const call = { to: request.pool, data: calldata(request) };
     const calldataHash = keccak256(call.data);
     this.sweep();
+    if (
+      request.swap &&
+      request.transaction.nullifiers.some((n) =>
+        this.revertedSwaps.has(revertKey(request.chainId, n)),
+      )
+    ) {
+      throw new RelayError(
+        'unsupported_transaction',
+        'a swap spending these notes reverted here recently; send it from your own wallet or try later',
+        { reason: 'swap_reverted' },
+      );
+    }
     for (const job of this.jobs.values()) {
       if (job.status === 'failed') continue;
       // The same transaction again (a client retrying after a lost answer) gets the same job back, once it is sent.
@@ -188,11 +215,12 @@ export class Relayer {
       createdAt: this.now(),
       calldataHash,
       nullifiers: request.transaction.nullifiers,
+      swap: request.swap !== undefined,
     };
     this.jobs.set(job.id, job);
     const queuedAt = this.now();
     job.submission = this.serial(request.chainId, () =>
-      this.submit(chain, call, extData, queuedAt),
+      this.submit(chain, call, request, queuedAt),
     );
     try {
       job.txHash = await job.submission;
@@ -209,9 +237,10 @@ export class Relayer {
   private async submit(
     { config, backend }: ChainRuntime,
     call: { to: Address; data: Hex },
-    extData: RelayRequest['extData'],
+    request: RelayRequest,
     queuedAt: number,
   ): Promise<Hex> {
+    const { extData } = request;
     if (this.now() - queuedAt > MAX_QUEUE_WAIT_MS) {
       throw new RelayError('unavailable', 'too busy to send this transaction in time');
     }
@@ -223,7 +252,7 @@ export class Relayer {
           `the deadline must be at least ${this.options.minDeadlineSeconds} s ahead`,
         );
       }
-      if (paysNative(extData) && ((await backend.code(extData.recipient)) ?? '0x') !== '0x') {
+      if (paysNative(request) && ((await backend.code(extData.recipient)) ?? '0x') !== '0x') {
         // The pool forwards the coins with a plain call, so a contract recipient (or an EIP-7702 delegated account)
         // can pass the simulation and revert once mined, leaving the gas with this relayer.
         throw new RelayError(
@@ -241,7 +270,12 @@ export class Relayer {
         maxFeePerGas,
         maxPriorityFeePerGas: min(fees.maxPriorityFeePerGas, maxFeePerGas),
       };
-      await backend.simulate(call, gasFees);
+      if (request.swap) {
+        const amountOut = await backend.simulateSwap(call, gasFees);
+        checkSwapMargin(amountOut, request.swap.data.minOut, config.swapMarginBps);
+      } else {
+        await backend.simulate(call, gasFees);
+      }
       const gas = ((await backend.estimateGas(call, gasFees)) * GAS_HEADROOM) / 100n;
       // The worst case: every unit of the gas limit at the highest price the transaction may pay.
       if (gas * maxFeePerGas > extData.relayerFee) {
@@ -291,6 +325,10 @@ export class Relayer {
       } else {
         job.status = 'failed';
         job.code = 'reverted';
+        if (job.swap) {
+          const until = this.now() + SWAP_REVERT_COOLDOWN_MS;
+          for (const n of job.nullifiers) this.revertedSwaps.set(revertKey(job.chainId, n), until);
+        }
         this.options.log.warn('reverted', { id: job.id, chainId: job.chainId, txHash: job.txHash });
       }
     } catch (error) {
@@ -322,6 +360,10 @@ export class Relayer {
     for (const [id, job] of this.jobs) {
       if (job.createdAt < cutoff && job.status !== 'pending') this.jobs.delete(id);
     }
+    const now = this.now();
+    for (const [key, until] of this.revertedSwaps) {
+      if (until <= now) this.revertedSwaps.delete(key);
+    }
   }
 
   private now(): number {
@@ -329,27 +371,58 @@ export class Relayer {
   }
 }
 
+/** Pool.transact, or Pool.swap when the request carries swap data. */
 export function calldata(request: RelayRequest): Hex {
-  const { transaction: txn, extData: ext, ciphertexts } = request;
+  const { transaction: txn, extData: ext, ciphertexts, swap } = request;
+  type Five<T> = [T, T, T, T, T];
+  const txnArg = {
+    proof: txn.proof,
+    root: txn.root,
+    nullifiers: [...txn.nullifiers] as [bigint, bigint, bigint],
+    commitments: [...txn.commitments] as Five<bigint>,
+  };
+  const extArg = { ...ext, ciphertextHashes: [...ext.ciphertextHashes] as Five<Hex> };
+  const ciphertextArgs = [...ciphertexts] as Five<Hex>;
+  if (swap) {
+    return encodeFunctionData({
+      abi: poolAbi,
+      functionName: 'swap',
+      args: [txnArg, extArg, swap.data, ciphertextArgs, swap.surplusCiphertext],
+    });
+  }
   return encodeFunctionData({
     abi: poolAbi,
     functionName: 'transact',
-    args: [
-      {
-        proof: txn.proof,
-        root: txn.root,
-        nullifiers: [...txn.nullifiers] as [bigint, bigint, bigint],
-        commitments: [...txn.commitments] as [bigint, bigint, bigint],
-      },
-      { ...ext, ciphertextHashes: [...ext.ciphertextHashes] as [Hex, Hex, Hex] },
-      [...ciphertexts] as [Hex, Hex, Hex],
-    ],
+    args: [txnArg, extArg, ciphertextArgs],
   });
 }
 
-/** A native-coin withdrawal, or a refund: the pool sends native coin to `recipient`. */
-function paysNative(extData: RelayRequest['extData']): boolean {
+/**
+ * A native-coin withdrawal, or a refund: the pool sends native coin to `recipient`. A swap pays nobody outside the
+ * pool (its output comes back as notes), so a native-coin swap input is not a payout.
+ */
+function paysNative(request: RelayRequest): boolean {
+  const { extData } = request;
+  if (request.swap) return false;
   return (extData.extAmount < 0n && BigInt(extData.token) === 0n) || extData.refund > 0n;
+}
+
+/**
+ * Refuses a swap whose simulated output runs less than `marginBps` above `minOut`: any price move before inclusion
+ * would revert it, and a reverted swap pays the relayer nothing for its gas.
+ */
+function checkSwapMargin(amountOut: bigint, minOut: bigint, marginBps: number): void {
+  if (amountOut * 10_000n < minOut * (10_000n + BigInt(marginBps))) {
+    throw new RelayError(
+      'simulation_failed',
+      `the swap's output runs less than ${marginBps / 100}% above minOut; widen the price protection or send it yourself`,
+      { reason: 'slippage_too_tight' },
+    );
+  }
+}
+
+function revertKey(chainId: number, nullifier: bigint): string {
+  return `${chainId}:${nullifier}`;
 }
 
 function min(a: bigint, b: bigint): bigint {

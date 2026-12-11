@@ -3,6 +3,7 @@ import type { Address, Hex } from 'viem';
 
 import type { Call, ChainBackend, FeeQuote, GasFees, Receipt } from '../src/chain';
 import { SimulationError } from '../src/chain';
+import { swapDataHash } from '../src/validate';
 import type { ChainConfig } from '../src/config';
 
 export const CHAIN_ID = 31337;
@@ -18,13 +19,11 @@ export const chainConfig: ChainConfig = {
   fee: FEE,
   maxGasPrice: 50n * GWEI,
   minBalance: 0n,
+  swapMarginBps: 10,
 };
 
-const ciphertexts = [
-  '0x' + '01'.repeat(316),
-  '0x' + '02'.repeat(316),
-  '0x' + '03'.repeat(316),
-] as const;
+const ciphertexts = [1, 2, 3, 4, 5].map((i) => `0x${i.toString(16).padStart(2, '0').repeat(316)}`);
+export const ZERO_WORD = `0x${'00'.repeat(32)}`;
 
 /** A well-formed relay body for a private send; `overrides` replace extData fields. */
 export function relayBody(
@@ -38,7 +37,7 @@ export function relayBody(
       proof: '0x' + 'ab'.repeat(512),
       root: '42',
       nullifiers,
-      commitments: ['21', '22', '23'],
+      commitments: ['21', '22', '23', '24', '25'],
     },
     extData: {
       recipient: zeroAddress,
@@ -51,9 +50,44 @@ export function relayBody(
       deadline: '2000000000',
       token: zeroAddress,
       ciphertextHashes: ciphertexts.map((c) => keccak256(c as Hex)),
+      swapDataHash: ZERO_WORD,
       ...overrides,
     },
     ciphertexts: [...ciphertexts],
+  };
+}
+
+export const TOKEN_IN = getAddress('0x00000000000000000000000000000000000000c1');
+export const TOKEN_OUT = getAddress('0x00000000000000000000000000000000000000c2');
+
+/** A well-formed relay body for a Private Swap of TOKEN_IN into TOKEN_OUT; `swapOverrides` replace swapData fields. */
+export function swapRelayBody(
+  swapOverrides: Record<string, unknown> = {},
+  nullifiers: string[] = ['31', '32', '33'],
+) {
+  const surplusCiphertext: Hex = `0x${'0f'.repeat(316)}`;
+  const swapData = {
+    tokenOut: TOKEN_OUT,
+    minOut: '1000',
+    path: `0x${TOKEN_IN.slice(2)}000bb8${TOKEN_OUT.slice(2)}`.toLowerCase() as Hex,
+    surplusP: '12345',
+    surplusCiphertextHash: keccak256(surplusCiphertext),
+    ...swapOverrides,
+  };
+  const hash = swapDataHash({
+    tokenOut: swapData.tokenOut,
+    minOut: BigInt(swapData.minOut),
+    path: swapData.path,
+    surplusP: BigInt(swapData.surplusP),
+    surplusCiphertextHash: swapData.surplusCiphertextHash,
+  });
+  return {
+    ...relayBody(
+      { extAmount: '-998', moorFee: '2', token: TOKEN_IN, swapDataHash: hash },
+      nullifiers,
+    ),
+    swapData,
+    surplusCiphertext,
   };
 }
 
@@ -64,6 +98,8 @@ export class FakeChain implements ChainBackend {
   timestamp = 1_900_000_000n;
   revert: string | undefined | null = null;
   gas = 600_000n;
+  /** The swap output a simulation reports; swapRelayBody's minOut is 1000. */
+  swapOut = 1_100n;
   feeQuote: FeeQuote = { gasPrice: 2n * GWEI, maxFeePerGas: 4n * GWEI, maxPriorityFeePerGas: GWEI };
   wallet = 10n ** 18n;
   receipt: Receipt | Error = {
@@ -92,6 +128,9 @@ export class FakeChain implements ChainBackend {
     return this.revert === null
       ? Promise.resolve()
       : Promise.reject(new SimulationError(this.revert));
+  }
+  simulateSwap(call: Call, gasFees: GasFees) {
+    return this.simulate(call, gasFees).then(() => this.swapOut);
   }
   estimateGas(_call: Call, gasFees: GasFees) {
     this.simulatedWith.push(gasFees);

@@ -1,7 +1,7 @@
 # Relayer HTTP API, version 1
 
-A relayer takes a proved MOOR transaction (a private send or a withdrawal) and submits `Pool.transact` from its own
-hot wallet, so the user's 0x address never appears as the sender. The pool pays the relayer its fee from the user's
+A relayer takes a proved MOOR transaction (a private send, a withdrawal or a Private Swap) and submits `Pool.transact`
+(or `Pool.swap`) from its own hot wallet, so the user's 0x address never appears as the sender. The pool pays the relayer its fee from the user's
 fee lane in the chain's native coin (ADR-0022 D8). This document is the contract between wallets (the MOOR app,
 `RelayClient` in `@moor/shielded`) and any relayer implementation, this repository's included.
 
@@ -61,8 +61,9 @@ The answer may be up to 15 s old.
 
 ## POST /v1/relay
 
-Submits one `Pool.transact(Transaction txn, ExtData extData, bytes[3] ciphertexts)`. The body carries exactly the
-three arguments, plus the chain and pool:
+Submits one `Pool.transact(Transaction txn, ExtData extData, bytes[5] ciphertexts)`. The body carries exactly the
+three arguments, plus the chain and pool. Every proof has four main outputs and one fee-lane output (ADR-0030 P3), so
+commitments, ciphertext hashes and ciphertexts have five entries each:
 
 ```json
 {
@@ -72,7 +73,7 @@ three arguments, plus the chain and pool:
     "proof": "0x...",
     "root": "1234...",
     "nullifiers": ["...", "...", "..."],
-    "commitments": ["...", "...", "..."]
+    "commitments": ["...", "...", "...", "...", "..."]
   },
   "extData": {
     "recipient": "0x0000000000000000000000000000000000000000",
@@ -84,9 +85,10 @@ three arguments, plus the chain and pool:
     "feeLaneMoorFee": "200200200200",
     "deadline": "1765400000",
     "token": "0x0000000000000000000000000000000000000000",
-    "ciphertextHashes": ["0x...", "0x...", "0x..."]
+    "ciphertextHashes": ["0x...", "0x...", "0x...", "0x...", "0x..."],
+    "swapDataHash": "0x0000000000000000000000000000000000000000000000000000000000000000"
   },
-  "ciphertexts": ["0x...", "0x...", "0x..."]
+  "ciphertexts": ["0x...", "0x...", "0x...", "0x...", "0x..."]
 }
 ```
 
@@ -97,18 +99,76 @@ three arguments, plus the chain and pool:
 | `transaction.proof`        | bytes      | Exactly 512 bytes (Groth16 A, B, C in EIP-2537 encoding)                   |
 | `transaction.root`         | uint256    | Merkle root the proof was made against                                     |
 | `transaction.nullifiers`   | uint256[3] | Main-lane inputs, then the fee-lane input                                  |
-| `transaction.commitments`  | uint256[3] | Main-lane outputs, then the fee-lane output                                |
+| `transaction.commitments`  | uint256[5] | Main-lane outputs 0 to 3, then the fee-lane output                         |
 | `extData.recipient`        | address    | Withdrawal recipient; zero for a private send                              |
 | `extData.relayer`          | address    | Must be zero: whoever submits receives the fee (ADR-0017)                  |
-| `extData.extAmount`        | int256     | Zero (send) or negative (withdrawal). Deposits are refused                 |
+| `extData.extAmount`        | int256     | Zero (send) or negative (withdrawal, swap). Deposits are refused           |
 | `extData.relayerFee`       | uint256    | At least the relayer's `/fees` quote for the chain's native coin           |
 | `extData.refund`           | uint256    | Native coin for a withdrawal recipient's gas                               |
-| `extData.moorFee`          | uint256    | MOOR fee of a withdrawal, in the main lane's asset                         |
+| `extData.moorFee`          | uint256    | MOOR fee of a withdrawal (0.10%) or swap (0.20%), in the main lane's asset |
 | `extData.feeLaneMoorFee`   | uint256    | 0.10% on `relayerFee + refund`, to the pool's native vault                 |
 | `extData.deadline`         | uint256    | Unix seconds; at least 60 s ahead of the latest block when received        |
 | `extData.token`            | address    | Main lane's token for a withdrawal; zero for a private send or native coin |
-| `extData.ciphertextHashes` | bytes32[3] | `keccak256` of each ciphertext                                             |
-| `ciphertexts`              | bytes[3]   | 1 to 1,024 bytes each (316 today)                                          |
+| `extData.ciphertextHashes` | bytes32[5] | `keccak256` of each ciphertext                                             |
+| `extData.swapDataHash`     | bytes32    | Zero, except on a swap: `keccak256(abi.encode(swapData))`                  |
+| `ciphertexts`              | bytes[5]   | 1 to 1,024 bytes each (316 today)                                          |
+
+### Private Swap (provisional)
+
+A Private Swap (ADR-0030 P5) uses the same endpoint and the same fields, plus the two arguments `Pool.swap` takes
+beyond those of `Pool.transact`. When `swapData` is present the relayer submits
+`Pool.swap(txn, extData, swapData, ciphertexts, surplusCiphertext)` instead of `Pool.transact`. ADR-0030 leaves the
+relayer API's swap request type open; this shape is provisional until it is ruled on.
+
+```json
+{
+  "...": "every field above, with extData.swapDataHash non-zero",
+  "swapData": {
+    "tokenOut": "0x...",
+    "minOut": "99000000",
+    "path": "0x...",
+    "surplusP": "1234...",
+    "surplusCiphertextHash": "0x..."
+  },
+  "surplusCiphertext": "0x..."
+}
+```
+
+| Field                            | Type    | Rule                                                                            |
+| -------------------------------- | ------- | ------------------------------------------------------------------------------- |
+| `swapData.tokenOut`              | address | Output token; zero for the native coin                                          |
+| `swapData.minOut`                | uint128 | The total of the proof's output-asset notes and the router's `amountOutMinimum` |
+| `swapData.path`                  | bytes   | Uniswap v3 path, 43 to 204 bytes (1 to 8 hops); the pool checks its ends        |
+| `swapData.surplusP`              | uint256 | Owner part of the user's surplus note                                           |
+| `swapData.surplusCiphertextHash` | bytes32 | `keccak256(surplusCiphertext)`                                                  |
+| `surplusCiphertext`              | bytes   | 1 to 1,024 bytes (316 today)                                                    |
+
+`swapData` and `surplusCiphertext` come together or not at all. Without them `extData.swapDataHash` must be zero; with
+them it must equal `keccak256(abi.encode(swapData))`, or the request is refused with `bad_request`. A surplus
+ciphertext that does not match its hash is refused with `ciphertext_mismatch`. On a swap `extData.token` is the input
+token, `extData.extAmount` is minus the amount the router receives, `recipient` and `refund` are zero, and the relayer
+fee and the fee lane's 0.10% always come from the fee lane, also when the input is the native coin (ADR-0030 P6). A
+swap pays nobody outside the pool, so the native-payout check below does not apply to it.
+
+The simulation before sending matters more for a swap: a price move below `minOut` makes `Pool.swap` revert, and the
+simulation catches it (`simulation_failed`, reason `Too little received` from the router) before the relayer spends
+gas. Between the simulation and inclusion the price can still move; that revert costs the relayer the gas and pays it
+no fee, and the notes stay unspent, so the same swap could be sent again and again. Two provisional defaults limit
+this until ADR-0030's open point on the swap simulation step is ruled on:
+
+- A swap is simulated with `eth_simulateV1`, which returns its logs, and is refused with `simulation_failed`, reason
+  `slippage_too_tight`, unless the `amountOut` of its `SwapExecuted` event is at least
+  `minOut * (10000 + RELAYER_<chainId>_SWAP_MARGIN_BPS) / 10000` (default 10, so 0.10% above `minOut`). A swap made
+  with the app's default 0.50% price protection clears it; one with `minOut` at the quote itself does not. A chain
+  whose RPC lacks `eth_simulateV1` cannot relay swaps (`unavailable`).
+- A swap that reverted once mined is remembered by its nullifiers for 24 hours (in memory, per relayer). A swap
+  spending any of them is refused in that time with `unsupported_transaction`, reason `swap_reverted`. Private sends
+  and withdrawals of the same notes are not affected.
+
+A swap uses
+more gas than a send, so a fixed fee that covers a send may not cover a swap; the relayer then answers `fee_too_low`
+with `requiredFee`. Operators should send swaps through a private transaction route where the chain has one, since a
+public mempool lets others trade against the swap up to `minOut` [unverified per chain].
 
 Unknown fields are refused, at every level. The body is at most **32 KiB** (a real request is about 6 KB).
 
@@ -177,7 +237,9 @@ Every error is JSON with the HTTP status below:
 
 `reason` is present on `simulation_failed` and carries the Pool's custom error name when the revert decodes (for
 example `NullifierAlreadySpent`, `UnknownRoot`, `InvalidProof`, `Expired`). On `unsupported_transaction` it is
-`contract_recipient` when a native-coin payout goes to an address with code. `requiredFee` is present on
+`contract_recipient` when a native-coin payout goes to an address with code, and `swap_reverted` when a swap spends
+notes of a swap that reverted on chain here recently. On a swap, `simulation_failed` carries `slippage_too_tight` when
+the simulated output runs too close to `minOut` (see Private Swap). `requiredFee` is present on
 `fee_too_low`.
 
 A relayer's error never ends a wallet's attempt: a wallet cannot tell an honest refusal from a relayer that refuses
@@ -185,27 +247,27 @@ to keep it from reaching the next one. Every error moves the wallet to the next 
 willing to try. The wallet's own `eth_call` before the first relayer sees the transaction is what catches a
 transaction that is wrong in itself. The last column says what the code means for the wallet.
 
-| Code                           | HTTP | Meaning                                                                     | For the wallet                                           |
-| ------------------------------ | ---- | --------------------------------------------------------------------------- | -------------------------------------------------------- |
-| `bad_request`                  | 400  | Malformed JSON or a field breaks the rules above                            | Next relayer                                             |
-| `payload_too_large`            | 413  | Body over 32 KiB                                                            | Next relayer                                             |
-| `unsupported_media_type`       | 415  | Not `application/json`                                                      | Next relayer                                             |
-| `unsupported_chain`            | 400  | This relayer does not serve the chain                                       | Next relayer                                             |
-| `unsupported_pool`             | 400  | This relayer does not serve the pool                                        | Next relayer                                             |
-| `relayer_must_be_zero`         | 400  | `extData.relayer` is not zero                                               | Next relayer                                             |
-| `unsupported_transaction`      | 400  | A deposit, or a native-coin payout to an address with code (`reason`)       | Next relayer; if all refuse, send from the user's wallet |
-| `fee_too_low`                  | 400  | Below the quote, or below the worst-case gas cost right now (`requiredFee`) | Next relayer                                             |
-| `deadline_too_soon`            | 400  | `deadline` is less than 60 s ahead                                          | Next relayer; if all refuse, prove again                 |
-| `ciphertext_mismatch`          | 400  | A ciphertext does not hash to its `ciphertextHashes` entry                  | Next relayer                                             |
-| `simulation_failed`            | 422  | `eth_call` reverts; see `reason`                                            | Next relayer; check the pool first if it may have landed |
-| `conflict`                     | 409  | Another in-flight transaction here spends one of these nullifiers           | Next relayer                                             |
-| `rate_limited`                 | 429  | Too many requests from this client; `retry-after` header in seconds         | Next relayer                                             |
-| `gas_price_too_high`           | 503  | Gas is above the relayer's limit                                            | Next relayer                                             |
-| `insufficient_relayer_balance` | 503  | The hot wallet cannot pay for gas                                           | Next relayer                                             |
-| `unavailable`                  | 503  | The relayer cannot reach its node, is full, or the request queued over 5 s  | Next relayer                                             |
-| `not_found`                    | 404  | Unknown path or job                                                         |                                                          |
-| `method_not_allowed`           | 405  | Wrong method; `allow` header lists the right one                            |                                                          |
-| `internal`                     | 500  | Anything else                                                               | Next relayer                                             |
+| Code                           | HTTP | Meaning                                                                                                         | For the wallet                                           |
+| ------------------------------ | ---- | --------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| `bad_request`                  | 400  | Malformed JSON or a field breaks the rules above                                                                | Next relayer                                             |
+| `payload_too_large`            | 413  | Body over 32 KiB                                                                                                | Next relayer                                             |
+| `unsupported_media_type`       | 415  | Not `application/json`                                                                                          | Next relayer                                             |
+| `unsupported_chain`            | 400  | This relayer does not serve the chain                                                                           | Next relayer                                             |
+| `unsupported_pool`             | 400  | This relayer does not serve the pool                                                                            | Next relayer                                             |
+| `relayer_must_be_zero`         | 400  | `extData.relayer` is not zero                                                                                   | Next relayer                                             |
+| `unsupported_transaction`      | 400  | A deposit, a native-coin payout to an address with code, or a swap of notes whose swap reverted here (`reason`) | Next relayer; if all refuse, send from the user's wallet |
+| `fee_too_low`                  | 400  | Below the quote, or below the worst-case gas cost right now (`requiredFee`)                                     | Next relayer                                             |
+| `deadline_too_soon`            | 400  | `deadline` is less than 60 s ahead                                                                              | Next relayer; if all refuse, prove again                 |
+| `ciphertext_mismatch`          | 400  | A ciphertext does not hash to its `ciphertextHashes` entry                                                      | Next relayer                                             |
+| `simulation_failed`            | 422  | `eth_call` reverts; see `reason`                                                                                | Next relayer; check the pool first if it may have landed |
+| `conflict`                     | 409  | Another in-flight transaction here spends one of these nullifiers                                               | Next relayer                                             |
+| `rate_limited`                 | 429  | Too many requests from this client; `retry-after` header in seconds                                             | Next relayer                                             |
+| `gas_price_too_high`           | 503  | Gas is above the relayer's limit                                                                                | Next relayer                                             |
+| `insufficient_relayer_balance` | 503  | The hot wallet cannot pay for gas                                                                               | Next relayer                                             |
+| `unavailable`                  | 503  | The relayer cannot reach its node, is full, or the request queued over 5 s                                      | Next relayer                                             |
+| `not_found`                    | 404  | Unknown path or job                                                                                             |                                                          |
+| `method_not_allowed`           | 405  | Wrong method; `allow` header lists the right one                                                                |                                                          |
+| `internal`                     | 500  | Anything else                                                                                                   | Next relayer                                             |
 
 ## Limits
 

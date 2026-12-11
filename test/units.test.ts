@@ -33,6 +33,7 @@ describe('loadConfig', () => {
       fee: 3_000_000_000_000_000n,
       maxGasPrice: 50_000_000_000n,
       minBalance: 0n,
+      swapMarginBps: 10,
     });
     expect(config).toMatchObject({
       host: '127.0.0.1',

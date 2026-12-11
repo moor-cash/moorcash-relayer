@@ -6,6 +6,8 @@ import {
   decodeErrorResult,
   defineChain,
   http,
+  isAddressEqual,
+  parseEventLogs,
   webSocket,
 } from 'viem';
 import type { Account, Address, Hex } from 'viem';
@@ -57,6 +59,11 @@ export interface ChainBackend {
    * `tx.gasprice` sees what it will see once mined; throws SimulationError when it reverts.
    */
   simulate(call: Call, gasFees: GasFees): Promise<void>;
+  /**
+   * `simulate` for a Pool.swap call, through eth_simulateV1 so the logs come back: returns the `amountOut` of the
+   * pool's SwapExecuted event, which tells how far above `minOut` the swap runs right now.
+   */
+  simulateSwap(call: Call, gasFees: GasFees): Promise<bigint>;
   estimateGas(call: Call, gasFees: GasFees): Promise<bigint>;
   fees(): Promise<FeeQuote>;
   balance(): Promise<bigint>;
@@ -93,6 +100,23 @@ export function viemBackend(config: ChainConfig, privateKey: Hex): ChainBackend 
       } catch (error) {
         throw new SimulationError(revertReason(error));
       }
+    },
+    async simulateSwap(call, gasFees) {
+      const [block] = await client.simulateBlocks({
+        blocks: [
+          { calls: [{ account: account.address, to: call.to, data: call.data, ...gasFees }] },
+        ],
+      });
+      const result = block?.calls[0];
+      if (!result) throw new Error('eth_simulateV1 returned no call result');
+      if (result.status !== 'success') throw new SimulationError(decodeRevert(result.data));
+      const executed = parseEventLogs({
+        abi: poolAbi,
+        eventName: 'SwapExecuted',
+        logs: result.logs ?? [],
+      }).filter((log) => isAddressEqual(log.address, call.to));
+      if (executed.length !== 1) throw new SimulationError('SwapExecuted missing');
+      return executed[0]!.args.amountOut;
     },
     async estimateGas(call, gasFees) {
       try {
@@ -150,7 +174,10 @@ export function viemBackend(config: ChainConfig, privateKey: Hex): ChainBackend 
 export function revertReason(error: unknown): string | undefined {
   if (!(error instanceof BaseError)) return undefined;
   const found = error.walk((e) => typeof (e as { data?: unknown }).data === 'string');
-  const data = (found as { data?: Hex } | null)?.data;
+  return decodeRevert((found as { data?: Hex } | null)?.data);
+}
+
+function decodeRevert(data: Hex | undefined): string | undefined {
   if (!data || data === '0x') return undefined;
   try {
     return decodeErrorResult({ abi: poolAbi, data }).errorName;

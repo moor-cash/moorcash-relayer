@@ -1,10 +1,15 @@
-import { getAddress, isAddress } from 'viem';
+import { encodeAbiParameters, getAddress, isAddress, keccak256 } from 'viem';
 import type { Address, Hex } from 'viem';
 
-/** Limits of docs/api.md. A real request is about 6 KB. */
+/** Limits of docs/api.md. A real request is about 6 KB, a swap a little more. */
 export const MAX_BODY_BYTES = 32 * 1024;
 export const PROOF_BYTES = 512;
 export const MAX_CIPHERTEXT_BYTES = 1024;
+/** A Uniswap v3 path of at most 8 hops (20 + 23 bytes per hop); the pool checks its ends. */
+export const MAX_PATH_BYTES = 20 + 23 * 8;
+/** Outputs of a proof: four main outputs and the fee output (ADR-0030 P3). */
+export const OUTPUTS = 5;
+const ZERO_WORD = `0x${'00'.repeat(32)}` as const;
 
 const UINT256_MAX = (1n << 256n) - 1n;
 const INT256_MIN = -(1n << 255n);
@@ -15,8 +20,10 @@ export interface PoolTransaction {
   proof: Hex;
   root: bigint;
   nullifiers: readonly [bigint, bigint, bigint];
-  commitments: readonly [bigint, bigint, bigint];
+  commitments: Five<bigint>;
 }
+
+type Five<T> = readonly [T, T, T, T, T];
 
 /** Pool.ExtData */
 export interface ExtData {
@@ -29,16 +36,49 @@ export interface ExtData {
   feeLaneMoorFee: bigint;
   deadline: bigint;
   token: Address;
-  ciphertextHashes: readonly [Hex, Hex, Hex];
+  ciphertextHashes: Five<Hex>;
+  /** keccak256(abi.encode(SwapData)) on a swap, zero otherwise. */
+  swapDataHash: Hex;
 }
 
-/** The body of POST /v1/relay once checked: the chain, the pool, and the three arguments of Pool.transact. */
+/** Pool.SwapData */
+export interface SwapData {
+  tokenOut: Address;
+  minOut: bigint;
+  path: Hex;
+  surplusP: bigint;
+  surplusCiphertextHash: Hex;
+}
+
+/**
+ * The body of POST /v1/relay once checked: the chain, the pool, and the arguments of Pool.transact, or of Pool.swap
+ * when `swap` is present.
+ */
 export interface RelayRequest {
   chainId: number;
   pool: Address;
   transaction: PoolTransaction;
   extData: ExtData;
-  ciphertexts: readonly [Hex, Hex, Hex];
+  ciphertexts: Five<Hex>;
+  swap?: { data: SwapData; surplusCiphertext: Hex };
+}
+
+const SWAP_DATA_TYPE = [
+  {
+    type: 'tuple',
+    components: [
+      { name: 'tokenOut', type: 'address' },
+      { name: 'minOut', type: 'uint128' },
+      { name: 'path', type: 'bytes' },
+      { name: 'surplusP', type: 'uint256' },
+      { name: 'surplusCiphertextHash', type: 'bytes32' },
+    ],
+  },
+] as const;
+
+/** keccak256(abi.encode(SwapData)), as Pool.swap checks it against ExtData.swapDataHash. */
+export function swapDataHash(data: SwapData): Hex {
+  return keccak256(encodeAbiParameters(SWAP_DATA_TYPE, [data]));
 }
 
 export class ValidationError extends Error {
@@ -52,7 +92,15 @@ type Json = Record<string, unknown>;
  * chain call. Numbers are decimal strings (JSON numbers lose precision past 2^53), byte strings are 0x hex.
  */
 export function parseRelayRequest(input: unknown): RelayRequest {
-  const body = object(input, 'body', ['chainId', 'pool', 'transaction', 'extData', 'ciphertexts']);
+  const isSwap = typeof input === 'object' && input !== null && 'swapData' in input;
+  const body = object(input, 'body', [
+    'chainId',
+    'pool',
+    'transaction',
+    'extData',
+    'ciphertexts',
+    ...(isSwap ? ['swapData', 'surplusCiphertext'] : []),
+  ]);
   const chainId = body.chainId;
   if (typeof chainId !== 'number' || !Number.isSafeInteger(chainId) || chainId <= 0) {
     throw new ValidationError('chainId must be a positive integer');
@@ -74,15 +122,16 @@ export function parseRelayRequest(input: unknown): RelayRequest {
     'deadline',
     'token',
     'ciphertextHashes',
+    'swapDataHash',
   ]);
-  return {
+  const request: RelayRequest = {
     chainId,
     pool: address(body.pool, 'pool'),
     transaction: {
       proof: bytes(txn.proof, 'transaction.proof', PROOF_BYTES, PROOF_BYTES),
       root: uint(txn.root, 'transaction.root'),
       nullifiers: triple(txn.nullifiers, 'transaction.nullifiers', uint),
-      commitments: triple(txn.commitments, 'transaction.commitments', uint),
+      commitments: five(txn.commitments, 'transaction.commitments', uint),
     },
     extData: {
       recipient: address(ext.recipient, 'extData.recipient'),
@@ -94,13 +143,56 @@ export function parseRelayRequest(input: unknown): RelayRequest {
       feeLaneMoorFee: uint(ext.feeLaneMoorFee, 'extData.feeLaneMoorFee'),
       deadline: uint(ext.deadline, 'extData.deadline'),
       token: address(ext.token, 'extData.token'),
-      ciphertextHashes: triple(ext.ciphertextHashes, 'extData.ciphertextHashes', (v, name) =>
+      ciphertextHashes: five(ext.ciphertextHashes, 'extData.ciphertextHashes', (v, name) =>
         bytes(v, name, 32, 32),
       ),
+      swapDataHash: bytes(ext.swapDataHash, 'extData.swapDataHash', 32, 32),
     },
-    ciphertexts: triple(body.ciphertexts, 'ciphertexts', (v, name) =>
+    ciphertexts: five(body.ciphertexts, 'ciphertexts', (v, name) =>
       bytes(v, name, 1, MAX_CIPHERTEXT_BYTES),
     ),
+  };
+  if (!isSwap) {
+    if (request.extData.swapDataHash !== ZERO_WORD) {
+      throw new ValidationError('extData.swapDataHash must be zero without swapData');
+    }
+    return request;
+  }
+  const swap = object(body.swapData, 'swapData', [
+    'tokenOut',
+    'minOut',
+    'path',
+    'surplusP',
+    'surplusCiphertextHash',
+  ]);
+  const data: SwapData = {
+    tokenOut: address(swap.tokenOut, 'swapData.tokenOut'),
+    minOut: uint(swap.minOut, 'swapData.minOut'),
+    path: bytes(swap.path, 'swapData.path', 43, MAX_PATH_BYTES),
+    surplusP: uint(swap.surplusP, 'swapData.surplusP'),
+    surplusCiphertextHash: bytes(
+      swap.surplusCiphertextHash,
+      'swapData.surplusCiphertextHash',
+      32,
+      32,
+    ),
+  };
+  if (data.minOut >= 1n << 128n)
+    throw new ValidationError('swapData.minOut does not fit in uint128');
+  if (swapDataHash(data) !== request.extData.swapDataHash) {
+    throw new ValidationError('extData.swapDataHash does not match swapData');
+  }
+  return {
+    ...request,
+    swap: {
+      data,
+      surplusCiphertext: bytes(
+        body.surplusCiphertext,
+        'surplusCiphertext',
+        1,
+        MAX_CIPHERTEXT_BYTES,
+      ),
+    },
   };
 }
 
@@ -121,10 +213,24 @@ function triple<T>(
   name: string,
   item: (v: unknown, name: string) => T,
 ): readonly [T, T, T] {
-  if (!Array.isArray(value) || value.length !== 3) {
-    throw new ValidationError(`${name} must be an array of three`);
+  return list(value, name, 3, 'three', item) as unknown as readonly [T, T, T];
+}
+
+function five<T>(value: unknown, name: string, item: (v: unknown, name: string) => T): Five<T> {
+  return list(value, name, OUTPUTS, 'five', item) as unknown as Five<T>;
+}
+
+function list<T>(
+  value: unknown,
+  name: string,
+  length: number,
+  word: string,
+  item: (v: unknown, name: string) => T,
+): T[] {
+  if (!Array.isArray(value) || value.length !== length) {
+    throw new ValidationError(`${name} must be an array of ${word}`);
   }
-  return [item(value[0], `${name}[0]`), item(value[1], `${name}[1]`), item(value[2], `${name}[2]`)];
+  return value.map((v, i) => item(v, `${name}[${i}]`));
 }
 
 function uint(value: unknown, name: string): bigint {

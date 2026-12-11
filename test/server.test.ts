@@ -11,7 +11,19 @@ import { NATIVE_FEE_KEY, Relayer } from '../src/relayer';
 import type { ChainRuntime } from '../src/relayer';
 import { createRelayServer } from '../src/server';
 import { parseRelayRequest } from '../src/validate';
-import { CHAIN_ID, FEE, FakeChain, GWEI, POOL, RELAYER, chainConfig, relayBody } from './helpers';
+import {
+  CHAIN_ID,
+  FEE,
+  FakeChain,
+  GWEI,
+  POOL,
+  RELAYER,
+  TOKEN_IN,
+  TOKEN_OUT,
+  chainConfig,
+  relayBody,
+  swapRelayBody,
+} from './helpers';
 
 let server: Server | undefined;
 let logs: string[] = [];
@@ -144,7 +156,7 @@ describe('POST /v1/relay', () => {
     [
       'a ciphertext hash that does not match',
       {
-        ciphertextHashes: ['0x' + '00'.repeat(32), '0x' + '00'.repeat(32), '0x' + '00'.repeat(32)],
+        ciphertextHashes: Array.from({ length: 5 }, () => '0x' + '00'.repeat(32)),
       },
       400,
       'ciphertext_mismatch',
@@ -254,6 +266,100 @@ describe('POST /v1/relay', () => {
     const tokenWithdrawal = { extAmount: '-1000', recipient: contract, token: POOL };
     expect((await post(relayBody(tokenWithdrawal, ['41', '42', '43']))).status).toBe(200);
     expect(chain.sent).toHaveLength(1);
+  });
+
+  it('relays a Private Swap as Pool.swap with its swap data and surplus ciphertext', async () => {
+    const { chain, post } = await start();
+    const body = swapRelayBody();
+    const response = await post(body);
+    expect(response.status).toBe(200);
+    const { functionName, args } = decodeFunctionData({
+      abi: poolAbi,
+      data: chain.sent[0]!.call.data,
+    });
+    if (functionName !== 'swap') throw new Error('not a swap call');
+    expect(args[1].token).toBe(TOKEN_IN);
+    expect(args[1].extAmount).toBe(-998n);
+    expect(args[2]).toEqual({
+      tokenOut: TOKEN_OUT,
+      minOut: 1000n,
+      path: body.swapData.path,
+      surplusP: 12345n,
+      surplusCiphertextHash: body.swapData.surplusCiphertextHash,
+    });
+    expect(args[3]).toHaveLength(5);
+    expect(args[4]).toBe(body.surplusCiphertext);
+  });
+
+  it('relays a native-coin swap input: it pays nobody outside the pool', async () => {
+    const { chain, post } = await start();
+    const body = swapRelayBody({ path: `0x${'ee'.repeat(20)}000bb8${TOKEN_OUT.slice(2)}` });
+    body.extData.token = '0x0000000000000000000000000000000000000000';
+    expect((await post(body)).status).toBe(200);
+    expect(chain.sent).toHaveLength(1);
+  });
+
+  it('refuses swap data that does not match its hash, or a surplus ciphertext that does not', async () => {
+    const { chain, post } = await start();
+    const tampered = swapRelayBody();
+    tampered.swapData.minOut = '1';
+    expect(await errorOf(await post(tampered))).toMatchObject({
+      status: 400,
+      code: 'bad_request',
+    });
+    const wrongSurplus = swapRelayBody();
+    wrongSurplus.surplusCiphertext = `0x${'0e'.repeat(316)}`;
+    expect(await errorOf(await post(wrongSurplus))).toMatchObject({ code: 'ciphertext_mismatch' });
+    const hashWithoutData = relayBody({ swapDataHash: `0x${'01'.repeat(32)}` });
+    expect(await errorOf(await post(hashWithoutData))).toMatchObject({ code: 'bad_request' });
+    const { surplusCiphertext: _, ...halfSwap } = swapRelayBody();
+    expect(await errorOf(await post(halfSwap))).toMatchObject({ code: 'bad_request' });
+    expect(chain.sent).toHaveLength(0);
+  });
+
+  it('passes on a swap the simulation finds would revert below minOut and sends nothing', async () => {
+    const chain = new FakeChain();
+    chain.revert = 'Too little received';
+    const { post } = await start(chain);
+    expect(await errorOf(await post(swapRelayBody()))).toMatchObject({
+      status: 422,
+      code: 'simulation_failed',
+      reason: 'Too little received',
+    });
+    expect(chain.sent).toHaveLength(0);
+  });
+
+  it('refuses a swap whose simulated output runs too close to minOut', async () => {
+    const chain = new FakeChain();
+    const { post } = await start(chain);
+    chain.swapOut = 1_000n;
+    expect(await errorOf(await post(swapRelayBody()))).toMatchObject({
+      status: 422,
+      code: 'simulation_failed',
+      reason: 'slippage_too_tight',
+    });
+    expect(chain.sent).toHaveLength(0);
+    // The test margin is 10 bps: 1001 clears a minOut of 1000.
+    chain.swapOut = 1_001n;
+    expect((await post(swapRelayBody())).status).toBe(200);
+    expect(chain.sent).toHaveLength(1);
+  });
+
+  it('refuses for a while a swap spending notes of a swap that reverted on chain', async () => {
+    const chain = new FakeChain();
+    chain.receipt = { status: 'reverted', blockNumber: 9n, gasUsed: 1n, effectiveGasPrice: 1n };
+    const { post } = await start(chain);
+    expect((await post(swapRelayBody())).status).toBe(200);
+    chain.mine();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await errorOf(await post(swapRelayBody({ minOut: '900' })))).toMatchObject({
+      status: 400,
+      code: 'unsupported_transaction',
+      reason: 'swap_reverted',
+    });
+    // A plain send of the same notes is not affected: its simulation stays valid until the notes move.
+    expect((await post(relayBody({}, ['31', '40', '41']))).status).toBe(200);
+    expect(chain.sent).toHaveLength(2);
   });
 
   it('answers a repeated request that arrives while the first is still pending with the same sent job', async () => {
