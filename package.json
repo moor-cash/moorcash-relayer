@@ -20,7 +20,7 @@
     "format:check": "prettier --check ."
   },
   "dependencies": {
-    "@moor/contracts": "github:moorcash/moor-core#a24ccce97ed391166d2dcfbd931f71459d9044e7&path:packages/contracts",
+    "@moor/contracts": "github:moorcash/moor-core#79654fd5af8cfd0b8cc0fe0e09430b13eb3a1022&path:packages/contracts",
     "tsx": "4.23.15",
     "viem": "2.58.10"
   },

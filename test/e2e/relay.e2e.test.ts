@@ -292,6 +292,8 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
       parseEther('0.001'),
       venue.router,
       venue.weth,
+      // No sanctions oracle on the local chain (ADR-0037).
+      zeroAddress,
     ]);
     pool = await readPoolContext(client, poolAddress);
     const stakeToken = await deploy(forgeBytecode('MockTokens.sol', 'MockERC20'));
