@@ -130,15 +130,11 @@ the cost of being listed (see `RelayerRegistry.sol`).
 The relayer uses `@moor/contracts` (Pool and RelayerRegistry ABIs) at run time, pinned to a moor-core commit:
 
 ```json
-"@moor/contracts": "github:moorcash/moor-core#7397c9fdb6e58e59262a386ab18b813f07963d57&path:packages/contracts"
+"@moor/contracts": "github:moorcash/moor-core#a24ccce97ed391166d2dcfbd931f71459d9044e7&path:packages/contracts"
 ```
 
 To move to a newer moor-core, change the commit in that line and run `pnpm install`. For local development against
 an unpushed moor-core change, the same line can point at `link:../moor-core/packages/contracts`.
-
-**Right now `package.json` points at the local link**, because the ADR-0030 migration (five outputs, the 15-word
-ExtData, `Pool.swap`) is not committed in moor-core yet. Before this repository is committed, pin it again to the
-moor-core commit that contains that work and run `pnpm install`; the lockfile changes with it.
 
 moor-core is private, so the machine installing needs read access to it (an SSH key or a token in git's credential
 helper). The packages ship TypeScript source, which is why the service runs with `tsx`. `@moor/shielded` stays a local
@@ -161,7 +157,7 @@ The end-to-end test needs Foundry (`anvil`, `forge`) and the UNSAFE proving key 
 stakes it with the CLI code, next to a second listed relayer that is broken on purpose. Alice (account 1) deposits ETH
 and USDC herself, then sends 250 USDC to Bob through the relayer with `RelayClient`. It checks that the transaction's
 sender is the relayer's hot wallet, that the hot wallet gained exactly `relayerFee` minus the gas it paid, that the
-native vault accrued exactly `feeLaneMoorFee`, and that Bob's scanner finds the note. Then two failovers: the broken
+native vault accrued no MOOR fee on the relayer fee (ADR-0033), and that Bob's scanner finds the note. Then two failovers: the broken
 relayer at the same fee answers 500 and the same proof goes to the real one; the broken relayer quotes less and never
 answers, and after the timeout the user is asked to accept the real relayer's higher fee (the test's callback says
 yes) and the send is proved again with it; then a declined increase stops the send with `fee_increase_declined`,

@@ -38,6 +38,7 @@ export function relayBody(
       root: '42',
       nullifiers,
       commitments: ['21', '22', '23', '24', '25'],
+      assocRoot: '0',
     },
     extData: {
       recipient: zeroAddress,
@@ -46,7 +47,6 @@ export function relayBody(
       relayerFee: FEE.toString(),
       refund: '0',
       moorFee: '0',
-      feeLaneMoorFee: '3000000000000',
       deadline: '2000000000',
       token: zeroAddress,
       ciphertextHashes: ciphertexts.map((c) => keccak256(c as Hex)),

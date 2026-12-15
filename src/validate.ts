@@ -21,6 +21,8 @@ export interface PoolTransaction {
   root: bigint;
   nullifiers: readonly [bigint, bigint, bigint];
   commitments: Five<bigint>;
+  /** Root of the association set the proof used, 0 for none (ADR-0034). The relayer never judges it. */
+  assocRoot: bigint;
 }
 
 type Five<T> = readonly [T, T, T, T, T];
@@ -33,7 +35,6 @@ export interface ExtData {
   relayerFee: bigint;
   refund: bigint;
   moorFee: bigint;
-  feeLaneMoorFee: bigint;
   deadline: bigint;
   token: Address;
   ciphertextHashes: Five<Hex>;
@@ -110,6 +111,7 @@ export function parseRelayRequest(input: unknown): RelayRequest {
     'root',
     'nullifiers',
     'commitments',
+    'assocRoot',
   ]);
   const ext = object(body.extData, 'extData', [
     'recipient',
@@ -118,7 +120,6 @@ export function parseRelayRequest(input: unknown): RelayRequest {
     'relayerFee',
     'refund',
     'moorFee',
-    'feeLaneMoorFee',
     'deadline',
     'token',
     'ciphertextHashes',
@@ -132,6 +133,7 @@ export function parseRelayRequest(input: unknown): RelayRequest {
       root: uint(txn.root, 'transaction.root'),
       nullifiers: triple(txn.nullifiers, 'transaction.nullifiers', uint),
       commitments: five(txn.commitments, 'transaction.commitments', uint),
+      assocRoot: uint(txn.assocRoot, 'transaction.assocRoot'),
     },
     extData: {
       recipient: address(ext.recipient, 'extData.recipient'),
@@ -140,7 +142,6 @@ export function parseRelayRequest(input: unknown): RelayRequest {
       relayerFee: uint(ext.relayerFee, 'extData.relayerFee'),
       refund: uint(ext.refund, 'extData.refund'),
       moorFee: uint(ext.moorFee, 'extData.moorFee'),
-      feeLaneMoorFee: uint(ext.feeLaneMoorFee, 'extData.feeLaneMoorFee'),
       deadline: uint(ext.deadline, 'extData.deadline'),
       token: address(ext.token, 'extData.token'),
       ciphertextHashes: five(ext.ciphertextHashes, 'extData.ciphertextHashes', (v, name) =>

@@ -380,6 +380,7 @@ export function calldata(request: RelayRequest): Hex {
     root: txn.root,
     nullifiers: [...txn.nullifiers] as [bigint, bigint, bigint],
     commitments: [...txn.commitments] as Five<bigint>,
+    assocRoot: txn.assocRoot,
   };
   const extArg = { ...ext, ciphertextHashes: [...ext.ciphertextHashes] as Five<Hex> };
   const ciphertextArgs = [...ciphertexts] as Five<Hex>;

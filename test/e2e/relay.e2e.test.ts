@@ -396,30 +396,23 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     expect(receipt.from.toLowerCase()).not.toBe(aliceWallet.account.address.toLowerCase());
     expect(receipt.to?.toLowerCase()).toBe(pool.address.toLowerCase());
 
-    const { relayerFee, feeLaneMoorFee } = result.tx.fees;
+    const { relayerFee } = result.tx.fees;
     expect(relayerFee).toBe(RELAYER_FEE);
-    const expectedMoorFee = await client.readContract({
-      address: pool.address,
-      abi: poolAbi,
-      functionName: 'moorFee',
-      args: [relayerFee + feeLaneMoorFee],
-    });
-    expect(feeLaneMoorFee).toBe(expectedMoorFee);
     const gasCost = receipt.gasUsed * receipt.effectiveGasPrice;
     expect((await nativeBalance(hotWallet)) - balanceBefore).toBe(relayerFee - gasCost);
-    expect((await nativeVaultFees()) - vaultBefore).toBe(feeLaneMoorFee);
+    // No MOOR fee on the relayer fee (ADR-0033 F1).
+    expect((await nativeVaultFees()) - vaultBefore).toBe(0n);
 
     const bobScanner = await scannerFor(bob);
     const found = await bobScanner.sync();
     expect(found.found.map((n) => n.note.value)).toEqual([250n * USDC_UNIT]);
     await aliceScanner.sync();
     expect(aliceScanner.balance(usdcAsset)).toBe(750n * USDC_UNIT);
-    expect(aliceScanner.balance(pool.feeAsset)).toBe(parseEther('1') - relayerFee - feeLaneMoorFee);
+    expect(aliceScanner.balance(pool.feeAsset)).toBe(parseEther('1') - relayerFee);
 
     console.warn(
       `relayed send: sender ${receipt.from}, relayer fee ${relayerFee} wei, gas ${receipt.gasUsed} x ` +
-        `${receipt.effectiveGasPrice} = ${gasCost} wei, relayer net ${relayerFee - gasCost} wei, ` +
-        `fee-lane MOOR fee ${feeLaneMoorFee} wei to the native vault`,
+        `${receipt.effectiveGasPrice} = ${gasCost} wei, relayer net ${relayerFee - gasCost} wei`,
     );
 
     // The relayer's log has the job and the hash, and none of the request.
@@ -590,7 +583,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     await aliceScanner.sync();
     expect(aliceScanner.balance(usdcAsset)).toBe(570n * USDC_UNIT);
     expect(aliceScanner.balance(pool.feeAsset)).toBe(
-      ethBefore - swapped.tx.fees.relayerFee - swapped.tx.fees.feeLaneMoorFee + ethOut,
+      ethBefore - swapped.tx.fees.relayerFee + ethOut,
     );
     expect(aliceScanner.swaps()).toHaveLength(1);
     console.warn(`relayed swap: gas ${swapReceipt.gasUsed}`);
