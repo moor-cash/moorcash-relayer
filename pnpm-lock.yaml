@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@moor/contracts':
-        specifier: github:moorcash/moor-core#79654fd5af8cfd0b8cc0fe0e09430b13eb3a1022&path:packages/contracts
-        version: git+https://github.com/moorcash/moor-core.git#79654fd5af8cfd0b8cc0fe0e09430b13eb3a1022&path:packages/contracts
+        specifier: github:moorcash/moor-core#0ac701f0baf758ab40a7be5745f4266d6b74ac9d&path:packages/contracts
+        version: git+https://github.com/moorcash/moor-core.git#0ac701f0baf758ab40a7be5745f4266d6b74ac9d&path:packages/contracts
       tsx:
         specifier: 4.23.15
         version: 4.23.15
@@ -297,8 +297,8 @@ packages:
   '@keyv/serialize@1.1.1':
     resolution: {integrity: sha512-dXn3FZhPv0US+7dtJsIi2R+c7qWYiReoEh5zUntWCf4oSpMNib8FDhSoed6m3QyZdx5hK7iLFkYk3rNxwt8vTA==}
 
-  '@moor/contracts@git+https://github.com/moorcash/moor-core.git#79654fd5af8cfd0b8cc0fe0e09430b13eb3a1022&path:packages/contracts':
-    resolution: {commit: 79654fd5af8cfd0b8cc0fe0e09430b13eb3a1022, path: packages/contracts, repo: https://github.com/moorcash/moor-core.git, type: git}
+  '@moor/contracts@git+https://github.com/moorcash/moor-core.git#0ac701f0baf758ab40a7be5745f4266d6b74ac9d&path:packages/contracts':
+    resolution: {commit: 0ac701f0baf758ab40a7be5745f4266d6b74ac9d, path: packages/contracts, repo: https://github.com/moorcash/moor-core.git, type: git}
     version: 0.0.0
 
   '@noble/ciphers@1.3.0':
@@ -1272,7 +1272,7 @@ snapshots:
 
   '@keyv/serialize@1.1.1': {}
 
-  '@moor/contracts@git+https://github.com/moorcash/moor-core.git#79654fd5af8cfd0b8cc0fe0e09430b13eb3a1022&path:packages/contracts': {}
+  '@moor/contracts@git+https://github.com/moorcash/moor-core.git#0ac701f0baf758ab40a7be5745f4266d6b74ac9d&path:packages/contracts': {}
 
   '@noble/ciphers@1.3.0': {}
 

@@ -130,7 +130,7 @@ the cost of being listed (see `RelayerRegistry.sol`).
 The relayer uses `@moor/contracts` (Pool and RelayerRegistry ABIs) at run time, pinned to a moor-core commit:
 
 ```json
-"@moor/contracts": "github:moorcash/moor-core#79654fd5af8cfd0b8cc0fe0e09430b13eb3a1022&path:packages/contracts"
+"@moor/contracts": "github:moorcash/moor-core#0ac701f0baf758ab40a7be5745f4266d6b74ac9d&path:packages/contracts"
 ```
 
 To move to a newer moor-core, change the commit in that line and run `pnpm install`. For local development against
