@@ -1,11 +1,11 @@
 import { randomBytes } from 'node:crypto';
 
-import { poolAbi } from '@moor/contracts';
+import { poolAbi, relayRouterAbi } from '@moor/contracts';
 import { encodeFunctionData, keccak256 } from 'viem';
-import type { Address, Hex } from 'viem';
+import type { Hex } from 'viem';
 
 import { SimulationError } from './chain';
-import type { ChainBackend } from './chain';
+import type { Call, ChainBackend } from './chain';
 import type { ChainConfig } from './config';
 import type { Logger } from './log';
 import type { RelayRequest } from './validate';
@@ -176,7 +176,10 @@ export class Relayer {
       throw new RelayError('ciphertext_mismatch', 'surplusCiphertext does not match its hash');
     }
 
-    const call = { to: request.pool, data: calldata(request) };
+    const router = config.router;
+    const call = router
+      ? { to: router, data: routerCalldata(request), pool: request.pool }
+      : { to: request.pool, data: calldata(request), pool: request.pool };
     const calldataHash = keccak256(call.data);
     this.sweep();
     if (
@@ -236,7 +239,7 @@ export class Relayer {
 
   private async submit(
     { config, backend }: ChainRuntime,
-    call: { to: Address; data: Hex },
+    call: Call,
     request: RelayRequest,
     queuedAt: number,
   ): Promise<Hex> {
@@ -373,17 +376,8 @@ export class Relayer {
 
 /** Pool.transact, or Pool.swap when the request carries swap data. */
 export function calldata(request: RelayRequest): Hex {
-  const { transaction: txn, extData: ext, ciphertexts, swap } = request;
-  type Five<T> = [T, T, T, T, T];
-  const txnArg = {
-    proof: txn.proof,
-    root: txn.root,
-    nullifiers: [...txn.nullifiers] as [bigint, bigint, bigint],
-    commitments: [...txn.commitments] as Five<bigint>,
-    assocRoot: txn.assocRoot,
-  };
-  const extArg = { ...ext, ciphertextHashes: [...ext.ciphertextHashes] as Five<Hex> };
-  const ciphertextArgs = [...ciphertexts] as Five<Hex>;
+  const { txnArg, extArg, ciphertextArgs } = callArgs(request);
+  const { swap } = request;
   if (swap) {
     return encodeFunctionData({
       abi: poolAbi,
@@ -396,6 +390,39 @@ export function calldata(request: RelayRequest): Hex {
     functionName: 'transact',
     args: [txnArg, extArg, ciphertextArgs],
   });
+}
+
+/** The same transaction through the relay router, which burns part of this relayer's stake first (ADR-0043 F3). */
+export function routerCalldata(request: RelayRequest): Hex {
+  const { txnArg, extArg, ciphertextArgs } = callArgs(request);
+  const { swap, pool } = request;
+  if (swap) {
+    return encodeFunctionData({
+      abi: relayRouterAbi,
+      functionName: 'swap',
+      args: [pool, txnArg, extArg, swap.data, ciphertextArgs, swap.surplusCiphertext],
+    });
+  }
+  return encodeFunctionData({
+    abi: relayRouterAbi,
+    functionName: 'transact',
+    args: [pool, txnArg, extArg, ciphertextArgs],
+  });
+}
+
+function callArgs(request: RelayRequest) {
+  const { transaction: txn, extData: ext, ciphertexts } = request;
+  type Five<T> = [T, T, T, T, T];
+  const txnArg = {
+    proof: txn.proof,
+    root: txn.root,
+    nullifiers: [...txn.nullifiers] as [bigint, bigint, bigint],
+    commitments: [...txn.commitments] as Five<bigint>,
+    assocRoot: txn.assocRoot,
+  };
+  const extArg = { ...ext, ciphertextHashes: [...ext.ciphertextHashes] as Five<Hex> };
+  const ciphertextArgs = [...ciphertexts] as Five<Hex>;
+  return { txnArg, extArg, ciphertextArgs };
 }
 
 /**

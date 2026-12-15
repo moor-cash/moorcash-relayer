@@ -16,6 +16,7 @@ export const chainConfig: ChainConfig = {
   chainId: CHAIN_ID,
   rpcUrl: 'http://127.0.0.1:1',
   pools: [POOL],
+  router: null,
   fee: FEE,
   maxGasPrice: 50n * GWEI,
   minBalance: 0n,

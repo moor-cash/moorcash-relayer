@@ -10,6 +10,11 @@ export interface ChainConfig {
   rpcUrl: string;
   /** Pools this relayer submits to on this chain, checksummed. */
   pools: readonly Address[];
+  /**
+   * The registry's relay router on this chain (ADR-0043 F3). When set, every transaction goes through it, which burns
+   * part of this relayer's stake per relayed transaction; the app offers relayers that send through it.
+   */
+  router: Address | null;
   /** Fixed relayer fee in wei of the native coin, the same for every transaction (never a percentage). */
   fee: bigint;
   /** Refuse to submit while the network asks more than this per gas, in wei. */
@@ -86,10 +91,14 @@ export function loadConfig(env: Env = process.env): Config {
       return getAddress(pool);
     });
     if (pools.length === 0) throw new ConfigError(`${prefix}POOLS lists no pool`);
+    const routerText = env[`${prefix}ROUTER`];
+    if (routerText && !isAddress(routerText, { strict: false }))
+      throw new ConfigError(`${prefix}ROUTER is not an address`);
     chains.set(chainId, {
       chainId,
       rpcUrl,
       pools,
+      router: routerText ? getAddress(routerText) : null,
       fee: wei(required(env, `${prefix}FEE`), `${prefix}FEE`),
       maxGasPrice: wei(required(env, `${prefix}MAX_GAS_PRICE`), `${prefix}MAX_GAS_PRICE`),
       minBalance: wei(env[`${prefix}MIN_BALANCE`] ?? '0', `${prefix}MIN_BALANCE`),

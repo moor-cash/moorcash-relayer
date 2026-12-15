@@ -44,24 +44,25 @@ the proxy's. Configure the proxy not to write access logs, or to drop the client
 
 All configuration is environment variables. Amounts are in wei of the chain's native coin.
 
-| Variable                            | Default              | Meaning                                                                                          |
-| ----------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------ |
-| `RELAYER_CHAINS`                    | required             | Chain ids served, comma separated                                                                |
-| `RELAYER_<chainId>_RPC_URL`         | required             | RPC endpoint (http(s) or ws(s))                                                                  |
-| `RELAYER_<chainId>_POOLS`           | required             | Pool addresses on that chain, comma separated                                                    |
-| `RELAYER_<chainId>_FEE`             | required             | Fixed fee per transaction, published at `/fees`                                                  |
-| `RELAYER_<chainId>_MAX_GAS_PRICE`   | required             | Refuse to submit while gas is above this, and never offer more per gas                           |
-| `RELAYER_<chainId>_MIN_BALANCE`     | `0`                  | Keep at least this on the hot wallet after paying a transaction's maximum gas                    |
-| `RELAYER_<chainId>_SWAP_MARGIN_BPS` | `10`                 | Relay a swap only if its simulated output beats `minOut` by this many basis points (provisional) |
-| `RELAYER_PRIVATE_KEY_FILE`          |                      | File holding the hot wallet key (preferred)                                                      |
-| `RELAYER_PRIVATE_KEY`               |                      | The key itself; removed from the environment once read                                           |
-| `RELAYER_HOST` / `RELAYER_PORT`     | `127.0.0.1` / `8080` | Listen address                                                                                   |
-| `RELAYER_RATE_LIMIT`                | `6`                  | Relay requests per client per minute                                                             |
-| `RELAYER_READ_RATE_LIMIT`           | `120`                | Other requests per client per minute                                                             |
-| `RELAYER_TRUST_PROXY_HOPS`          | `0`                  | Reverse proxies in front whose `X-Forwarded-For` entries are trusted                             |
-| `RELAYER_MIN_DEADLINE_SECONDS`      | `60`                 | How far ahead a transaction's deadline must be                                                   |
-| `RELAYER_CONFIRMATIONS`             | `1`                  | Blocks before a job shows `confirmed`                                                            |
-| `RELAYER_LOG_LEVEL`                 | `info`               | `debug`, `info`, `warn` or `error`                                                               |
+| Variable                            | Default              | Meaning                                                                                                                                                                                              |
+| ----------------------------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `RELAYER_CHAINS`                    | required             | Chain ids served, comma separated                                                                                                                                                                    |
+| `RELAYER_<chainId>_RPC_URL`         | required             | RPC endpoint (http(s) or ws(s))                                                                                                                                                                      |
+| `RELAYER_<chainId>_POOLS`           | required             | Pool addresses on that chain, comma separated                                                                                                                                                        |
+| `RELAYER_<chainId>_ROUTER`          | optional             | The registry's relay router on that chain; every transaction then goes through it, which burns part of this relayer's stake per transaction (ADR-0043). The app offers relayers that send through it |
+| `RELAYER_<chainId>_FEE`             | required             | Fixed fee per transaction, published at `/fees`                                                                                                                                                      |
+| `RELAYER_<chainId>_MAX_GAS_PRICE`   | required             | Refuse to submit while gas is above this, and never offer more per gas                                                                                                                               |
+| `RELAYER_<chainId>_MIN_BALANCE`     | `0`                  | Keep at least this on the hot wallet after paying a transaction's maximum gas                                                                                                                        |
+| `RELAYER_<chainId>_SWAP_MARGIN_BPS` | `10`                 | Relay a swap only if its simulated output beats `minOut` by this many basis points (provisional)                                                                                                     |
+| `RELAYER_PRIVATE_KEY_FILE`          |                      | File holding the hot wallet key (preferred)                                                                                                                                                          |
+| `RELAYER_PRIVATE_KEY`               |                      | The key itself; removed from the environment once read                                                                                                                                               |
+| `RELAYER_HOST` / `RELAYER_PORT`     | `127.0.0.1` / `8080` | Listen address                                                                                                                                                                                       |
+| `RELAYER_RATE_LIMIT`                | `6`                  | Relay requests per client per minute                                                                                                                                                                 |
+| `RELAYER_READ_RATE_LIMIT`           | `120`                | Other requests per client per minute                                                                                                                                                                 |
+| `RELAYER_TRUST_PROXY_HOPS`          | `0`                  | Reverse proxies in front whose `X-Forwarded-For` entries are trusted                                                                                                                                 |
+| `RELAYER_MIN_DEADLINE_SECONDS`      | `60`                 | How far ahead a transaction's deadline must be                                                                                                                                                       |
+| `RELAYER_CONFIRMATIONS`             | `1`                  | Blocks before a job shows `confirmed`                                                                                                                                                                |
+| `RELAYER_LOG_LEVEL`                 | `info`               | `debug`, `info`, `warn` or `error`                                                                                                                                                                   |
 
 Pick the fee per chain from the gas a relayed transaction uses: about 1.03 million gas on the local test chain (the
 BLS12-381 pairing check is most of it). The relayer refuses a transaction whose fee would not cover its gas at the
@@ -130,7 +131,7 @@ the cost of being listed (see `RelayerRegistry.sol`).
 The relayer uses `@moor/contracts` (Pool and RelayerRegistry ABIs) at run time, pinned to a moor-core commit:
 
 ```json
-"@moor/contracts": "github:moorcash/moor-core#0ac701f0baf758ab40a7be5745f4266d6b74ac9d&path:packages/contracts"
+"@moor/contracts": "github:moorcash/moor-core#7a676a27bbc96b908d3c14aa0dfc24f0da8e600f&path:packages/contracts"
 ```
 
 To move to a newer moor-core, change the commit in that line and run `pnpm install`. For local development against

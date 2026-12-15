@@ -4,10 +4,11 @@ import type { Server } from 'node:http';
 import { decodeFunctionData } from 'viem';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { poolAbi } from '@moor/contracts';
+import { poolAbi, relayRouterAbi } from '@moor/contracts';
 
 import { createLogger } from '../src/log';
 import { NATIVE_FEE_KEY, Relayer } from '../src/relayer';
+import type { ChainConfig } from '../src/config';
 import type { ChainRuntime } from '../src/relayer';
 import { createRelayServer } from '../src/server';
 import { parseRelayRequest } from '../src/validate';
@@ -37,11 +38,13 @@ afterEach(async () => {
   logs = [];
 });
 
-async function start(chain = new FakeChain(), limits = { relay: 100, read: 100 }) {
+async function start(
+  chain = new FakeChain(),
+  limits = { relay: 100, read: 100 },
+  config: ChainConfig = chainConfig,
+) {
   const log = createLogger('debug', (line) => logs.push(line));
-  const chains = new Map<number, ChainRuntime>([
-    [CHAIN_ID, { config: chainConfig, backend: chain }],
-  ]);
+  const chains = new Map<number, ChainRuntime>([[CHAIN_ID, { config, backend: chain }]]);
   const relayer = new Relayer({ chains, minDeadlineSeconds: 60, confirmations: 1, log });
   server = createRelayServer({
     relayer,
@@ -136,6 +139,22 @@ describe('POST /v1/relay', () => {
     const text = logs.join('\n');
     expect(text).not.toContain('127.0.0.1');
     expect(text).not.toContain('ab'.repeat(64));
+  });
+
+  it('sends through the relay router when the chain has one, naming the pool', async () => {
+    const router = '0x00000000000000000000000000000000000000bb';
+    const { chain, post } = await start(undefined, undefined, { ...chainConfig, router });
+    expect((await post(relayBody())).status).toBe(200);
+    const sent = chain.sent[0]!;
+    expect(sent.call.to).toBe(router);
+    expect(sent.call.pool).toBe(POOL);
+    const { functionName, args } = decodeFunctionData({
+      abi: relayRouterAbi,
+      data: sent.call.data,
+    });
+    if (functionName !== 'transact') throw new Error('not a router transact call');
+    expect(args[0]).toBe(POOL);
+    expect(args[2].relayerFee).toBe(FEE);
   });
 
   it('returns the same job for the same transaction and refuses another spending the same notes', async () => {

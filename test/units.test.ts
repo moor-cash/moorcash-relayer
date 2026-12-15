@@ -23,6 +23,17 @@ const baseEnv = () => ({
 });
 
 describe('loadConfig', () => {
+  it('reads an optional relay router and refuses a bad one', () => {
+    const env = {
+      ...baseEnv(),
+      RELAYER_31337_ROUTER: '0x00000000000000000000000000000000000000bb',
+    };
+    expect(loadConfig(env).chains.get(31337)!.router).toBe(
+      '0x00000000000000000000000000000000000000bb',
+    );
+    expect(() => loadConfig({ ...baseEnv(), RELAYER_31337_ROUTER: 'nope' })).toThrow(/ROUTER/);
+  });
+
   it('reads chains, pools, fees and defaults', () => {
     const env: Record<string, string | undefined> = baseEnv();
     const config = loadConfig(env);
@@ -30,6 +41,7 @@ describe('loadConfig', () => {
       chainId: 31337,
       rpcUrl: 'http://127.0.0.1:8545',
       pools: [POOL],
+      router: null,
       fee: 3_000_000_000_000_000n,
       maxGasPrice: 50_000_000_000n,
       minBalance: 0n,

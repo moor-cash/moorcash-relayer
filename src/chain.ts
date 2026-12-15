@@ -1,4 +1,4 @@
-import { poolAbi } from '@moor/contracts';
+import { poolAbi, relayRouterAbi, relayerRegistryAbi } from '@moor/contracts';
 import {
   BaseError,
   createPublicClient,
@@ -18,6 +18,8 @@ import type { ChainConfig } from './config';
 export interface Call {
   to: Address;
   data: Hex;
+  /** The Pool the transaction lands in: `to` itself, or the Pool behind the relay router. */
+  pool: Address;
 }
 
 export interface FeeQuote {
@@ -114,7 +116,7 @@ export function viemBackend(config: ChainConfig, privateKey: Hex): ChainBackend 
         abi: poolAbi,
         eventName: 'SwapExecuted',
         logs: result.logs ?? [],
-      }).filter((log) => isAddressEqual(log.address, call.to));
+      }).filter((log) => isAddressEqual(log.address, call.pool));
       if (executed.length !== 1) throw new SimulationError('SwapExecuted missing');
       return executed[0]!.args.amountOut;
     },
@@ -180,7 +182,9 @@ export function revertReason(error: unknown): string | undefined {
 function decodeRevert(data: Hex | undefined): string | undefined {
   if (!data || data === '0x') return undefined;
   try {
-    return decodeErrorResult({ abi: poolAbi, data }).errorName;
+    // The Pool's own errors, or the router's and the registry's when the stake burn fails first.
+    return decodeErrorResult({ abi: [...poolAbi, ...relayRouterAbi, ...relayerRegistryAbi], data })
+      .errorName;
   } catch {
     return undefined;
   }
