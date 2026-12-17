@@ -5,7 +5,7 @@ relayer checks it, simulates it, and submits `Pool.transact` from its own hot wa
 shows up as the sender. The pool pays the relayer a fixed fee in the chain's native coin from the user's fee lane.
 
 MOOR runs no relayer (ADR-0016). This repository is the reference that anyone can run with their own hot wallet and
-list in RelayerRegistry. The repository is private for now.
+list in RelayerRegistry.
 
 Experimental. It has run against a local chain with the UNSAFE test verifier only. Nothing here has had the
 independent review that must happen before real funds.
@@ -131,14 +131,13 @@ the cost of being listed (see `RelayerRegistry.sol`).
 The relayer uses `@moor/contracts` (Pool and RelayerRegistry ABIs) at run time, pinned to a moor-core commit:
 
 ```json
-"@moor/contracts": "github:moorcash/moor-core#7a676a27bbc96b908d3c14aa0dfc24f0da8e600f&path:packages/contracts"
+"@moor/contracts": "github:moorcash/moor-core#9473c14ff2f067d81a471b1efbda256feda5d6a6&path:packages/contracts"
 ```
 
 To move to a newer moor-core, change the commit in that line and run `pnpm install`. For local development against
 an unpushed moor-core change, the same line can point at `link:../moor-core/packages/contracts`.
 
-moor-core is private, so the machine installing needs read access to it (an SSH key or a token in git's credential
-helper). The packages ship TypeScript source, which is why the service runs with `tsx`. `@moor/shielded` stays a local
+The packages ship TypeScript source, which is why the service runs with `tsx`. `@moor/shielded` stays a local
 link: the end-to-end test needs moor-core's Foundry build and UNSAFE proving key anyway, which a git dependency does
 not carry.
 
