@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Format, lint, typecheck, test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          path: moor-relayer
+          persist-credentials: false
+      # @moor/shielded is linked from ../moor-core, so moor-core is checked out next to this repository at the same
+      # commit @moor/contracts is pinned to. Both packages then come from one moor-core revision.
+      - name: Read the pinned moor-core commit
+        id: core
+        working-directory: moor-relayer
+        run: |
+          sha=$(node -p "require('./package.json').dependencies['@moor/contracts'].match(/#([0-9a-f]{40})/)[1]")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: moorcash/moor-core
+          ref: ${{ steps.core.outputs.sha }}
+          path: moor-core
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          package_json_file: moor-relayer/package.json
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: moor-relayer/.nvmrc
+          cache: pnpm
+          cache-dependency-path: |
+            moor-relayer/pnpm-lock.yaml
+            moor-core/pnpm-lock.yaml
+      - name: Install @moor/shielded and its dependencies in moor-core
+        working-directory: moor-core
+        run: pnpm install --frozen-lockfile --filter @moor/shielded...
+      - working-directory: moor-relayer
+        run: pnpm install --frozen-lockfile
+      - working-directory: moor-relayer
+        run: pnpm format:check
+      - working-directory: moor-relayer
+        run: pnpm lint
+      - working-directory: moor-relayer
+        run: pnpm typecheck
+      - working-directory: moor-relayer
+        run: pnpm test
