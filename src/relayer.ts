@@ -47,6 +47,7 @@ export type ErrorCode =
   | 'gas_price_too_high'
   | 'insufficient_relayer_balance'
   | 'unavailable'
+  | 'paused'
   | 'not_found'
   | 'method_not_allowed'
   | 'internal';
@@ -68,6 +69,7 @@ export const HTTP_STATUS: Record<ErrorCode, number> = {
   gas_price_too_high: 503,
   insufficient_relayer_balance: 503,
   unavailable: 503,
+  paused: 503,
   not_found: 404,
   method_not_allowed: 405,
   internal: 500,
@@ -103,6 +105,20 @@ export interface Job {
   submission?: Promise<Hex>;
 }
 
+/**
+ * Outcomes of the transactions this process sent, for the agent (ADR-0048 D2). Counted from start; a restart begins
+ * again at zero, like the jobs themselves.
+ */
+export interface RelayStats {
+  submitted: number;
+  confirmed: number;
+  /** Sent, then reverted once mined or not mined in time: the cases that cost gas and earned no fee. */
+  failed: number;
+  /** Failed transactions since the last confirmed one. */
+  consecutiveFailures: number;
+  lastConfirmed: { chainId: number; txHash: Hex } | null;
+}
+
 export interface ChainRuntime {
   config: ChainConfig;
   backend: ChainBackend;
@@ -125,6 +141,13 @@ export class Relayer {
   private readonly queues = new Map<number, Promise<unknown>>();
   /** Nullifiers of swaps that reverted on chain, by chain and nullifier, with the time the refusal ends. */
   private readonly revertedSwaps = new Map<string, number>();
+  private readonly counters: RelayStats = {
+    submitted: 0,
+    confirmed: 0,
+    failed: 0,
+    consecutiveFailures: 0,
+    lastConfirmed: null,
+  };
 
   constructor(private readonly options: RelayerOptions) {}
 
@@ -134,6 +157,10 @@ export class Relayer {
       fees[String(chainId)] = { [NATIVE_FEE_KEY]: config.fee.toString() };
     }
     return { version: 1, fees };
+  }
+
+  stats(): RelayStats {
+    return { ...this.counters };
   }
 
   job(id: string): Job | undefined {
@@ -232,6 +259,7 @@ export class Relayer {
       throw error;
     }
     job.status = 'submitted';
+    this.counters.submitted += 1;
     this.options.log.info('submitted', { id: job.id, chainId: job.chainId, txHash: job.txHash });
     void this.watch(backend, job);
     return job;
@@ -318,6 +346,9 @@ export class Relayer {
       job.blockNumber = receipt.blockNumber;
       if (receipt.status === 'success') {
         job.status = 'confirmed';
+        this.counters.confirmed += 1;
+        this.counters.consecutiveFailures = 0;
+        this.counters.lastConfirmed = { chainId: job.chainId, txHash: job.txHash! };
         this.options.log.info('confirmed', {
           id: job.id,
           chainId: job.chainId,
@@ -328,6 +359,7 @@ export class Relayer {
       } else {
         job.status = 'failed';
         job.code = 'reverted';
+        this.countFailure();
         if (job.swap) {
           const until = this.now() + SWAP_REVERT_COOLDOWN_MS;
           for (const n of job.nullifiers) this.revertedSwaps.set(revertKey(job.chainId, n), until);
@@ -338,6 +370,7 @@ export class Relayer {
       job.status = 'failed';
       job.code = 'dropped';
       job.reason = 'not mined in time';
+      this.countFailure();
       this.options.log.warn('no receipt', {
         id: job.id,
         chainId: job.chainId,
@@ -345,6 +378,11 @@ export class Relayer {
         error: error instanceof Error ? error.name : 'unknown',
       });
     }
+  }
+
+  private countFailure(): void {
+    this.counters.failed += 1;
+    this.counters.consecutiveFailures += 1;
   }
 
   /** Runs `task` after every earlier task of the same chain has settled. */

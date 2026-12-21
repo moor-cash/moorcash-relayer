@@ -1,0 +1,70 @@
+# MOOR's relayer on one server (ADR-0048 D3). The relayer and its agent share one container that publishes no port;
+# the only way in is the Cloudflare Tunnel, which shares that container's network and reaches the relayer on loopback.
+# See docs/operations.md. Run from this folder:
+#
+#   docker compose up -d --build
+
+name: moor-relayer
+
+services:
+  relayer:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: moor-relayer:local
+    restart: unless-stopped
+    env_file: .env
+    # Fixed here rather than in .env, because the mounts below and the privacy rules depend on them.
+    environment:
+      RELAYER_PRIVATE_KEY_FILE: /run/secrets/relayer.key
+      RELAYER_PAUSE_FILE: /var/lib/moor-relayer/paused
+      RELAYER_PORT: '8080'
+      RELAYER_STATS_PORT: '8081'
+      # One hop: the tunnel. The rate limit then counts the client, in memory only.
+      RELAYER_TRUST_PROXY_HOPS: '1'
+      # No job ids or transaction hashes in the logs; warnings and errors only.
+      RELAYER_LOG_LEVEL: warn
+    volumes:
+      # Owned by uid 1000 (the image's node user), mode 600, read-only in here.
+      - ./secrets/relayer.key:/run/secrets/relayer.key:ro
+      - relayer-state:/var/lib/moor-relayer
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: '3'
+
+  tunnel:
+    image: cloudflare/cloudflared:2026.12.0
+    restart: unless-stopped
+    depends_on: [relayer]
+    network_mode: service:relayer
+    # warn: cloudflared logs request URLs and headers only at debug. Remote diagnostics stay off.
+    command:
+      - tunnel
+      - --no-autoupdate
+      - --loglevel
+      - warn
+      - --management-diagnostics=false
+      - run
+      - --token-file
+      - /run/secrets/tunnel.token
+    volumes:
+      # Owned by uid 65532 (the image's nonroot user), mode 600, read-only in here.
+      - ./secrets/tunnel.token:/run/secrets/tunnel.token:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: '3'
+
+volumes:
+  relayer-state:

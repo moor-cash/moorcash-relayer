@@ -4,8 +4,8 @@ A reference relayer for the MOOR shielded pool. A wallet proves a private send o
 relayer checks it, simulates it, and submits `Pool.transact` from its own hot wallet, so the user's 0x address never
 shows up as the sender. The pool pays the relayer a fixed fee in the chain's native coin from the user's fee lane.
 
-MOOR runs no relayer (ADR-0016). This repository is the reference that anyone can run with their own hot wallet and
-list in RelayerRegistry.
+MOOR runs one relayer from this repository, listed and chosen on the same terms as every other (ADR-0048). Anyone can
+run it with their own hot wallet and list it in RelayerRegistry.
 
 Experimental. It has run against a local chain with the UNSAFE test verifier only. Nothing here has had the
 independent review that must happen before real funds.
@@ -63,10 +63,27 @@ All configuration is environment variables. Amounts are in wei of the chain's na
 | `RELAYER_MIN_DEADLINE_SECONDS`      | `60`                 | How far ahead a transaction's deadline must be                                                                                                                                                       |
 | `RELAYER_CONFIRMATIONS`             | `1`                  | Blocks before a job shows `confirmed`                                                                                                                                                                |
 | `RELAYER_LOG_LEVEL`                 | `info`               | `debug`, `info`, `warn` or `error`                                                                                                                                                                   |
+| `RELAYER_PAUSE_FILE`                |                      | While this file exists, `POST /v1/relay` answers `paused` (503); fees, health and job status still answer                                                                                            |
+| `RELAYER_STATS_PORT`                |                      | Serve a read-only `GET /stats` (outcome counters, signing address, pause state) on loopback at this port, for the agent                                                                              |
 
 Pick the fee per chain from the gas a relayed transaction uses: about 1.03 million gas on the local test chain (the
 BLS12-381 pairing check is most of it). The relayer refuses a transaction whose fee would not cover its gas at the
 current price (`fee_too_low` with `requiredFee`), so a fee set too low costs you requests, not money.
+
+## Agent
+
+`pnpm agent` runs the relayer as a child process and looks after it unattended: it restarts the relayer when it exits
+(1 s, doubling to a minute), and every minute checks that the public URL serves `/fees`, the hot wallet balance against
+`MIN_BALANCE`, gas against `MAX_GAS_PRICE`, the stake against the registry's `minStake`, and that the last confirmed
+transaction is on chain. It pauses the relayer, by creating `RELAYER_PAUSE_FILE`, when the relayer signs with another
+address than `AGENT_RELAYER_ADDRESS`, after `AGENT_MAX_FAILED_SUBMISSIONS` failed transactions in a row, or when an
+unstake starts that the operator did not announce with `AGENT_ALLOW_UNSTAKE=true`. A person clears a pause by deleting
+the file. Alerts are JSON lines on stdout, and optionally posted to `AGENT_ALERT_WEBHOOK`.
+
+The agent only reads public chain data. It never reads the key, never signs and never moves funds. It needs
+`RELAYER_PAUSE_FILE`, `RELAYER_STATS_PORT`, `AGENT_PUBLIC_URL` and `AGENT_RELAYER_ADDRESS`, and the key as
+`RELAYER_PRIVATE_KEY_FILE`; `REGISTRY_RPC_URL` and `REGISTRY_ADDRESS` turn on the stake checks. The container,
+Cloudflare Tunnel and runbook MOOR uses are in [deploy/](deploy/) and [docs/operations.md](docs/operations.md).
 
 ## Operator staking
 
@@ -146,7 +163,7 @@ not carry.
 ```sh
 pnpm lint
 pnpm typecheck
-pnpm test        # unit tests: config, validation, rate limit, logging, the HTTP API against a fake chain
+pnpm test        # unit tests: config, validation, rate limit, logging, the HTTP API against a fake chain, the agent
 pnpm test:e2e    # local Anvil + real proofs, about 45 s
 ```
 

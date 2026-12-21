@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 
 import type { Logger } from './log';
+import { isPaused } from './pause';
 import { RateLimiter } from './rate-limit';
 import { HTTP_STATUS, RelayError } from './relayer';
 import type { ChainRuntime, Job, Relayer } from './relayer';
@@ -16,6 +17,8 @@ export interface ServerOptions {
   readRateLimit: number;
   trustProxyHops: number;
   log: Logger;
+  /** While this file exists, relay requests are refused with `paused`. */
+  pauseFile?: string | null;
 }
 
 const HEALTH_CACHE_MS = 15_000;
@@ -45,6 +48,7 @@ export function createRelayServer(options: ServerOptions): Server {
   const relayLimit = new RateLimiter(options.relayRateLimit);
   const readLimit = new RateLimiter(options.readRateLimit);
   const health = healthCheck(options.chains);
+  const paused = () => isPaused(options.pauseFile ?? null);
 
   const server = createServer((req, res) => {
     handle(req, res).catch((error: unknown) => {
@@ -76,6 +80,10 @@ export function createRelayServer(options: ServerOptions): Server {
 
     if (isRelay) {
       if (method !== 'POST') return methodNotAllowed(res, 'POST');
+      if (paused()) {
+        req.resume();
+        return sendError(res, new RelayError('paused', 'this relayer is paused; try another'));
+      }
       return relay(req, res);
     }
     if (method !== 'GET') return methodNotAllowed(res, 'GET');
@@ -84,7 +92,11 @@ export function createRelayServer(options: ServerOptions): Server {
         'cache-control': 'public, max-age=60',
       });
     }
-    if (path === '/health') return send(res, 200, await health());
+    if (path === '/health') {
+      const body = await health();
+      // Read on every request rather than cached, so a pause shows at once.
+      return send(res, 200, paused() ? { ...body, status: 'degraded', paused: true } : body);
+    }
     const status = path.match(/^\/v1\/status\/([^/]+)$/);
     if (status) {
       const id = status[1]!;
@@ -165,9 +177,16 @@ export function clientOf(req: IncomingMessage, hops: number): string {
   return entries[entries.length - hops] ?? direct;
 }
 
+interface HealthBody {
+  status: 'ok' | 'degraded';
+  api: string;
+  relayer: string | undefined;
+  chains: { chainId: number; pools: readonly string[]; fee: string; ready: boolean }[];
+}
+
 function healthCheck(chains: ReadonlyMap<number, ChainRuntime>) {
-  let cached: { at: number; body: unknown } | undefined;
-  return async () => {
+  let cached: { at: number; body: HealthBody } | undefined;
+  return async (): Promise<HealthBody> => {
     if (cached && Date.now() - cached.at < HEALTH_CACHE_MS) return cached.body;
     const entries = await Promise.all(
       [...chains.values()].map(async ({ config, backend }) => {
@@ -182,7 +201,7 @@ function healthCheck(chains: ReadonlyMap<number, ChainRuntime>) {
       }),
     );
     const relayer = [...chains.values()][0]?.backend.relayerAddress;
-    const body = {
+    const body: HealthBody = {
       status: entries.every((e) => e.ready) ? 'ok' : 'degraded',
       api: API_VERSION,
       relayer,

@@ -45,6 +45,10 @@ export interface Config {
   minDeadlineSeconds: number;
   confirmations: number;
   logLevel: Level;
+  /** While this file exists, POST /v1/relay answers `paused` (ADR-0048 D2). Null: no pause switch. */
+  pauseFile: string | null;
+  /** Port of the read-only stats endpoint on 127.0.0.1, for the agent next to the relayer. Null: not served. */
+  statsPort: number | null;
 }
 
 /**
@@ -72,9 +76,44 @@ type Env = Record<string, string | undefined>;
  *   RELAYER_PRIVATE_KEY=0x... or RELAYER_PRIVATE_KEY_FILE=/run/secrets/relayer-key
  *
  * and the optional RELAYER_HOST, RELAYER_PORT, RELAYER_RATE_LIMIT, RELAYER_READ_RATE_LIMIT, RELAYER_TRUST_PROXY_HOPS,
- * RELAYER_MIN_DEADLINE_SECONDS, RELAYER_CONFIRMATIONS, RELAYER_LOG_LEVEL.
+ * RELAYER_MIN_DEADLINE_SECONDS, RELAYER_CONFIRMATIONS, RELAYER_LOG_LEVEL, RELAYER_PAUSE_FILE, RELAYER_STATS_PORT.
  */
 export function loadConfig(env: Env = process.env): Config {
+  const chains = loadChains(env);
+  const level = env.RELAYER_LOG_LEVEL ?? 'info';
+  if (!['debug', 'info', 'warn', 'error'].includes(level)) {
+    throw new ConfigError('RELAYER_LOG_LEVEL must be debug, info, warn or error');
+  }
+  const pauseFile = env.RELAYER_PAUSE_FILE?.trim();
+  const statsPort = env.RELAYER_STATS_PORT?.trim();
+  return {
+    chains,
+    privateKey: readPrivateKey(env),
+    host: env.RELAYER_HOST ?? '127.0.0.1',
+    port: integer(env.RELAYER_PORT ?? '8080', 'RELAYER_PORT', 0, 65_535),
+    relayRateLimit: integer(env.RELAYER_RATE_LIMIT ?? '6', 'RELAYER_RATE_LIMIT', 1, 10_000),
+    readRateLimit: integer(
+      env.RELAYER_READ_RATE_LIMIT ?? '120',
+      'RELAYER_READ_RATE_LIMIT',
+      1,
+      100_000,
+    ),
+    trustProxyHops: integer(env.RELAYER_TRUST_PROXY_HOPS ?? '0', 'RELAYER_TRUST_PROXY_HOPS', 0, 8),
+    minDeadlineSeconds: integer(
+      env.RELAYER_MIN_DEADLINE_SECONDS ?? '60',
+      'RELAYER_MIN_DEADLINE_SECONDS',
+      0,
+      86_400,
+    ),
+    confirmations: integer(env.RELAYER_CONFIRMATIONS ?? '1', 'RELAYER_CONFIRMATIONS', 1, 100),
+    logLevel: level as Level,
+    pauseFile: pauseFile || null,
+    statsPort: statsPort ? integer(statsPort, 'RELAYER_STATS_PORT', 1, 65_535) : null,
+  };
+}
+
+/** The per-chain settings, shared by the relayer and the agent that watches it. */
+export function loadChains(env: Env = process.env): ReadonlyMap<number, ChainConfig> {
   const chainIds = list(required(env, 'RELAYER_CHAINS')).map((id) =>
     integer(id, 'RELAYER_CHAINS', 1, 2 ** 53 - 1),
   );
@@ -110,32 +149,7 @@ export function loadConfig(env: Env = process.env): Config {
       ),
     });
   }
-  const level = env.RELAYER_LOG_LEVEL ?? 'info';
-  if (!['debug', 'info', 'warn', 'error'].includes(level)) {
-    throw new ConfigError('RELAYER_LOG_LEVEL must be debug, info, warn or error');
-  }
-  return {
-    chains,
-    privateKey: readPrivateKey(env),
-    host: env.RELAYER_HOST ?? '127.0.0.1',
-    port: integer(env.RELAYER_PORT ?? '8080', 'RELAYER_PORT', 0, 65_535),
-    relayRateLimit: integer(env.RELAYER_RATE_LIMIT ?? '6', 'RELAYER_RATE_LIMIT', 1, 10_000),
-    readRateLimit: integer(
-      env.RELAYER_READ_RATE_LIMIT ?? '120',
-      'RELAYER_READ_RATE_LIMIT',
-      1,
-      100_000,
-    ),
-    trustProxyHops: integer(env.RELAYER_TRUST_PROXY_HOPS ?? '0', 'RELAYER_TRUST_PROXY_HOPS', 0, 8),
-    minDeadlineSeconds: integer(
-      env.RELAYER_MIN_DEADLINE_SECONDS ?? '60',
-      'RELAYER_MIN_DEADLINE_SECONDS',
-      0,
-      86_400,
-    ),
-    confirmations: integer(env.RELAYER_CONFIRMATIONS ?? '1', 'RELAYER_CONFIRMATIONS', 1, 100),
-    logLevel: level as Level,
-  };
+  return chains;
 }
 
 /**
@@ -169,7 +183,7 @@ export function readPrivateKey(env: Env): Hex {
   return prefixed;
 }
 
-function required(env: Env, name: string): string {
+export function required(env: Env, name: string): string {
   const value = env[name]?.trim();
   if (!value) throw new ConfigError(`${name} is required`);
   return value;
@@ -182,14 +196,14 @@ function list(value: string): string[] {
     .filter(Boolean);
 }
 
-function integer(value: string, name: string, min: number, max: number): number {
+export function integer(value: string, name: string, min: number, max: number): number {
   if (!/^\d+$/.test(value)) throw new ConfigError(`${name} must be a whole number`);
   const n = Number(value);
   if (n < min || n > max) throw new ConfigError(`${name} must be between ${min} and ${max}`);
   return n;
 }
 
-function wei(value: string, name: string): bigint {
+export function wei(value: string, name: string): bigint {
   if (!/^(0|[1-9]\d{0,38})$/.test(value)) throw new ConfigError(`${name} must be an amount in wei`);
   return BigInt(value);
 }

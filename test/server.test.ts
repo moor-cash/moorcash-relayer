@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import type { Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { decodeFunctionData } from 'viem';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -11,6 +14,7 @@ import { NATIVE_FEE_KEY, Relayer } from '../src/relayer';
 import type { ChainConfig } from '../src/config';
 import type { ChainRuntime } from '../src/relayer';
 import { createRelayServer } from '../src/server';
+import { createStatsServer } from '../src/stats';
 import { parseRelayRequest } from '../src/validate';
 import {
   CHAIN_ID,
@@ -42,6 +46,7 @@ async function start(
   chain = new FakeChain(),
   limits = { relay: 100, read: 100 },
   config: ChainConfig = chainConfig,
+  pauseFile: string | null = null,
 ) {
   const log = createLogger('debug', (line) => logs.push(line));
   const chains = new Map<number, ChainRuntime>([[CHAIN_ID, { config, backend: chain }]]);
@@ -53,6 +58,7 @@ async function start(
     readRateLimit: limits.read,
     trustProxyHops: 0,
     log,
+    pauseFile,
   });
   await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -64,7 +70,7 @@ async function start(
       headers: { 'content-type': 'application/json', ...headers },
       body: typeof body === 'string' ? body : JSON.stringify(body),
     });
-  return { base, chain, post };
+  return { base, chain, post, relayer };
 }
 
 async function errorOf(response: Response) {
@@ -503,5 +509,94 @@ describe('GET /v1/status/:id', () => {
     const response = await fetch(`${base}/fees`, { method: 'POST' });
     expect(response.status).toBe(405);
     expect(response.headers.get('allow')).toBe('GET, OPTIONS');
+  });
+});
+
+describe('pause switch', () => {
+  let dir: string;
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('refuses relay requests while the pause file exists, and keeps answering fees and health', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'relayer-pause-'));
+    const pauseFile = join(dir, 'paused');
+    const { base, chain, post } = await start(undefined, undefined, chainConfig, pauseFile);
+
+    writeFileSync(pauseFile, '{"reason":"test"}\n');
+    expect(await errorOf(await post(relayBody()))).toMatchObject({ status: 503, code: 'paused' });
+    expect(chain.sent).toHaveLength(0);
+    expect((await fetch(`${base}/fees`)).status).toBe(200);
+    expect(await (await fetch(`${base}/health`)).json()).toMatchObject({
+      status: 'degraded',
+      paused: true,
+    });
+
+    // Only a person clears it; the next request goes through at once.
+    rmSync(pauseFile);
+    expect((await post(relayBody())).status).toBe(200);
+    expect(await (await fetch(`${base}/health`)).json()).not.toHaveProperty('paused');
+  });
+});
+
+describe('stats for the agent', () => {
+  it('counts confirmed and failed transactions and serves them on GET /stats only', async () => {
+    const chain = new FakeChain();
+    const { post, relayer } = await start(chain);
+    expect(relayer.stats()).toMatchObject({ submitted: 0, consecutiveFailures: 0 });
+
+    chain.receipt = { status: 'reverted', blockNumber: 9n, gasUsed: 1n, effectiveGasPrice: 1n };
+    await post(relayBody({}, ['1', '2', '3']));
+    await post(relayBody({}, ['4', '5', '6']));
+    chain.mine();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(relayer.stats()).toMatchObject({ submitted: 2, failed: 2, consecutiveFailures: 2 });
+
+    const stats = createStatsServer({
+      relayer,
+      relayerAddress: RELAYER,
+      chainIds: [CHAIN_ID],
+      pauseFile: null,
+    });
+    await new Promise<void>((resolve) => stats.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = stats.address();
+      if (typeof address !== 'object' || !address) throw new Error('no port');
+      const url = `http://127.0.0.1:${address.port}`;
+      expect(await (await fetch(`${url}/stats`)).json()).toEqual({
+        relayer: RELAYER,
+        chains: [CHAIN_ID],
+        paused: false,
+        submitted: 2,
+        confirmed: 0,
+        failed: 2,
+        consecutiveFailures: 2,
+        lastConfirmed: null,
+      });
+      expect((await fetch(`${url}/fees`)).status).toBe(404);
+      expect((await fetch(`${url}/stats`, { method: 'POST' })).status).toBe(404);
+    } finally {
+      await new Promise<void>((resolve) => stats.close(() => resolve()));
+    }
+  });
+
+  it('resets the run of failures on the next confirmed transaction', async () => {
+    const chain = new FakeChain();
+    const { post, relayer } = await start(chain);
+    chain.receipt = new Error('timeout');
+    await post(relayBody({}, ['1', '2', '3']));
+    chain.mine();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(relayer.stats().consecutiveFailures).toBe(1);
+
+    chain.receipt = { status: 'success', blockNumber: 8n, gasUsed: 1n, effectiveGasPrice: 1n };
+    const { txHash } = (await (await post(relayBody({}, ['4', '5', '6']))).json()) as {
+      txHash: string;
+    };
+    await new Promise((r) => setTimeout(r, 20));
+    expect(relayer.stats()).toMatchObject({
+      confirmed: 1,
+      failed: 1,
+      consecutiveFailures: 0,
+      lastConfirmed: { chainId: CHAIN_ID, txHash },
+    });
   });
 });

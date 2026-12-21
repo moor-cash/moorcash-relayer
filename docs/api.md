@@ -57,7 +57,8 @@ the key `0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee`. A fee is a fixed amount, n
 
 `ready` is false while the relayer cannot reach the chain, its hot wallet is at or below its configured minimum, or
 gas is above its limit. `status` is `ok` when every chain is ready, otherwise `degraded`. Balances are not shown.
-The answer may be up to 15 s old.
+The answer may be up to 15 s old, except for a pause: while the operator has paused the relayer the answer carries
+`"paused": true` and `status` is `degraded` at once.
 
 ## POST /v1/relay
 
@@ -265,6 +266,7 @@ transaction that is wrong in itself. The last column says what the code means fo
 | `gas_price_too_high`           | 503  | Gas is above the relayer's limit                                                                                | Next relayer                                             |
 | `insufficient_relayer_balance` | 503  | The hot wallet cannot pay for gas                                                                               | Next relayer                                             |
 | `unavailable`                  | 503  | The relayer cannot reach its node, is full, or the request queued over 5 s                                      | Next relayer                                             |
+| `paused`                       | 503  | The operator has paused relaying; fees, health and job status still answer                                      | Next relayer                                             |
 | `not_found`                    | 404  | Unknown path or job                                                                                             |                                                          |
 | `method_not_allowed`           | 405  | Wrong method; `allow` header lists the right one                                                                |                                                          |
 | `internal`                     | 500  | Anything else                                                                                                   | Next relayer                                             |

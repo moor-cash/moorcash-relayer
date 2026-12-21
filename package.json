@@ -12,6 +12,7 @@
   "scripts": {
     "start": "tsx src/main.ts",
     "registry": "tsx src/cli/registry.ts",
+    "agent": "tsx src/agent/main.ts",
     "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
