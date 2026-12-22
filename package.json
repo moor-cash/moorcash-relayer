@@ -21,13 +21,13 @@
     "format:check": "prettier --check ."
   },
   "dependencies": {
-    "@moor/contracts": "github:moorcash/moor-core#36f4422d4dcd0c552e0aca7958e7f1782bba8d5a&path:packages/contracts",
+    "@moor/contracts": "github:moor-cash/moorcash-interface#9431897c8736c9fdcde28cf90fda70fc8d5bb591&path:packages/contracts",
     "tsx": "4.23.15",
     "viem": "2.58.10"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
-    "@moor/shielded": "link:../moor-core/packages/shielded",
+    "@moor/shielded": "link:../moor-interface/packages/shielded",
     "@types/node": "24.19.4",
     "eslint": "10.16.0",
     "eslint-config-prettier": "10.2.0",

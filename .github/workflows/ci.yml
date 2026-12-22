@@ -22,19 +22,19 @@ jobs:
         with:
           path: moor-relayer
           persist-credentials: false
-      # @moor/shielded is linked from ../moor-core, so moor-core is checked out next to this repository at the same
-      # commit @moor/contracts is pinned to. Both packages then come from one moor-core revision.
-      - name: Read the pinned moor-core commit
-        id: core
+      # @moor/shielded is linked from ../moor-interface, so moorcash-interface is checked out there at the same commit
+      # @moor/contracts is pinned to. Both packages then come from one revision.
+      - name: Read the pinned moorcash-interface commit
+        id: interface
         working-directory: moor-relayer
         run: |
           sha=$(node -p "require('./package.json').dependencies['@moor/contracts'].match(/#([0-9a-f]{40})/)[1]")
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          repository: moorcash/moor-core
-          ref: ${{ steps.core.outputs.sha }}
-          path: moor-core
+          repository: moor-cash/moorcash-interface
+          ref: ${{ steps.interface.outputs.sha }}
+          path: moor-interface
           persist-credentials: false
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
@@ -45,9 +45,9 @@ jobs:
           cache: pnpm
           cache-dependency-path: |
             moor-relayer/pnpm-lock.yaml
-            moor-core/pnpm-lock.yaml
-      - name: Install @moor/shielded and its dependencies in moor-core
-        working-directory: moor-core
+            moor-interface/pnpm-lock.yaml
+      - name: Install @moor/shielded and its dependencies
+        working-directory: moor-interface
         run: pnpm install --frozen-lockfile --filter @moor/shielded...
       - working-directory: moor-relayer
         run: pnpm install --frozen-lockfile

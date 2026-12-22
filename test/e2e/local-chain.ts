@@ -10,13 +10,14 @@ import type { Hex } from 'viem';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-/**
- * The moor-core checkout the e2e test builds contracts and proves from: MOOR_CORE_DIR, or the sibling folder the local
- * `link:` dependencies point at. A `github:` dependency carries no Foundry build or proving key, so it is not enough.
- */
-export const MOOR_CORE = resolve(process.env.MOOR_CORE_DIR ?? join(ROOT, '..', 'moor-core'));
-const CONTRACTS = join(MOOR_CORE, 'packages', 'contracts');
-const CIRCUITS = join(MOOR_CORE, 'packages', 'circuits');
+/** The Foundry project of the deployed contracts, which the published ABIs come from. */
+const CONTRACTS = resolve(process.env.MOOR_CONTRACTS_DIR ?? join(ROOT, '..', 'moorcash-contract'));
+/** The circuits' checkout, for the UNSAFE proving key its build leaves behind. */
+const CIRCUITS = join(
+  resolve(process.env.MOOR_CORE_DIR ?? join(ROOT, '..', 'moor-core')),
+  'packages',
+  'circuits',
+);
 
 /** UNSAFE TEST KEYS: the wasm and zkey `pnpm --filter @moor/circuits sol:fixtures` builds in moor-core. */
 export function unsafeProvingArtifacts(): { wasm: string; zkey: string } {

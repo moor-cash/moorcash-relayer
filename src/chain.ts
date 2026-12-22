@@ -1,4 +1,10 @@
-import { poolAbi, relayerRegistryAbi } from '@moor/contracts';
+import {
+  feeAccountAbi,
+  feeForwarderAbi,
+  poolAbi,
+  relayRouterAbi,
+  relayerRegistryAbi,
+} from '@moor/contracts';
 import {
   BaseError,
   createPublicClient,
@@ -14,7 +20,6 @@ import type { Account, Address, Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 import type { ChainConfig } from './config';
-import { feeForwarderErrors, relayRouterAbi } from './router';
 
 export interface Call {
   to: Address;
@@ -219,7 +224,13 @@ function decodeRevert(data: Hex | undefined): string | undefined {
   try {
     // The Pool's own errors, or those of the contracts a relay passes through on its way there and back.
     return decodeErrorResult({
-      abi: [...poolAbi, ...relayRouterAbi, ...feeForwarderErrors, ...relayerRegistryAbi],
+      abi: [
+        ...poolAbi,
+        ...relayRouterAbi,
+        ...feeForwarderAbi,
+        ...feeAccountAbi,
+        ...relayerRegistryAbi,
+      ],
       data,
     }).errorName;
   } catch {

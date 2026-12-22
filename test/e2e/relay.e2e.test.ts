@@ -1,25 +1,31 @@
 /**
- * UNSAFE TEST KEYS. A private send relayed end to end on a local Anvil chain: Pool, mock USDC, the UNSAFE verifier, a
- * mock stake token and RelayerRegistry; this relayer service in its own process with Anvil account 5 as its hot wallet,
- * registered and staked with the operator CLI; Alice's wallet built with @moor/shielded and sent through the relayer
- * with RelayClient. Then two failovers against a broken relayer, the second one at a higher fee the user confirms,
- * and a declined fee increase. Run with `pnpm test:e2e`.
+ * UNSAFE TEST KEYS. A private send relayed end to end on a local Anvil chain: the contracts deployed as on a live chain
+ * (proxies, vault beacon, Governance, registry with its relay router and FeeForwarder), except for the UNSAFE verifier,
+ * mock tokens and a fixed-price swap venue; this relayer service in its own process with Anvil account 5 as its hot
+ * wallet, registered and staked with the operator CLI; Alice's wallet built with @moor/shielded and sent through the
+ * relayer with RelayClient. Then two failovers against a broken relayer, the second one at a higher fee the user
+ * confirms, a declined fee increase, a Private Swap, and fees taken out of the amount by a wallet that holds no native
+ * coin in the pool (ADR-0049). Run with `pnpm test:e2e`.
  */
 import { createServer } from 'node:http';
 import type { Server } from 'node:http';
 
-import { relayerRegistryAbi, poolAbi, vaultAbi } from '@moor/contracts';
+import { poolAbi, relayRouterAbi, relayerRegistryAbi, vaultAbi } from '@moor/contracts';
 import {
   MemoryStore,
   NATIVE_FEE_KEY,
   RelayClient,
   Scanner,
   TransactionBuilder,
+  accountImplementationOf,
+  depositFeeOf,
+  enteredFor,
   deriveShieldedKeys,
   encodeAddress,
   evmChain,
   keyRootFromSignature,
   keyRootTypedData,
+  moorFeeOf,
   newPaymentAddress,
   poolReader,
   readPoolContext,
@@ -30,6 +36,7 @@ import {
   walletSubmitter,
 } from '@moor/shielded';
 import type {
+  FeeForwarderRef,
   FeeIncrease,
   PoolContext,
   Prover,
@@ -41,26 +48,22 @@ import {
   createPublicClient,
   createWalletClient,
   http,
+  encodePacked,
+  erc20Abi,
+  getAddress,
   parseAbi,
   parseEther,
+  parseEventLogs,
   toHex,
   zeroAddress,
 } from 'viem';
-import type {
-  Abi,
-  Account,
-  Address,
-  Chain,
-  Hex,
-  PublicClient,
-  Transport,
-  WalletClient,
-} from 'viem';
+import type { Account, Address, Chain, Hex, PublicClient, Transport, WalletClient } from 'viem';
 import { mnemonicToAccount } from 'viem/accounts';
 import { foundry } from 'viem/chains';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { connect, register, relayerState } from '../../src/cli/registry';
+import { deployPool, deployRegistry } from './deploy';
 import {
   forgeBuild,
   forgeBytecode,
@@ -77,6 +80,10 @@ const ANVIL_MNEMONIC = 'test test test test test test test test test test test j
 const USDC_UNIT = 1_000_000n;
 const STAKE_UNIT = 10n ** 18n;
 const MIN_STAKE = 100n * STAKE_UNIT;
+/** Above the minimum, so that the stake each relayed transaction burns does not delist a relayer. */
+const STAKE = 2n * MIN_STAKE;
+/** A tenth of each relayer fee, paid in stake at one stake token per native coin. */
+const BURN_BPS = 1_000;
 const SEVEN_DAYS = 7n * 24n * 3600n;
 const RELAYER_FEE = parseEther('0.003');
 const CHEAP_FEE = parseEther('0.002');
@@ -103,6 +110,9 @@ let wallets: Wallet[];
 let pool: PoolContext;
 let usdc: Address;
 let registry: Address;
+let router: Address;
+let weth: Address;
+let forwarder: FeeForwarderRef;
 let prover: Prover;
 
 function privateKeyOf(index: number): Hex {
@@ -111,16 +121,12 @@ function privateKeyOf(index: number): Hex {
   return toHex(key);
 }
 
-async function deploy(
-  bytecode: Hex,
-  abi: Abi = [],
-  args: readonly unknown[] = [],
-): Promise<Address> {
-  const hash = await wallets[0]!.deployContract({ abi, bytecode, args });
+async function deploy(bytecode: Hex): Promise<Address> {
+  const hash = await wallets[0]!.deployContract({ abi: [], bytecode });
   const receipt = await client.waitForTransactionReceipt({ hash });
   if (receipt.status !== 'success' || !receipt.contractAddress)
     throw new Error('deployment failed');
-  return receipt.contractAddress;
+  return getAddress(receipt.contractAddress);
 }
 
 /** TEST ONLY router and WETH9 of moor-core's PrivateSwapMocks.sol: a fixed 1 ETH = 3,000 USDC, from its own balance. */
@@ -147,15 +153,15 @@ async function call(
   });
 }
 
-async function deploySwapVenue(): Promise<{ weth: Address; router: Address }> {
+async function deploySwapVenue(): Promise<{ weth: Address; swapRouter: Address }> {
   const weth = await deploy(forgeBytecode('PrivateSwapMocks.sol', 'MockWETH9'));
-  const router = await deploy(forgeBytecode('PrivateSwapMocks.sol', 'MockSwapRouter02'));
-  await call(router, 'setRate', [weth, usdc, 3_000n * USDC_UNIT, 10n ** 18n]);
-  await call(router, 'setRate', [usdc, weth, 10n ** 18n, 3_000n * USDC_UNIT]);
-  await mint(usdc, router, 1_000_000n * USDC_UNIT);
+  const swapRouter = await deploy(forgeBytecode('PrivateSwapMocks.sol', 'MockSwapRouter02'));
+  await call(swapRouter, 'setRate', [weth, usdc, 3_000n * USDC_UNIT, 10n ** 18n]);
+  await call(swapRouter, 'setRate', [usdc, weth, 10n ** 18n, 3_000n * USDC_UNIT]);
+  await mint(usdc, swapRouter, 1_000_000n * USDC_UNIT);
   await call(weth, 'deposit', [], parseEther('100'));
-  await call(weth, 'transfer', [router, parseEther('100')]);
-  return { weth, router };
+  await call(weth, 'transfer', [swapRouter, parseEther('100')]);
+  return { weth, swapRouter };
 }
 
 async function mint(token: Address, to: Address, amount: bigint) {
@@ -255,6 +261,16 @@ async function nativeBalance(address: Address) {
   return client.getBalance({ address });
 }
 
+async function stakeOf(relayer: Address): Promise<bigint> {
+  const { staked } = await client.readContract({
+    address: registry,
+    abi: relayerRegistryAbi,
+    functionName: 'relayerInfo',
+    args: [relayer],
+  });
+  return staked;
+}
+
 async function nativeVaultFees(): Promise<bigint> {
   const vault = await client.readContract({
     address: pool.address,
@@ -283,33 +299,51 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     );
     usdc = await deploy(forgeBytecode('MockTokens.sol', 'MockERC20'));
     const venue = await deploySwapVenue();
-    const poolAddress = await deploy(forgeBytecode('Pool.sol', 'Pool'), poolAbi, [
+    weth = venue.weth;
+    const deployed = await deployPool(deploy, accounts[0]!, {
       verifier,
-      parseEther('100'),
-      [usdc],
-      [1_000_000n * USDC_UNIT],
-      parseEther('0.01'),
-      parseEther('0.001'),
-      venue.router,
-      venue.weth,
+      nativeDepositCap: parseEther('100'),
+      tokens: [usdc],
+      tokenDepositCaps: [1_000_000n * USDC_UNIT],
+      maxRelayerFee: parseEther('0.01'),
+      maxRefund: parseEther('0.001'),
+      swapRouter: venue.swapRouter,
+      wrappedNative: weth,
       // No sanctions oracle on the local chain (ADR-0037).
-      zeroAddress,
-    ]);
-    pool = await readPoolContext(client, poolAddress);
+      sanctionsOracle: zeroAddress,
+    });
+    pool = await readPoolContext(client, deployed.pool);
     const stakeToken = await deploy(forgeBytecode('MockTokens.sol', 'MockERC20'));
-    registry = await deploy(
-      forgeBytecode('RelayerRegistry.sol', 'RelayerRegistry'),
-      relayerRegistryAbi,
-      [stakeToken, MIN_STAKE, SEVEN_DAYS],
-    );
+    const listing = await deployRegistry(deploy, {
+      governance: deployed.governance,
+      stakeToken,
+      minStake: MIN_STAKE,
+      unstakeDelay: SEVEN_DAYS,
+      burnBps: BURN_BPS,
+      swapRouter: venue.swapRouter,
+      wrappedNative: weth,
+    });
+    registry = listing.registry;
+    router = await client.readContract({
+      address: registry,
+      abi: relayerRegistryAbi,
+      functionName: 'router',
+    });
+    forwarder = {
+      address: listing.forwarder,
+      accountImplementation: accountImplementationOf(listing.forwarder),
+      wrappedNative: weth,
+    };
     await mint(usdc, accounts[1]!, 5_000n * USDC_UNIT);
-    await mint(stakeToken, accounts[5]!, MIN_STAKE);
-    await mint(stakeToken, accounts[6]!, MIN_STAKE);
+    await mint(usdc, accounts[3]!, 1_000n * USDC_UNIT);
+    await mint(stakeToken, accounts[5]!, STAKE);
+    await mint(stakeToken, accounts[6]!, STAKE);
 
     relayerProcess = await startRelayer({
       RELAYER_CHAINS: String(foundry.id),
       RELAYER_31337_RPC_URL: anvil.url,
       RELAYER_31337_POOLS: pool.address,
+      RELAYER_31337_ROUTER: router,
       RELAYER_31337_FEE: RELAYER_FEE.toString(),
       RELAYER_31337_MAX_GAS_PRICE: parseEther('0.0000001').toString(),
       RELAYER_PRIVATE_KEY: privateKeyOf(5),
@@ -319,9 +353,9 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
 
     // Both operators list themselves with the CLI's register (approve, then register with the stake).
     const operator = await connect(anvil.url, registry, privateKeyOf(5));
-    await register(operator, relayerProcess.url, MIN_STAKE);
+    await register(operator, relayerProcess.url, STAKE);
     const brokenOperator = await connect(anvil.url, registry, privateKeyOf(6));
-    await register(brokenOperator, broken.url, MIN_STAKE);
+    await register(brokenOperator, broken.url, STAKE);
   });
 
   afterAll(async () => {
@@ -340,7 +374,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     expect(state).toMatchObject({
       registered: true,
       active: true,
-      staked: MIN_STAKE,
+      staked: STAKE,
       url: relayerProcess!.url,
     });
 
@@ -363,12 +397,14 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     );
     await selfSubmit.submit(await alicePool.deposit({ token: usdc, amount: 1_000n * USDC_UNIT }));
     await aliceScanner.sync();
-    expect(aliceScanner.balance(pool.feeAsset)).toBe(parseEther('1'));
+    const depositedEth = parseEther('1') - depositFeeOf(parseEther('1'));
+    const depositedUsdc = 1_000n * USDC_UNIT - depositFeeOf(1_000n * USDC_UNIT);
+    expect(aliceScanner.balance(pool.feeAsset)).toBe(depositedEth);
 
     // Only the real relayer this time, the way the app lists it from the registry.
     const listed = await relayersFromRegistry();
     expect(listed.map((r) => r.address)).toEqual([hotWallet, wallets[6]!.account.address]);
-    expect(listed.map((r) => r.stake)).toEqual([MIN_STAKE, MIN_STAKE]);
+    expect(listed.map((r) => r.stake)).toEqual([STAKE, STAKE]);
     const real = listed.filter((r) => r.address === hotWallet);
 
     const bobAddress = encodeAddress(newPaymentAddress(bob));
@@ -378,7 +414,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     // What the app would pass: its own RPC to check outcomes, and http allowed only because this is localhost.
     const onChain = {
       chainId: foundry.id,
-      pool: poolReader(client, pool.address),
+      pool: poolReader(client, pool.address, router),
       allowHttp: true,
     };
     const result = await new RelayClient({
@@ -396,12 +432,14 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     expect(receipt.status).toBe('success');
     expect(receipt.from.toLowerCase()).toBe(hotWallet.toLowerCase());
     expect(receipt.from.toLowerCase()).not.toBe(aliceWallet.account.address.toLowerCase());
-    expect(receipt.to?.toLowerCase()).toBe(pool.address.toLowerCase());
+    expect(receipt.to?.toLowerCase()).toBe(router.toLowerCase());
 
     const { relayerFee } = result.tx.fees;
     expect(relayerFee).toBe(RELAYER_FEE);
     const gasCost = receipt.gasUsed * receipt.effectiveGasPrice;
     expect((await nativeBalance(hotWallet)) - balanceBefore).toBe(relayerFee - gasCost);
+    const burn = (RELAYER_FEE * BigInt(BURN_BPS)) / 10_000n;
+    expect(await stakeOf(hotWallet)).toBe(STAKE - burn);
     // No MOOR fee on the relayer fee (ADR-0033 F1).
     expect((await nativeVaultFees()) - vaultBefore).toBe(0n);
 
@@ -409,8 +447,8 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     const found = await bobScanner.sync();
     expect(found.found.map((n) => n.note.value)).toEqual([250n * USDC_UNIT]);
     await aliceScanner.sync();
-    expect(aliceScanner.balance(usdcAsset)).toBe(750n * USDC_UNIT);
-    expect(aliceScanner.balance(pool.feeAsset)).toBe(parseEther('1') - relayerFee);
+    expect(aliceScanner.balance(usdcAsset)).toBe(depositedUsdc - 250n * USDC_UNIT);
+    expect(aliceScanner.balance(pool.feeAsset)).toBe(depositedEth - relayerFee);
 
     console.warn(
       `relayed send: sender ${receipt.from}, relayer fee ${relayerFee} wei, gas ${receipt.gasUsed} x ` +
@@ -424,7 +462,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     expect(log.toLowerCase()).not.toContain(aliceWallet.account.address.slice(2).toLowerCase());
 
     // Failover 1: a relayer at the same fee answers 500; the same proof goes to the next one, without asking the user.
-    // Both are in the price band with equal stakes, so the stake-weighted draw is a point below their total stake;
+    // Both are in the price band, so the stake-weighted draw is a point below their total stake;
     // it is pinned to 0, which lands on the first listed (the broken one).
     broken!.mode = 'error';
     broken!.fee = RELAYER_FEE;
@@ -456,7 +494,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
       release: (tx) => alicePool.release(tx),
     });
     expect(prepared).toEqual([RELAYER_FEE]);
-    expect(drawBounds).toEqual([2n * MIN_STAKE]);
+    expect(drawBounds).toEqual([2n * STAKE - burn]);
     expect(asked).toEqual([]);
     expect(broken!.posts).toBe(1);
     expect(first.relayer.address).toBe(hotWallet);
@@ -494,7 +532,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     await bobScanner.sync();
     expect(bobScanner.balance(usdcAsset)).toBe(400n * USDC_UNIT);
     await aliceScanner.sync();
-    expect(aliceScanner.balance(usdcAsset)).toBe(600n * USDC_UNIT);
+    expect(aliceScanner.balance(usdcAsset)).toBe(depositedUsdc - 400n * USDC_UNIT);
 
     // A declined increase: the cheap relayer answers 500, the user refuses the real relayer's higher fee, and nothing
     // reaches it. The notes are freed, since no relayer holds the transaction.
@@ -519,7 +557,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     expect(broken!.posts).toBe(3);
     expect(await client.getTransactionCount({ address: hotWallet })).toBe(declinedNonce);
     await aliceScanner.sync();
-    expect(aliceScanner.balance(usdcAsset)).toBe(600n * USDC_UNIT);
+    expect(aliceScanner.balance(usdcAsset)).toBe(depositedUsdc - 400n * USDC_UNIT);
 
     // A native-coin payout to a contract is refused before any gas is spent. Here it is the refund of a USDC
     // withdrawal, to a contract that reverts unless tx.gasprice is zero: it would pass a plain simulation and revert
@@ -583,11 +621,94 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     expect(swapReceipt.from.toLowerCase()).toBe(hotWallet.toLowerCase());
     expect(swapped.tx.kind).toBe('swap');
     await aliceScanner.sync();
-    expect(aliceScanner.balance(usdcAsset)).toBe(570n * USDC_UNIT);
+    expect(aliceScanner.balance(usdcAsset)).toBe(depositedUsdc - 430n * USDC_UNIT);
     expect(aliceScanner.balance(pool.feeAsset)).toBe(
       ethBefore - swapped.tx.fees.relayerFee + ethOut,
     );
     expect(aliceScanner.swaps()).toHaveLength(1);
     console.warn(`relayed swap: gas ${swapReceipt.gasUsed}`);
+  });
+
+  it('relays for a wallet with no native coin in the pool, taking the fee out of the amount', async () => {
+    const hotWallet = wallets[5]!.account.address;
+    const carolWallet = wallets[3]!;
+    const carol = await signIn(carolWallet);
+    const scanner = await scannerFor(carol);
+    const builder = new TransactionBuilder({ keys: carol, pool, scanner, prover });
+    const usdcAsset = tokenAssetId(pool.chain, usdc);
+    await walletSubmitter(carolWallet, client).submit(
+      await builder.deposit({ token: usdc, amount: 1_000n * USDC_UNIT }),
+    );
+    await scanner.sync();
+    const start = scanner.balance(usdcAsset);
+    expect(scanner.balance(pool.feeAsset)).toBe(0n);
+
+    // 10 USDC raise 0.00333 ETH, enough for the 0.003 ETH fee; what is left over goes with it.
+    const sold = 10n * USDC_UNIT;
+    const path = encodePacked(['address', 'uint24', 'address'], [usdc, 3000, weth]);
+    const fromAmount = { forwarder, sale: { sold, path } };
+    const relayers = (await relayersFromRegistry()).filter((r) => r.address === hotWallet);
+    const relayClient = new RelayClient({
+      relayers,
+      chainId: foundry.id,
+      pool: poolReader(client, pool.address, router),
+      allowHttp: true,
+    });
+    const release = (tx: Parameters<typeof builder.release>[0]) => builder.release(tx);
+
+    const recipient = '0x00000000000000000000000000000000000ca501';
+    const stakeBefore = await stakeOf(hotWallet);
+    const balanceBefore = await nativeBalance(hotWallet);
+    const amount = 200n * USDC_UNIT;
+    const withdrawn = await relayClient.submit({
+      prepare: (relay) =>
+        builder.withdraw({ recipient, token: usdc, amount, relay: { ...relay, fromAmount } }),
+      release,
+    });
+    const receipt = await client.getTransactionReceipt({ hash: withdrawn.txHash });
+    expect(receipt.from.toLowerCase()).toBe(hotWallet.toLowerCase());
+    expect(receipt.to?.toLowerCase()).toBe(router.toLowerCase());
+    const [relayed] = parseEventLogs({
+      abi: relayRouterAbi,
+      eventName: 'Relayed',
+      logs: receipt.logs,
+    });
+    const earned = relayed!.args.relayerFee;
+    expect(earned).toBeGreaterThanOrEqual(RELAYER_FEE);
+    const gasCost = receipt.gasUsed * receipt.effectiveGasPrice;
+    expect((await nativeBalance(hotWallet)) - balanceBefore).toBe(earned - gasCost);
+    expect(relayed!.args.burned).toBe((earned * BigInt(BURN_BPS)) / 10_000n);
+    expect(await stakeOf(hotWallet)).toBe(stakeBefore - relayed!.args.burned);
+    const received = await client.readContract({
+      address: usdc,
+      abi: erc20Abi,
+      functionName: 'balanceOf',
+      args: [recipient],
+    });
+    expect(received).toBe(amount - moorFeeOf(amount) - sold);
+    await scanner.sync();
+    expect(scanner.balance(usdcAsset)).toBe(start - amount);
+
+    // A private send withdraws just enough of the same token to pay for itself; the recipient gets the whole amount.
+    const dave = await signIn(wallets[4]!);
+    const daveScanner = await scannerFor(dave);
+    const sent = await relayClient.submit({
+      prepare: (relay) =>
+        builder.send({
+          to: encodeAddress(newPaymentAddress(dave)),
+          token: usdc,
+          amount: 50n * USDC_UNIT,
+          relay: { ...relay, fromAmount },
+        }),
+      release,
+    });
+    expect((await client.getTransactionReceipt({ hash: sent.txHash })).status).toBe('success');
+    await daveScanner.sync();
+    expect(daveScanner.balance(usdcAsset)).toBe(50n * USDC_UNIT);
+    await scanner.sync();
+    expect(scanner.balance(usdcAsset)).toBe(start - amount - 50n * USDC_UNIT - enteredFor(sold));
+    console.warn(
+      `withdrawal paying its own fee: gas ${receipt.gasUsed}, relayer paid ${earned} wei`,
+    );
   });
 });

@@ -1,9 +1,11 @@
-# Running MOOR's relayer
+# Running a Relayer Agent
 
-How MOOR runs its own relayer (ADR-0048): one container on a Hetzner VPS in the EU, reached only through a
-Cloudflare Tunnel, looked after by the agent. Nothing here gives MOOR's relayer a special path: it registers, stakes,
-burns stake per transaction and is picked by wallets exactly like any other relayer. Any operator can use the same
-files.
+From an empty server to a listed relayer that runs unattended: one container on a small VPS, reached only through a
+Cloudflare Tunnel, looked after by the agent. Anyone can follow it, and nobody approves operators: a relayer is listed
+once it has registered and staked.
+
+MOOR runs its own relayer from these files, on a Hetzner server in the EU (ADR-0048). It has no special path: it
+registers, stakes, burns stake per transaction and is picked by wallets exactly like yours.
 
 ## What runs
 

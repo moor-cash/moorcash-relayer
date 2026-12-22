@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 
-import { poolAbi } from '@moor/contracts';
+import { poolAbi, relayRouterAbi } from '@moor/contracts';
 import { encodeFunctionData, keccak256 } from 'viem';
 import type { Address, Hex } from 'viem';
 
@@ -8,7 +8,6 @@ import { SimulationError } from './chain';
 import type { Call, ChainBackend, GasFees } from './chain';
 import type { ChainConfig } from './config';
 import type { Logger } from './log';
-import { relayRouterAbi } from './router';
 import type { RelayRequest } from './validate';
 
 /** Key of the native coin in the fee document, as the app and @moor/shielded read it. */

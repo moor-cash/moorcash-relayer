@@ -7,13 +7,12 @@ import { join } from 'node:path';
 import { decodeFunctionData } from 'viem';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { poolAbi } from '@moor/contracts';
+import { poolAbi, relayRouterAbi } from '@moor/contracts';
 
 import { createLogger } from '../src/log';
 import { NATIVE_FEE_KEY, Relayer } from '../src/relayer';
 import type { ChainConfig } from '../src/config';
 import type { ChainRuntime } from '../src/relayer';
-import { relayRouterAbi } from '../src/router';
 import { createRelayServer } from '../src/server';
 import { createStatsServer } from '../src/stats';
 import { parseRelayRequest } from '../src/validate';

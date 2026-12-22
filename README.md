@@ -1,11 +1,11 @@
-# moor-relayer
+# MOOR Relayer Agent
 
-A reference relayer for the MOOR shielded pool. A wallet proves a private send or a withdrawal and posts it here; the
+The relayer for the MOOR shielded pool, and the agent that runs it unattended. A wallet proves a private send or a withdrawal and posts it here; the
 relayer checks it, simulates it, and submits `Pool.transact` from its own hot wallet, so the user's 0x address never
 shows up as the sender. The pool pays the relayer a fixed fee in the chain's native coin from the user's fee lane.
 
 MOOR runs one relayer from this repository, listed and chosen on the same terms as every other (ADR-0048). Anyone can
-run it with their own hot wallet and list it in RelayerRegistry.
+run it with their own hot wallet and list it in RelayerRegistry; nobody approves operators.
 
 Experimental. It has run against a local chain with the UNSAFE test verifier only. Nothing here has had the
 independent review that must happen before real funds.
@@ -27,16 +27,19 @@ The HTTP contract is [docs/api.md](docs/api.md).
 
 ## Run it
 
-Needs Node 24 and pnpm 11, and a moor-core checkout next to this folder (see "moor-core dependency").
+Run the agent. It starts the relayer and looks after it (see "Agent"). The container setup and the full runbook, from an
+empty server to a listed relayer, are in [docs/operations.md](docs/operations.md).
+
+Without the container it needs Node 24 and pnpm 11:
 
 ```sh
 pnpm install
 cp .env.example .env          # then edit, or set the variables in your process manager
 set -a; . ./.env; set +a
-pnpm start
+pnpm agent
 ```
 
-It listens on `127.0.0.1:8080` by default. Put it behind a TLS reverse proxy (Caddy, nginx) that serves the public
+`pnpm start` runs the relayer alone, for development. It listens on `127.0.0.1:8080` by default. Put it behind a TLS reverse proxy (Caddy, nginx) that serves the public
 `https://` URL you register, and set `RELAYER_TRUST_PROXY_HOPS=1` so the rate limit sees client addresses rather than
 the proxy's. Configure the proxy not to write access logs, or to drop the client address from them.
 
@@ -145,20 +148,20 @@ the cost of being listed (see `RelayerRegistry.sol`).
   reasons tied to the block it lands in (timestamp, coinbase, state changed by an earlier transaction); those cannot
   be ruled out before sending, and their gas is the operator's loss.
 
-## moor-core dependency
+## Shared packages
 
-The relayer uses `@moor/contracts` (Pool and RelayerRegistry ABIs) at run time, pinned to a moor-core commit:
+The relayer uses `@moor/contracts` (the ABIs of the deployed contracts) at run time, pinned to a commit of
+[moorcash-interface](https://github.com/moor-cash/moorcash-interface):
 
 ```json
-"@moor/contracts": "github:moorcash/moor-core#36f4422d4dcd0c552e0aca7958e7f1782bba8d5a&path:packages/contracts"
+"@moor/contracts": "github:moor-cash/moorcash-interface#9431897c8736c9fdcde28cf90fda70fc8d5bb591&path:packages/contracts"
 ```
 
-To move to a newer moor-core, change the commit in that line and run `pnpm install`. For local development against
-an unpushed moor-core change, the same line can point at `link:../moor-core/packages/contracts`.
+To move to a newer version, change the commit in that line and run `pnpm install`. The packages ship TypeScript source,
+which is why the service runs with `tsx`.
 
-The packages ship TypeScript source, which is why the service runs with `tsx`. `@moor/shielded` stays a local
-link: the end-to-end test needs moor-core's Foundry build and UNSAFE proving key anyway, which a git dependency does
-not carry.
+`@moor/shielded`, the wallet library, is needed by the type check and the end-to-end test only. It is a local link to
+`../moor-interface`: clone moorcash-interface there at the pinned commit and run `pnpm install` in it.
 
 ## Tests
 
@@ -166,18 +169,30 @@ not carry.
 pnpm lint
 pnpm typecheck
 pnpm test        # unit tests: config, validation, rate limit, logging, the HTTP API against a fake chain, the agent
-pnpm test:e2e    # local Anvil + real proofs, about 45 s
+pnpm test:e2e    # local Anvil + real proofs, about a minute
 ```
 
-The end-to-end test needs Foundry (`anvil`, `forge`) and the UNSAFE proving key in moor-core
-(`pnpm --filter @moor/circuits sol:fixtures` there; `MOOR_CORE_DIR` points at another checkout). It starts
-`anvil --hardfork prague`; deploys the UNSAFE verifier, a mock USDC, the Pool, a mock stake token and RelayerRegistry
-(7-day unstake delay); starts this service in its own process with Anvil account 5 as the hot wallet and registers and
-stakes it with the CLI code, next to a second listed relayer that is broken on purpose. Alice (account 1) deposits ETH
-and USDC herself, then sends 250 USDC to Bob through the relayer with `RelayClient`. It checks that the transaction's
-sender is the relayer's hot wallet, that the hot wallet gained exactly `relayerFee` minus the gas it paid, that the
-native vault accrued no MOOR fee on the relayer fee (ADR-0033), and that Bob's scanner finds the note. Then two failovers: the broken
-relayer at the same fee answers 500 and the same proof goes to the real one; the broken relayer quotes less and never
-answers, and after the timeout the user is asked to accept the real relayer's higher fee (the test's callback says
-yes) and the send is proved again with it; then a declined increase stops the send with `fee_increase_declined`,
-frees the notes and sends nothing to the real relayer. Every process is stopped at the end.
+The end-to-end test needs Foundry (`anvil`, `forge`), a Foundry project with the deployed contracts' sources in
+`../moorcash-contract` (or `MOOR_CONTRACTS_DIR`), and the UNSAFE proving key that `pnpm --filter @moor/circuits
+sol:fixtures` builds in `../moor-core` (or `MOOR_CORE_DIR`). It starts `anvil --hardfork prague` and deploys the
+contracts the way the deployment scripts do: the Pool behind its proxy with its vault beacon, factory and Governance,
+then the RelayerRegistry (7-day unstake delay) with its FeeForwarder and relay router. Only the verifier (UNSAFE), the
+tokens, the swap venue and the price oracle of the stake burn are stand-ins. It starts this service in its own process
+with Anvil account 5 as the hot wallet and registers and stakes it with the CLI code, next to a second listed relayer
+that is broken on purpose.
+
+What it checks:
+
+- Alice (account 1) deposits ETH and USDC herself, then sends 250 USDC to Bob through the relayer with `RelayClient`.
+  The transaction's sender is the relayer's hot wallet and it goes to the relay router; the hot wallet gained exactly
+  `relayerFee` minus the gas it paid; a tenth of the fee was burned from its stake; the native vault accrued no MOOR fee
+  on the relayer fee (ADR-0033); Bob's scanner finds the note.
+- Failover: the broken relayer at the same fee answers 500 and the same proof goes to the real one. It then quotes less
+  and never answers, and after the timeout the user is asked to accept the real relayer's higher fee and the send is
+  proved again with it. A declined increase stops the send with `fee_increase_declined`, frees the notes and sends
+  nothing to the real relayer.
+- A native-coin payout to a contract is refused before any gas is spent, and a Private Swap goes through.
+- Carol (account 3) holds only USDC in the pool. Her withdrawal and her private send each pay the relayer out of the
+  USDC itself (ADR-0049).
+
+Every process is stopped at the end.

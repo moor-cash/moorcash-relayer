@@ -3,15 +3,15 @@
 # Built by compose.yml from the repository root.
 
 FROM node:24-bookworm-slim AS deps
-# pnpm fetches @moor/contracts from the pinned moor-core commit.
+# pnpm fetches @moor/contracts from the pinned moorcash-interface commit.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates git \
   && rm -rf /var/lib/apt/lists/*
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 WORKDIR /app
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
-# Runtime dependencies only. @moor/shielded is a development link to a moor-core checkout that the end-to-end test
-# alone needs.
+# Runtime dependencies only. @moor/shielded is a development link to a moorcash-interface checkout that
+# the tests alone need.
 RUN corepack enable && pnpm install --prod --frozen-lockfile
 
 FROM node:24-bookworm-slim
