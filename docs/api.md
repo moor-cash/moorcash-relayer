@@ -139,7 +139,7 @@ relayer API's swap request type open; this shape is provisional until it is rule
 | -------------------------------- | ------- | ------------------------------------------------------------------------------- |
 | `swapData.tokenOut`              | address | Output token; zero for the native coin                                          |
 | `swapData.minOut`                | uint128 | The total of the proof's output-asset notes and the router's `amountOutMinimum` |
-| `swapData.path`                  | bytes   | Uniswap v3 path, 43 to 204 bytes (1 to 8 hops); the pool checks its ends        |
+| `swapData.path`                  | bytes   | A v3 path or a route of encoded calls, 43 to 8,192 bytes; the chain checks it   |
 | `swapData.surplusP`              | uint256 | Owner part of the user's surplus note                                           |
 | `swapData.surplusCiphertextHash` | bytes32 | `keccak256(surplusCiphertext)`                                                  |
 | `surplusCiphertext`              | bytes   | 1 to 1,024 bytes (316 today)                                                    |
@@ -147,9 +147,11 @@ relayer API's swap request type open; this shape is provisional until it is rule
 `swapData` and `surplusCiphertext` come together or not at all. Without them `extData.swapDataHash` must be zero; with
 them it must equal `keccak256(abi.encode(swapData))`, or the request is refused with `bad_request`. A surplus
 ciphertext that does not match its hash is refused with `ciphertext_mismatch`. On a swap `extData.token` is the input
-token, `extData.extAmount` is minus the amount the router receives, `recipient` and `refund` are zero, and the relayer
-fee and the fee lane's 0.10% always come from the fee lane, also when the input is the native coin (ADR-0030 P6). A
-swap pays nobody outside the pool, so the native-payout check below does not apply to it.
+token, `extData.extAmount` is minus the amount the router receives, and `recipient` and `refund` are zero. The relayer
+fee comes from the fee lane, or from the swap's own route, which sells a part of the input and pays the relay router
+(ADR-0049 T2; `extData.relayerFee` is then `0`). A relayer that sends through the relay router reads what it would be
+paid from the simulation, so nothing in the body states it. A swap pays nobody outside the pool, so the native-payout
+check below does not apply to it.
 
 The simulation before sending matters more for a swap: a price move below `minOut` makes `Pool.swap` revert, and the
 simulation catches it (`simulation_failed`, reason `Too little received` from the router) before the relayer spends
@@ -164,17 +166,60 @@ this until ADR-0030's open point on the swap simulation step is ruled on:
   whose RPC lacks `eth_simulateV1` cannot relay swaps (`unavailable`).
 - A swap that reverted once mined is remembered by its nullifiers for 24 hours (in memory, per relayer). A swap
   spending any of them is refused in that time with `unsupported_transaction`, reason `swap_reverted`. Private sends
-  and withdrawals of the same notes are not affected.
+  and withdrawals of the same notes are not affected. After a withdrawal that reverted, every withdrawal and swap of
+  its notes is refused the same way, since its token or its recipient can do that on purpose.
+- Where the route pays the relayer, what it pays in the simulation must clear the quote by the same margin, unless it is
+  exactly the quote.
 
-A swap uses
-more gas than a send, so a fixed fee that covers a send may not cover a swap; the relayer then answers `fee_too_low`
-with `requiredFee`. Operators should send swaps through a private transaction route where the chain has one, since a
+A swap uses more gas than a send, so a fixed fee that covers a send may not cover a swap; the relayer then answers
+`fee_too_low` with `requiredFee`. The gas is held against the fee the call enforces, never against what the simulation
+happened to pay, and no transaction gets a gas limit above 6,000,000 (`simulation_failed`, reason `too_much_gas`). Operators should send swaps through a private transaction route where the chain has one, since a
 public mempool lets others trade against the swap up to `minOut` [unverified per chain].
+
+### A fee paid out of the amount
+
+A withdrawal, or a send without a private native note, can pay its relayer out of what it withdraws (ADR-0049 T1, T3).
+Its proof names a one-time address as `extData.recipient`, and the body adds the terms that address was derived from:
+
+```json
+{
+  "...": "every field above, without swapData",
+  "terms": {
+    "recipient": "0x...",
+    "token": "0x...",
+    "fee": "200000000000000",
+    "sold": "61000000",
+    "path": "0x...",
+    "salt": "0x..."
+  }
+}
+```
+
+| Field             | Type    | Rule                                                                                    |
+| ----------------- | ------- | --------------------------------------------------------------------------------------- |
+| `terms.recipient` | address | Who gets the rest; zero for a send, where everything withdrawn is the fee               |
+| `terms.token`     | address | Same as `extData.token`                                                                 |
+| `terms.fee`       | uint256 | Native coin paid to the relayer; with `extData.relayerFee`, at least the `/fees` quote  |
+| `terms.sold`      | uint256 | How much of the token is sold for the fee; zero for the native and wrapped native coin  |
+| `terms.path`      | bytes   | From the token to the wrapped native coin, up to 8,192 bytes; `0x` when nothing is sold |
+| `terms.salt`      | bytes32 | Random, so that every one-time address is new                                           |
+
+The relayer submits `RelayRouter.withdraw(pool, txn, extData, ciphertexts, terms, minFee)`. The router recomputes the
+address, so changed terms revert in the simulation. A relayer without `RELAYER_<chainId>_ROUTER` refuses with
+`unsupported_transaction`, reason `router_required`. When a part is sold, the two limits on swaps above apply here too:
+the sale must raise the margin above `terms.fee` in the simulation, and one that reverted once mined is refused for 24
+hours.
+
+`minFee` is the relayer's quote or the fee the request states, whichever is higher. The router reverts when less
+arrives, burns the ADR-0043 share and pays the relayer everything that arrived.
+
+The one-time address passes on any native coin it holds, so `contract_recipient` also applies to `terms.recipient` when
+the request carries a `refund` or the address already holds coin, whatever token is withdrawn.
 
 Unknown fields are refused, at every level. The body is at most **32 KiB** (a real request is about 6 KB).
 
 What the relayer does, in order: checks the shape; checks the chain and pool; checks `extData.relayer == 0`, that the
-transaction is not a deposit, that `relayerFee` meets its quote, and that every ciphertext matches its hash; returns
+transaction is not a deposit, that the stated fee meets its quote, and that every ciphertext matches its hash; returns
 the existing job if the exact same transaction is already in flight, or refuses one that spends a nullifier another
 in-flight job spends; then, one transaction at a time per chain, drops the request if it waited in the queue more
 than 5 s (the wallet has moved on by then), checks the deadline against the latest block, refuses a native-coin
@@ -238,8 +283,9 @@ Every error is JSON with the HTTP status below:
 
 `reason` is present on `simulation_failed` and carries the Pool's custom error name when the revert decodes (for
 example `NullifierAlreadySpent`, `UnknownRoot`, `InvalidProof`, `Expired`). On `unsupported_transaction` it is
-`contract_recipient` when a native-coin payout goes to an address with code, and `swap_reverted` when a swap spends
-notes of a swap that reverted on chain here recently. On a swap, `simulation_failed` carries `slippage_too_tight` when
+`contract_recipient` when a native-coin payout goes to an address with code, `router_required` when the fee is paid out
+of the amount and this relayer does not use the relay router, and `swap_reverted` when it spends notes of a swap or
+withdrawal that reverted on chain here recently. On a swap, `simulation_failed` carries `slippage_too_tight` when
 the simulated output runs too close to `minOut` (see Private Swap). `requiredFee` is present on
 `fee_too_low`.
 

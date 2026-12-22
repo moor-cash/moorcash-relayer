@@ -1,4 +1,4 @@
-import { poolAbi, relayRouterAbi, relayerRegistryAbi } from '@moor/contracts';
+import { poolAbi, relayerRegistryAbi } from '@moor/contracts';
 import {
   BaseError,
   createPublicClient,
@@ -14,6 +14,7 @@ import type { Account, Address, Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 import type { ChainConfig } from './config';
+import { feeForwarderErrors, relayRouterAbi } from './router';
 
 export interface Call {
   to: Address;
@@ -41,6 +42,14 @@ export interface Receipt {
   effectiveGasPrice: bigint;
 }
 
+/** What a simulated relay would do, read from the events it emits. */
+export interface Simulated {
+  /** `amountOut` of the pool's SwapExecuted; undefined when nothing was swapped. */
+  amountOut: bigint | undefined;
+  /** Native coin the relay router would pay this relayer; undefined when the call does not go through the router. */
+  relayerFee: bigint | undefined;
+}
+
 /** A failed eth_call, with the Pool's custom error name when the revert data decodes against the Pool ABI. */
 export class SimulationError extends Error {
   override name = 'SimulationError';
@@ -62,16 +71,24 @@ export interface ChainBackend {
    */
   simulate(call: Call, gasFees: GasFees): Promise<void>;
   /**
-   * `simulate` for a Pool.swap call, through eth_simulateV1 so the logs come back: returns the `amountOut` of the
-   * pool's SwapExecuted event, which tells how far above `minOut` the swap runs right now.
+   * `simulate` for a call that trades, through eth_simulateV1 so the events come back: they tell how far above its
+   * minimums the trade runs right now.
    */
-  simulateSwap(call: Call, gasFees: GasFees): Promise<bigint>;
+  simulateTrade(call: Call, gasFees: GasFees): Promise<Simulated>;
   estimateGas(call: Call, gasFees: GasFees): Promise<bigint>;
   fees(): Promise<FeeQuote>;
   balance(): Promise<bigint>;
+  /** Native coin held by `address`. */
+  balanceOf(address: Address): Promise<bigint>;
   send(call: Call, gas: bigint, fees: GasFees): Promise<Hex>;
   waitForReceipt(hash: Hex, confirmations: number): Promise<Receipt>;
 }
+
+/**
+ * Far above what a swap uses. Without it some nodes assume the whole block's gas limit, which on Robinhood Chain is so
+ * large that no hot wallet could pay for it, and refuse the simulation.
+ */
+const SIMULATION_GAS = 30_000_000n;
 
 export function viemBackend(config: ChainConfig, privateKey: Hex): ChainBackend {
   const account: Account = privateKeyToAccount(privateKey);
@@ -103,22 +120,37 @@ export function viemBackend(config: ChainConfig, privateKey: Hex): ChainBackend 
         throw new SimulationError(revertReason(error));
       }
     },
-    async simulateSwap(call, gasFees) {
+    async simulateTrade(call, gasFees) {
       const [block] = await client.simulateBlocks({
         blocks: [
-          { calls: [{ account: account.address, to: call.to, data: call.data, ...gasFees }] },
+          {
+            calls: [
+              {
+                account: account.address,
+                to: call.to,
+                data: call.data,
+                gas: SIMULATION_GAS,
+                ...gasFees,
+              },
+            ],
+          },
         ],
       });
       const result = block?.calls[0];
       if (!result) throw new Error('eth_simulateV1 returned no call result');
       if (result.status !== 'success') throw new SimulationError(decodeRevert(result.data));
-      const executed = parseEventLogs({
-        abi: poolAbi,
-        eventName: 'SwapExecuted',
-        logs: result.logs ?? [],
-      }).filter((log) => isAddressEqual(log.address, call.pool));
-      if (executed.length !== 1) throw new SimulationError('SwapExecuted missing');
-      return executed[0]!.args.amountOut;
+      // Only the pool's and the router's own events count: a route can pass through contracts that copy them.
+      const logs = result.logs ?? [];
+      const swaps = parseEventLogs({ abi: poolAbi, eventName: 'SwapExecuted', logs }).filter(
+        (log) => isAddressEqual(log.address, call.pool),
+      );
+      const relays = parseEventLogs({ abi: relayRouterAbi, eventName: 'Relayed', logs }).filter(
+        (log) => isAddressEqual(log.address, call.to),
+      );
+      return {
+        amountOut: swaps[0]?.args.amountOut,
+        relayerFee: relays[0]?.args.relayerFee,
+      };
     },
     async estimateGas(call, gasFees) {
       try {
@@ -145,6 +177,9 @@ export function viemBackend(config: ChainConfig, privateKey: Hex): ChainBackend 
     },
     balance() {
       return client.getBalance({ address: account.address });
+    },
+    balanceOf(address) {
+      return client.getBalance({ address });
     },
     send(call, gas, fees) {
       return wallet.sendTransaction({
@@ -182,9 +217,11 @@ export function revertReason(error: unknown): string | undefined {
 function decodeRevert(data: Hex | undefined): string | undefined {
   if (!data || data === '0x') return undefined;
   try {
-    // The Pool's own errors, or the router's and the registry's when the stake burn fails first.
-    return decodeErrorResult({ abi: [...poolAbi, ...relayRouterAbi, ...relayerRegistryAbi], data })
-      .errorName;
+    // The Pool's own errors, or those of the contracts a relay passes through on its way there and back.
+    return decodeErrorResult({
+      abi: [...poolAbi, ...relayRouterAbi, ...feeForwarderErrors, ...relayerRegistryAbi],
+      data,
+    }).errorName;
   } catch {
     return undefined;
   }

@@ -5,8 +5,8 @@ import type { Address, Hex } from 'viem';
 export const MAX_BODY_BYTES = 32 * 1024;
 export const PROOF_BYTES = 512;
 export const MAX_CIPHERTEXT_BYTES = 1024;
-/** A Uniswap v3 path of at most 8 hops (20 + 23 bytes per hop); the pool checks its ends. */
-export const MAX_PATH_BYTES = 20 + 23 * 8;
+/** A swap route: a plain v3 path is tens of bytes, a route of encoded calls a few kilobytes. The chain checks it. */
+export const MAX_PATH_BYTES = 8 * 1024;
 /** Outputs of a proof: four main outputs and the fee output (ADR-0030 P3). */
 export const OUTPUTS = 5;
 const ZERO_WORD = `0x${'00'.repeat(32)}` as const;
@@ -51,9 +51,22 @@ export interface SwapData {
   surplusCiphertextHash: Hex;
 }
 
+/** FeeForwarder.Terms: who gets a withdrawal and what its relayer is paid out of it (ADR-0049). */
+export interface FeeTerms {
+  /** The zero address when everything withdrawn is the fee. */
+  recipient: Address;
+  token: Address;
+  /** The least native coin the forwarder pays the relayer, in wei. */
+  fee: bigint;
+  /** How much of `token` is sold for the fee; 0 for the native and the wrapped native coin. */
+  sold: bigint;
+  path: Hex;
+  salt: Hex;
+}
+
 /**
  * The body of POST /v1/relay once checked: the chain, the pool, and the arguments of Pool.transact, or of Pool.swap
- * when `swap` is present.
+ * when `swap` is present. `terms` comes with a transaction that pays its relayer out of the amount it withdraws.
  */
 export interface RelayRequest {
   chainId: number;
@@ -62,6 +75,7 @@ export interface RelayRequest {
   extData: ExtData;
   ciphertexts: Five<Hex>;
   swap?: { data: SwapData; surplusCiphertext: Hex };
+  terms?: FeeTerms;
 }
 
 const SWAP_DATA_TYPE = [
@@ -93,7 +107,8 @@ type Json = Record<string, unknown>;
  * chain call. Numbers are decimal strings (JSON numbers lose precision past 2^53), byte strings are 0x hex.
  */
 export function parseRelayRequest(input: unknown): RelayRequest {
-  const isSwap = typeof input === 'object' && input !== null && 'swapData' in input;
+  const isSwap = has(input, 'swapData');
+  const hasTerms = !isSwap && has(input, 'terms');
   const body = object(input, 'body', [
     'chainId',
     'pool',
@@ -101,6 +116,7 @@ export function parseRelayRequest(input: unknown): RelayRequest {
     'extData',
     'ciphertexts',
     ...(isSwap ? ['swapData', 'surplusCiphertext'] : []),
+    ...(hasTerms ? ['terms'] : []),
   ]);
   const chainId = body.chainId;
   if (typeof chainId !== 'number' || !Number.isSafeInteger(chainId) || chainId <= 0) {
@@ -157,7 +173,7 @@ export function parseRelayRequest(input: unknown): RelayRequest {
     if (request.extData.swapDataHash !== ZERO_WORD) {
       throw new ValidationError('extData.swapDataHash must be zero without swapData');
     }
-    return request;
+    return hasTerms ? { ...request, terms: feeTerms(body.terms) } : request;
   }
   const swap = object(body.swapData, 'swapData', [
     'tokenOut',
@@ -195,6 +211,22 @@ export function parseRelayRequest(input: unknown): RelayRequest {
       ),
     },
   };
+}
+
+function feeTerms(value: unknown): FeeTerms {
+  const terms = object(value, 'terms', ['recipient', 'token', 'fee', 'sold', 'path', 'salt']);
+  return {
+    recipient: address(terms.recipient, 'terms.recipient'),
+    token: address(terms.token, 'terms.token'),
+    fee: uint(terms.fee, 'terms.fee'),
+    sold: uint(terms.sold, 'terms.sold'),
+    path: bytes(terms.path, 'terms.path', 0, MAX_PATH_BYTES),
+    salt: bytes(terms.salt, 'terms.salt', 32, 32),
+  };
+}
+
+function has(value: unknown, key: string): boolean {
+  return typeof value === 'object' && value !== null && key in value;
 }
 
 function object(value: unknown, name: string, keys: readonly string[]): Json {

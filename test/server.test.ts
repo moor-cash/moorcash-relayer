@@ -7,12 +7,13 @@ import { join } from 'node:path';
 import { decodeFunctionData } from 'viem';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { poolAbi, relayRouterAbi } from '@moor/contracts';
+import { poolAbi } from '@moor/contracts';
 
 import { createLogger } from '../src/log';
 import { NATIVE_FEE_KEY, Relayer } from '../src/relayer';
 import type { ChainConfig } from '../src/config';
 import type { ChainRuntime } from '../src/relayer';
+import { relayRouterAbi } from '../src/router';
 import { createRelayServer } from '../src/server';
 import { createStatsServer } from '../src/stats';
 import { parseRelayRequest } from '../src/validate';
@@ -22,12 +23,16 @@ import {
   FakeChain,
   GWEI,
   POOL,
+  ONE_TIME,
+  RECIPIENT,
   RELAYER,
+  ROUTER,
   TOKEN_IN,
   TOKEN_OUT,
   chainConfig,
   relayBody,
   swapRelayBody,
+  termsRelayBody,
 } from './helpers';
 
 let server: Server | undefined;
@@ -494,6 +499,198 @@ describe('POST /v1/relay', () => {
     const third = await post(relayBody());
     expect(third.status).toBe(429);
     expect(Number(third.headers.get('retry-after'))).toBeGreaterThan(0);
+  });
+});
+
+describe('a fee paid out of the amount', () => {
+  const routed: ChainConfig = { ...chainConfig, router: ROUTER };
+  const startRouted = (chain: FakeChain) => start(chain, undefined, routed);
+  const routerCall = (chain: FakeChain) =>
+    decodeFunctionData({ abi: relayRouterAbi, data: chain.sent.at(-1)!.call.data });
+
+  it('relays a withdrawal with its terms, refusing on chain anything below what they state', async () => {
+    const chain = new FakeChain();
+    chain.routerFee = (FEE * 102n) / 100n;
+    const { post } = await startRouted(chain);
+    const body = termsRelayBody();
+    expect((await post(body)).status).toBe(200);
+    expect(chain.sent[0]!.call.to).toBe(ROUTER);
+    const { functionName, args } = routerCall(chain);
+    if (functionName !== 'withdraw') throw new Error('not a router withdraw call');
+    expect(args[0]).toBe(POOL);
+    expect(args[2].recipient).toBe(ONE_TIME);
+    expect(args[4]).toEqual({
+      recipient: RECIPIENT,
+      token: TOKEN_IN,
+      fee: FEE,
+      sold: 40n,
+      path: body.terms.path,
+      salt: body.terms.salt,
+    });
+    expect(args[5]).toBe(FEE);
+  });
+
+  it('relays a native-coin withdrawal, which pays the fee as it is and trades nothing', async () => {
+    const chain = new FakeChain();
+    const { post } = await startRouted(chain);
+    const native = '0x0000000000000000000000000000000000000000';
+    const asIs = { token: native, sold: '0', path: '0x' };
+    expect((await post(termsRelayBody(asIs, { token: native }))).status).toBe(200);
+    const { functionName } = routerCall(chain);
+    expect(functionName).toBe('withdraw');
+  });
+
+  it('refuses native coin for a contract named in the terms, not a one-time address with code', async () => {
+    const chain = new FakeChain();
+    const { post } = await startRouted(chain);
+    const native = '0x0000000000000000000000000000000000000000';
+    const asIs = { token: native, sold: '0', path: '0x' };
+    chain.codes.set(ONE_TIME.toLowerCase(), '0x60');
+    expect((await post(termsRelayBody(asIs, { token: native }))).status).toBe(200);
+    chain.codes.set(RECIPIENT.toLowerCase(), '0x60');
+    const again = termsRelayBody(asIs, { token: native }, ['71', '72', '73']);
+    expect(await errorOf(await post(again))).toMatchObject({ reason: 'contract_recipient' });
+    // A send names no recipient: everything withdrawn is the fee.
+    const send = termsRelayBody({ ...asIs, recipient: native }, { token: native }, [
+      '81',
+      '82',
+      '83',
+    ]);
+    expect((await post(send)).status).toBe(200);
+  });
+
+  it('needs the relay router', async () => {
+    const { chain, post } = await start();
+    expect(await errorOf(await post(termsRelayBody()))).toMatchObject({
+      code: 'unsupported_transaction',
+      reason: 'router_required',
+    });
+    expect(chain.sent).toHaveLength(0);
+  });
+
+  it('refuses terms below its quote, and a sale that only just raises the fee', async () => {
+    const chain = new FakeChain();
+    chain.routerFee = FEE;
+    const { post } = await startRouted(chain);
+    const low = termsRelayBody({ fee: (FEE - 1n).toString() });
+    expect(await errorOf(await post(low))).toMatchObject({ code: 'fee_too_low' });
+    expect(await errorOf(await post(termsRelayBody()))).toMatchObject({
+      code: 'simulation_failed',
+      reason: 'slippage_too_tight',
+    });
+    expect(chain.sent).toHaveLength(0);
+  });
+
+  it('takes the fee a swap pays from its route from the simulation', async () => {
+    const chain = new FakeChain();
+    chain.routerFee = FEE;
+    const { post } = await startRouted(chain);
+    const swap = (nullifiers: string[]) => {
+      const body = swapRelayBody({}, nullifiers);
+      body.extData.relayerFee = '0';
+      return body;
+    };
+    expect((await post(swap(['31', '32', '33']))).status).toBe(200);
+    const { functionName, args } = routerCall(chain);
+    if (functionName !== 'swap') throw new Error('not a router swap call');
+    expect(args[6]).toBe(FEE);
+    chain.routerFee = FEE - 1n;
+    expect(await errorOf(await post(swap(['41', '42', '43'])))).toMatchObject({
+      code: 'fee_too_low',
+      requiredFee: FEE.toString(),
+    });
+    chain.revert = 'FeeBelowMinimum';
+    expect(await errorOf(await post(swap(['41', '42', '43'])))).toMatchObject({
+      code: 'fee_too_low',
+      requiredFee: FEE.toString(),
+    });
+    expect(chain.sent).toHaveLength(1);
+  });
+
+  it('checks the gas against the fee the call enforces, not the one a simulation shows', async () => {
+    const chain = new FakeChain();
+    chain.routerFee = FEE * 100n;
+    chain.gas = 900_000n;
+    const { post } = await startRouted(chain);
+    expect(await errorOf(await post(termsRelayBody()))).toMatchObject({
+      code: 'fee_too_low',
+      requiredFee: (1_080_000n * 4n * GWEI).toString(),
+    });
+    const enough = termsRelayBody({ fee: (FEE * 2n).toString() });
+    expect((await post(enough)).status).toBe(200);
+    expect(chain.sent).toHaveLength(1);
+  });
+
+  it('puts no more gas than its limit on one transaction, whatever fee it states', async () => {
+    const chain = new FakeChain();
+    chain.routerFee = FEE * 1_000n;
+    chain.gas = 20_000_000n;
+    const { post } = await startRouted(chain);
+    const body = termsRelayBody({ fee: (FEE * 900n).toString() });
+    expect(await errorOf(await post(body))).toMatchObject({ reason: 'too_much_gas' });
+    expect(chain.sent).toHaveLength(0);
+  });
+
+  it('refuses a swap whose route only just raises the fee', async () => {
+    const chain = new FakeChain();
+    chain.routerFee = FEE + 1n;
+    const { post } = await startRouted(chain);
+    const body = swapRelayBody();
+    body.extData.relayerFee = '0';
+    expect(await errorOf(await post(body))).toMatchObject({ reason: 'slippage_too_tight' });
+  });
+
+  it('refuses a contract recipient when native coin comes with the token withdrawn', async () => {
+    const chain = new FakeChain();
+    chain.routerFee = FEE * 2n;
+    chain.codes.set(RECIPIENT.toLowerCase(), '0x60');
+    const { post } = await startRouted(chain);
+    const refund = termsRelayBody({}, { refund: '1' });
+    expect(await errorOf(await post(refund))).toMatchObject({ reason: 'contract_recipient' });
+    chain.coins.set(ONE_TIME.toLowerCase(), 1n);
+    expect(await errorOf(await post(termsRelayBody()))).toMatchObject({
+      reason: 'contract_recipient',
+    });
+    chain.coins.clear();
+    expect((await post(termsRelayBody())).status).toBe(200);
+  });
+
+  it('refuses for a while any payout of notes whose payout reverted on chain', async () => {
+    const chain = new FakeChain();
+    chain.receipt = { status: 'reverted', blockNumber: 9n, gasUsed: 1n, effectiveGasPrice: 1n };
+    const { post } = await startRouted(chain);
+    const payout = { sold: '0', path: '0x' };
+    expect((await post(termsRelayBody(payout))).status).toBe(200);
+    chain.mine();
+    await new Promise((r) => setTimeout(r, 20));
+    const again = termsRelayBody({ ...payout, salt: `0x${'5b'.repeat(32)}` });
+    expect(await errorOf(await post(again))).toMatchObject({ reason: 'swap_reverted' });
+    expect((await post(relayBody({}, ['61', '40', '41']))).status).toBe(200);
+  });
+
+  it('refuses for a while a withdrawal whose sale reverted on chain', async () => {
+    const chain = new FakeChain();
+    chain.routerFee = FEE * 2n;
+    chain.receipt = { status: 'reverted', blockNumber: 9n, gasUsed: 1n, effectiveGasPrice: 1n };
+    const { post } = await startRouted(chain);
+    expect((await post(termsRelayBody())).status).toBe(200);
+    chain.mine();
+    await new Promise((r) => setTimeout(r, 20));
+    const again = termsRelayBody({ salt: `0x${'5b'.repeat(32)}` });
+    expect(await errorOf(await post(again))).toMatchObject({ reason: 'swap_reverted' });
+  });
+
+  it('refuses malformed terms, and terms on a swap', async () => {
+    const chain = new FakeChain();
+    const { post } = await startRouted(chain);
+    for (const terms of [{ salt: '0x12' }, { fee: 5 }, { extra: '1' }, { recipient: 'x' }]) {
+      expect(await errorOf(await post(termsRelayBody(terms)))).toMatchObject({
+        code: 'bad_request',
+      });
+    }
+    const swap = { ...swapRelayBody(), terms: termsRelayBody().terms };
+    expect(await errorOf(await post(swap))).toMatchObject({ code: 'bad_request' });
+    expect(chain.sent).toHaveLength(0);
   });
 });
 

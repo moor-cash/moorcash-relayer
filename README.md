@@ -124,7 +124,9 @@ the cost of being listed (see `RelayerRegistry.sol`).
   sends those from their own wallet. A Private Swap goes through `Pool.swap`, simulated with `eth_simulateV1`; it is
   refused when its simulated output runs less than `SWAP_MARGIN_BPS` above `minOut`, and for 24 hours after a swap
   of the same notes reverted on chain, since a revert pays no fee and could otherwise be replayed for free. Both are
-  provisional defaults while ADR-0030 leaves the relayer's swap handling open. One transaction at a time per chain, so nonces and the balance check do not
+  provisional defaults while ADR-0030 leaves the relayer's swap handling open. A withdrawal, send or swap that pays
+  its fee out of the amount (ADR-0049) goes through the `RelayRouter`, which reverts below the fee this relayer asks;
+  its recipient is the one in the terms, so the check for code is made there. One transaction at a time per chain, so nonces and the balance check do not
   race; a request that waited more than 5 s in that queue is dropped, since the wallet has moved on.
 - **Front-running.** `extData.relayer` is zero, so the pool pays the fee to whoever submits first (ADR-0017). On a
   chain with a public mempool, anyone can copy a pending relay with a higher tip, take the fee, and leave this

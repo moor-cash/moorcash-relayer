@@ -1,7 +1,7 @@
 import { getAddress, keccak256, zeroAddress } from 'viem';
 import type { Address, Hex } from 'viem';
 
-import type { Call, ChainBackend, FeeQuote, GasFees, Receipt } from '../src/chain';
+import type { Call, ChainBackend, FeeQuote, GasFees, Receipt, Simulated } from '../src/chain';
 import { SimulationError } from '../src/chain';
 import { swapDataHash } from '../src/validate';
 import type { ChainConfig } from '../src/config';
@@ -92,6 +92,39 @@ export function swapRelayBody(
   };
 }
 
+export const ONE_TIME = getAddress('0x00000000000000000000000000000000000000d1');
+export const RECIPIENT = getAddress('0x00000000000000000000000000000000000000d2');
+export const ROUTER = getAddress('0x00000000000000000000000000000000000000bb');
+
+/** A withdrawal of TOKEN_IN to a one-time address, which sells 40 of it for the relayer's fee; no fee-lane fee. */
+export function termsRelayBody(
+  terms: Record<string, unknown> = {},
+  extData: Record<string, unknown> = {},
+  nullifiers: string[] = ['61', '62', '63'],
+) {
+  return {
+    ...relayBody(
+      {
+        extAmount: '-1000',
+        relayerFee: '0',
+        recipient: ONE_TIME,
+        token: TOKEN_IN,
+        ...extData,
+      },
+      nullifiers,
+    ),
+    terms: {
+      recipient: RECIPIENT,
+      token: TOKEN_IN,
+      fee: FEE.toString(),
+      sold: '40',
+      path: `0x${TOKEN_IN.slice(2)}000bb8${TOKEN_OUT.slice(2)}`.toLowerCase(),
+      salt: `0x${'5a'.repeat(32)}`,
+      ...terms,
+    },
+  };
+}
+
 /** A chain that answers from fields the test sets. */
 export class FakeChain implements ChainBackend {
   readonly chainId = CHAIN_ID;
@@ -100,9 +133,13 @@ export class FakeChain implements ChainBackend {
   revert: string | undefined | null = null;
   gas = 600_000n;
   /** The swap output a simulation reports; swapRelayBody's minOut is 1000. */
-  swapOut = 1_100n;
+  swapOut: bigint | undefined = 1_100n;
+  /** The fee a simulation reports the relay router would pay. */
+  routerFee: bigint | undefined;
   feeQuote: FeeQuote = { gasPrice: 2n * GWEI, maxFeePerGas: 4n * GWEI, maxPriorityFeePerGas: GWEI };
   wallet = 10n ** 18n;
+  /** Native coin by lowercase address; anything not listed holds none. */
+  coins = new Map<string, bigint>();
   receipt: Receipt | Error = {
     status: 'success',
     blockNumber: 7n,
@@ -130,8 +167,9 @@ export class FakeChain implements ChainBackend {
       ? Promise.resolve()
       : Promise.reject(new SimulationError(this.revert));
   }
-  simulateSwap(call: Call, gasFees: GasFees) {
-    return this.simulate(call, gasFees).then(() => this.swapOut);
+  async simulateTrade(call: Call, gasFees: GasFees): Promise<Simulated> {
+    await this.simulate(call, gasFees);
+    return { amountOut: this.swapOut, relayerFee: this.routerFee };
   }
   estimateGas(_call: Call, gasFees: GasFees) {
     this.simulatedWith.push(gasFees);
@@ -142,6 +180,9 @@ export class FakeChain implements ChainBackend {
   }
   balance() {
     return Promise.resolve(this.wallet);
+  }
+  balanceOf(address: Address) {
+    return Promise.resolve(this.coins.get(address.toLowerCase()) ?? 0n);
   }
   send(call: Call, gas: bigint, fees: { maxFeePerGas: bigint }): Promise<Hex> {
     this.sent.push({ call, gas, maxFeePerGas: fees.maxFeePerGas });
