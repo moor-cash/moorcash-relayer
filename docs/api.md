@@ -5,7 +5,7 @@ A relayer takes a proved MOOR transaction (a private send, a withdrawal or a Pri
 fee lane in the chain's native coin (ADR-0022 D8). This document is the contract between wallets (the MOOR app,
 `RelayClient` in `@moor/shielded`) and any relayer implementation, this repository's included.
 
-MOOR runs no relayer (ADR-0016). Anyone can run one and list it in RelayerRegistry.
+Anyone can run a relayer and list it in RelayerRegistry. MOOR runs one on the same terms as every other (ADR-0048).
 
 ## Conventions
 
@@ -42,7 +42,6 @@ the key `0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee`. A fee is a fixed amount, n
 - Wallets skip a document over 16 KiB, with more than 64 chains or 64 tokens per chain, or with anything malformed.
 - The fee is a promise: a relay request whose `extData.relayerFee` is at least this amount must not be refused for its
   fee alone, except when gas has risen so far that the fee no longer covers it (`fee_too_low` with `requiredFee`).
-- The 0.10% fee-lane MOOR fee (`extData.feeLaneMoorFee`) is not the relayer's: the pool keeps it in the native vault.
 
 ## GET /health
 
@@ -83,7 +82,6 @@ commitments, ciphertext hashes and ciphertexts have five entries each:
     "relayerFee": "200000000000000",
     "refund": "0",
     "moorFee": "0",
-    "feeLaneMoorFee": "200200200200",
     "deadline": "1765400000",
     "token": "0x0000000000000000000000000000000000000000",
     "ciphertextHashes": ["0x...", "0x...", "0x...", "0x...", "0x..."],
@@ -106,8 +104,7 @@ commitments, ciphertext hashes and ciphertexts have five entries each:
 | `extData.extAmount`        | int256     | Zero (send) or negative (withdrawal, swap). Deposits are refused           |
 | `extData.relayerFee`       | uint256    | At least the relayer's `/fees` quote for the chain's native coin           |
 | `extData.refund`           | uint256    | Native coin for a withdrawal recipient's gas                               |
-| `extData.moorFee`          | uint256    | MOOR fee of a withdrawal (0.10%) or swap (0.20%), in the main lane's asset |
-| `extData.feeLaneMoorFee`   | uint256    | 0.10% on `relayerFee + refund`, to the pool's native vault                 |
+| `extData.moorFee`          | uint256    | MOOR fee of a withdrawal (0.15%) or swap (0.20%), in the main lane's asset |
 | `extData.deadline`         | uint256    | Unix seconds; at least 60 s ahead of the latest block when received        |
 | `extData.token`            | address    | Main lane's token for a withdrawal; zero for a private send or native coin |
 | `extData.ciphertextHashes` | bytes32[5] | `keccak256` of each ciphertext                                             |
