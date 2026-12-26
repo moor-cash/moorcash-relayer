@@ -1,4 +1,4 @@
-import { relayRouterAbi, relayerRegistryAbi } from '@moor/contracts';
+import { moorRelayAbi, moorRelayersAbi } from '@moor/contracts';
 import { createPublicClient, erc20Abi, http, webSocket } from 'viem';
 import type { Address, Hex, PublicClient } from 'viem';
 
@@ -49,7 +49,7 @@ export function createObserver(config: AgentConfig): () => Promise<Observation> 
 
   async function registry(): Promise<Observation['registry']> {
     if (!config.registry || !registryClient) return 'not_configured';
-    const contract = { address: config.registry.address, abi: relayerRegistryAbi } as const;
+    const contract = { address: config.registry.address, abi: moorRelayersAbi } as const;
     try {
       stakeToken ??= await registryClient.readContract({ ...contract, functionName: 'stakeToken' });
       const [info, minStake, held] = await Promise.all([
@@ -133,7 +133,7 @@ class ChainObserver {
       client.getBalance({ address: this.config.relayerAddress }).catch(() => null),
       router
         ? client
-            .readContract({ address: router, abi: relayRouterAbi, functionName: 'burnBps' })
+            .readContract({ address: router, abi: moorRelayAbi, functionName: 'burnBps' })
             .catch(() => null)
         : 0,
     ]);

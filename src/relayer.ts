@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 
-import { poolAbi, relayRouterAbi } from '@moor/contracts';
+import { moorPoolAbi, moorRelayAbi } from '@moor/contracts';
 import { encodeFunctionData, keccak256 } from 'viem';
 import type { Address, Hex } from 'viem';
 
@@ -39,6 +39,11 @@ const REVERT_COOLDOWN_MS = 24 * 60 * 60_000;
  * unbounded gas limit.
  */
 const MAX_RELAY_GAS = 6_000_000n;
+/**
+ * How many times the stake burn expected now a relay may burn. The price it follows can move before the transaction is
+ * mined, and anyone can add coin to what a relay pays, which raises the fee and the burn together.
+ */
+const BURN_ROOM = 2n;
 
 export type ErrorCode =
   | 'bad_request'
@@ -277,15 +282,13 @@ export class Relayer {
       throw new RelayError('ciphertext_mismatch', 'surplusCiphertext does not match its hash');
     }
 
-    const router = config.router;
-    const call = router
-      ? {
-          to: router,
-          data: routerCalldata(request, max(lowestFee, statedFee(request))),
-          pool: request.pool,
-        }
-      : { to: request.pool, data: calldata(request), pool: request.pool };
-    const calldataHash = keccak256(call.data);
+    // The transaction itself, without the limit on the burn, which follows a price and would tell a retry apart.
+    const minFee = max(lowestFee, statedFee(request));
+    const calldataHash = keccak256(
+      config.router ? routerCalldata(request, minFee, 0n) : calldata(request),
+    );
+    // Read before the jobs are looked through: from there to the queue nothing may wait, or a retry would slip in.
+    const call = await this.callFor(chain, request, minFee);
     this.sweep();
     const exposure = exposureOf(request);
     if (
@@ -340,6 +343,22 @@ export class Relayer {
       throw error;
     }
     return job;
+  }
+
+  /** The call this relayer sends for `request`: through the relay router where the chain has one. */
+  private async callFor(
+    { config, backend }: ChainRuntime,
+    request: RelayRequest,
+    minFee: bigint,
+  ): Promise<Call> {
+    const { pool } = request;
+    if (!config.router) return { to: pool, data: calldata(request), pool };
+    try {
+      const maxBurn = (await backend.burnOf(config.router, minFee)) * BURN_ROOM;
+      return { to: config.router, data: routerCalldata(request, minFee, maxBurn), pool };
+    } catch (error) {
+      throw this.asRelayError(error, config, request);
+    }
   }
 
   private async send(
@@ -629,13 +648,13 @@ export function calldata(request: RelayRequest): Hex {
   const { swap } = request;
   if (swap) {
     return encodeFunctionData({
-      abi: poolAbi,
+      abi: moorPoolAbi,
       functionName: 'swap',
       args: [txnArg, extArg, swap.data, ciphertextArgs, swap.surplusCiphertext],
     });
   }
   return encodeFunctionData({
-    abi: poolAbi,
+    abi: moorPoolAbi,
     functionName: 'transact',
     args: [txnArg, extArg, ciphertextArgs],
   });
@@ -643,29 +662,29 @@ export function calldata(request: RelayRequest): Hex {
 
 /**
  * The same transaction through the relay router, which burns part of this relayer's stake (ADR-0043 F3) and passes on
- * the fee. It reverts when less than `minFee` arrives.
+ * the fee. It reverts when less than `minFee` arrives or more than `maxBurn` of the stake would burn.
  */
-export function routerCalldata(request: RelayRequest, minFee: bigint): Hex {
+export function routerCalldata(request: RelayRequest, minFee: bigint, maxBurn: bigint): Hex {
   const { txnArg, extArg, ciphertextArgs } = callArgs(request);
-  const { swap, terms, pool } = request;
+  const { swap, terms } = request;
   if (swap) {
     return encodeFunctionData({
-      abi: relayRouterAbi,
+      abi: moorRelayAbi,
       functionName: 'swap',
-      args: [pool, txnArg, extArg, swap.data, ciphertextArgs, swap.surplusCiphertext, minFee],
+      args: [txnArg, extArg, swap.data, ciphertextArgs, swap.surplusCiphertext, minFee, maxBurn],
     });
   }
   if (terms) {
     return encodeFunctionData({
-      abi: relayRouterAbi,
+      abi: moorRelayAbi,
       functionName: 'withdraw',
-      args: [pool, txnArg, extArg, ciphertextArgs, terms, minFee],
+      args: [txnArg, extArg, ciphertextArgs, terms, minFee, maxBurn],
     });
   }
   return encodeFunctionData({
-    abi: relayRouterAbi,
+    abi: moorRelayAbi,
     functionName: 'transact',
-    args: [pool, txnArg, extArg, ciphertextArgs, minFee],
+    args: [txnArg, extArg, ciphertextArgs, minFee, maxBurn],
   });
 }
 

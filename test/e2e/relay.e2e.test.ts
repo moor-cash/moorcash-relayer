@@ -1,6 +1,6 @@
 /**
  * UNSAFE TEST KEYS. A private send relayed end to end on a local Anvil chain: the contracts deployed as on a live chain
- * (proxies, vault beacon, Governance, registry with its relay router and FeeForwarder), except for the UNSAFE verifier,
+ * (proxies, reserve beacon, Governance, registry with its relay router and fee forwarder), except for the UNSAFE verifier,
  * mock tokens and a fixed-price swap venue; this relayer service in its own process with Anvil account 5 as its hot
  * wallet, registered and staked with the operator CLI; Alice's wallet built with @moor/shielded and sent through the
  * relayer with RelayClient. Then two failovers against a broken relayer, the second one at a higher fee the user
@@ -10,8 +10,9 @@
 import { createServer } from 'node:http';
 import type { Server } from 'node:http';
 
-import { poolAbi, relayRouterAbi, relayerRegistryAbi, vaultAbi } from '@moor/contracts';
+import { moorPoolAbi, moorRelayAbi, moorRelayersAbi, moorReserveAbi } from '@moor/contracts';
 import {
+  KEY_ROOT_MESSAGE,
   MemoryStore,
   NATIVE_FEE_KEY,
   RelayClient,
@@ -24,7 +25,6 @@ import {
   encodeAddress,
   evmChain,
   keyRootFromSignature,
-  keyRootTypedData,
   moorFeeOf,
   newPaymentAddress,
   poolReader,
@@ -176,7 +176,7 @@ async function mint(token: Address, to: Address, amount: bigint) {
 }
 
 async function signIn(wallet: Wallet): Promise<ShieldedKeys> {
-  const signature = await wallet.signTypedData(keyRootTypedData(foundry.id));
+  const signature = await wallet.signMessage({ message: KEY_ROOT_MESSAGE });
   return deriveShieldedKeys(keyRootFromSignature(signature), evmChain(foundry.id));
 }
 
@@ -196,7 +196,7 @@ function scannerFor(keys: ShieldedKeys): Promise<Scanner> {
 async function relayersFromRegistry(): Promise<RelayerListing[]> {
   const active = await client.readContract({
     address: registry,
-    abi: relayerRegistryAbi,
+    abi: moorRelayersAbi,
     functionName: 'activeRelayers',
     args: [0n, 50n],
   });
@@ -204,7 +204,7 @@ async function relayersFromRegistry(): Promise<RelayerListing[]> {
     active.map(async (address) => {
       const { url, staked } = await client.readContract({
         address: registry,
-        abi: relayerRegistryAbi,
+        abi: moorRelayersAbi,
         functionName: 'relayerInfo',
         args: [address],
       });
@@ -264,21 +264,25 @@ async function nativeBalance(address: Address) {
 async function stakeOf(relayer: Address): Promise<bigint> {
   const { staked } = await client.readContract({
     address: registry,
-    abi: relayerRegistryAbi,
+    abi: moorRelayersAbi,
     functionName: 'relayerInfo',
     args: [relayer],
   });
   return staked;
 }
 
-async function nativeVaultFees(): Promise<bigint> {
-  const vault = await client.readContract({
+async function nativeReserveFees(): Promise<bigint> {
+  const reserve = await client.readContract({
     address: pool.address,
-    abi: poolAbi,
-    functionName: 'vaultOf',
+    abi: moorPoolAbi,
+    functionName: 'reserveOf',
     args: [zeroAddress],
   });
-  return client.readContract({ address: vault, abi: vaultAbi, functionName: 'accruedFees' });
+  return client.readContract({
+    address: reserve,
+    abi: moorReserveAbi,
+    functionName: 'accruedFees',
+  });
 }
 
 describe('relayed private send on a local chain (UNSAFE test keys)', () => {
@@ -315,6 +319,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     pool = await readPoolContext(client, deployed.pool);
     const stakeToken = await deploy(forgeBytecode('MockTokens.sol', 'MockERC20'));
     const listing = await deployRegistry(deploy, {
+      pool: pool.address,
       governance: deployed.governance,
       stakeToken,
       minStake: MIN_STAKE,
@@ -326,7 +331,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     registry = listing.registry;
     router = await client.readContract({
       address: registry,
-      abi: relayerRegistryAbi,
+      abi: moorRelayersAbi,
       functionName: 'router',
     });
     forwarder = {
@@ -372,7 +377,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     anvil?.stop();
   });
 
-  it("relays Alice's private send: the relayer pays the gas and earns the fee, the vault accrues the MOOR fee", async () => {
+  it("relays Alice's private send: the relayer pays the gas and earns the fee, the reserve accrues the MOOR fee", async () => {
     const hotWallet = wallets[5]!.account.address;
     const state = await relayerState({ client, registry }, hotWallet);
     expect(state).toMatchObject({
@@ -413,7 +418,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
 
     const bobAddress = encodeAddress(newPaymentAddress(bob));
     const balanceBefore = await nativeBalance(hotWallet);
-    const vaultBefore = await nativeVaultFees();
+    const reserveBefore = await nativeReserveFees();
     const events: RelayProgress['type'][] = [];
     // What the app would pass: its own RPC to check outcomes, and http allowed only because this is localhost.
     const onChain = {
@@ -445,7 +450,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     const burn = (RELAYER_FEE * BigInt(BURN_BPS)) / 10_000n;
     expect(await stakeOf(hotWallet)).toBe(STAKE - burn);
     // No MOOR fee on the relayer fee (ADR-0033 F1).
-    expect((await nativeVaultFees()) - vaultBefore).toBe(0n);
+    expect((await nativeReserveFees()) - reserveBefore).toBe(0n);
 
     const bobScanner = await scannerFor(bob);
     const found = await bobScanner.sync();
@@ -596,7 +601,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     const amount = 30n * USDC_UNIT;
     const swapFee = await client.readContract({
       address: pool.address,
-      abi: poolAbi,
+      abi: moorPoolAbi,
       functionName: 'swapFee',
       args: [amount],
     });
@@ -673,7 +678,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     expect(receipt.from.toLowerCase()).toBe(hotWallet.toLowerCase());
     expect(receipt.to?.toLowerCase()).toBe(router.toLowerCase());
     const [relayed] = parseEventLogs({
-      abi: relayRouterAbi,
+      abi: moorRelayAbi,
       eventName: 'Relayed',
       logs: receipt.logs,
     });

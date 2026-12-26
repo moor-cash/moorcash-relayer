@@ -1,5 +1,5 @@
 /** Reads of RelayerRegistry, and the calls a relayer makes there for itself. Shared by the relayer and the operator CLI. */
-import { relayerRegistryAbi } from '@moor/contracts';
+import { moorRelayersAbi } from '@moor/contracts';
 import { createPublicClient, createWalletClient, defineChain, erc20Abi } from 'viem';
 import type { Account, Address, Chain, Hex, PublicClient, Transport, WalletClient } from 'viem';
 
@@ -32,18 +32,18 @@ export async function relayerState(
   const [info, active, minStake, stakeToken] = await Promise.all([
     client.readContract({
       address: registry,
-      abi: relayerRegistryAbi,
+      abi: moorRelayersAbi,
       functionName: 'relayerInfo',
       args: [relayer],
     }),
     client.readContract({
       address: registry,
-      abi: relayerRegistryAbi,
+      abi: moorRelayersAbi,
       functionName: 'isActive',
       args: [relayer],
     }),
-    client.readContract({ address: registry, abi: relayerRegistryAbi, functionName: 'minStake' }),
-    client.readContract({ address: registry, abi: relayerRegistryAbi, functionName: 'stakeToken' }),
+    client.readContract({ address: registry, abi: moorRelayersAbi, functionName: 'minStake' }),
+    client.readContract({ address: registry, abi: moorRelayersAbi, functionName: 'stakeToken' }),
   ]);
   return {
     relayer,
@@ -63,7 +63,7 @@ async function approveStake(ctx: RegistryContext, amount: bigint): Promise<void>
   if (amount === 0n) return;
   const token = await ctx.client.readContract({
     address: ctx.registry,
-    abi: relayerRegistryAbi,
+    abi: moorRelayersAbi,
     functionName: 'stakeToken',
   });
   const allowance = await ctx.client.readContract({
@@ -98,7 +98,7 @@ export async function register(ctx: RegistryContext, url: string, amount: bigint
     ctx,
     await ctx.wallet.writeContract({
       address: ctx.registry,
-      abi: relayerRegistryAbi,
+      abi: moorRelayersAbi,
       functionName: 'register',
       args: [url, amount],
     }),
@@ -115,7 +115,7 @@ export async function stake(
   await ctx.client.simulateContract({
     account: ctx.wallet.account,
     address: ctx.registry,
-    abi: relayerRegistryAbi,
+    abi: moorRelayersAbi,
     functionName: 'stake',
     args: [amount],
   });
@@ -137,7 +137,7 @@ export async function write(
     ctx,
     await ctx.wallet.writeContract({
       address: ctx.registry,
-      abi: relayerRegistryAbi,
+      abi: moorRelayersAbi,
       functionName,
       args: args as never,
     }),

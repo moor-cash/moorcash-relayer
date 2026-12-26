@@ -1,4 +1,4 @@
-import { relayerRegistryAbi } from '@moor/contracts';
+import { moorRelayersAbi } from '@moor/contracts';
 import { getAddress } from 'viem';
 import type { Address, PublicClient } from 'viem';
 
@@ -94,7 +94,7 @@ export class Directory {
 
   private async active(): Promise<{ address: Address; url: string }[]> {
     const { client, registry, allowLocal, own } = this.options;
-    const contract = { address: registry, abi: relayerRegistryAbi } as const;
+    const contract = { address: registry, abi: moorRelayersAbi } as const;
     const count = Number(await client.readContract({ ...contract, functionName: 'relayerCount' }));
     const addresses: Address[] = [];
     for (let at = 0; at < Math.min(count, MAX_RELAYERS); at += Number(PAGE)) {

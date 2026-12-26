@@ -1,9 +1,9 @@
 import {
   feeAccountAbi,
-  feeForwarderAbi,
-  poolAbi,
-  relayRouterAbi,
-  relayerRegistryAbi,
+  moorRelayFeesAbi,
+  moorPoolAbi,
+  moorRelayAbi,
+  moorRelayersAbi,
 } from '@moor/contracts';
 import {
   BaseError,
@@ -84,6 +84,8 @@ export interface ChainBackend {
   balance(): Promise<bigint>;
   /** Native coin held by `address`. */
   balanceOf(address: Address): Promise<bigint>;
+  /** What a relay paying `fee` through `router` burns of the stake right now; zero for a router that burns nothing. */
+  burnOf(router: Address, fee: bigint): Promise<bigint>;
   send(call: Call, gas: bigint, fees: GasFees): Promise<Hex>;
   waitForReceipt(hash: Hex, confirmations: number): Promise<Receipt>;
 }
@@ -147,10 +149,10 @@ export function viemBackend(
       if (result.status !== 'success') throw new SimulationError(decodeRevert(result.data));
       // Only the pool's and the router's own events count: a route can pass through contracts that copy them.
       const logs = result.logs ?? [];
-      const swaps = parseEventLogs({ abi: poolAbi, eventName: 'SwapExecuted', logs }).filter(
+      const swaps = parseEventLogs({ abi: moorPoolAbi, eventName: 'SwapExecuted', logs }).filter(
         (log) => isAddressEqual(log.address, call.pool),
       );
-      const relays = parseEventLogs({ abi: relayRouterAbi, eventName: 'Relayed', logs }).filter(
+      const relays = parseEventLogs({ abi: moorRelayAbi, eventName: 'Relayed', logs }).filter(
         (log) => isAddressEqual(log.address, call.to),
       );
       return {
@@ -186,6 +188,14 @@ export function viemBackend(
     },
     balanceOf(address) {
       return client.getBalance({ address });
+    },
+    burnOf(router, fee) {
+      return client.readContract({
+        address: router,
+        abi: moorRelayAbi,
+        functionName: 'burnAmount',
+        args: [fee],
+      });
     },
     send(call, gas, fees) {
       return wallet.sendTransaction({
@@ -226,11 +236,11 @@ function decodeRevert(data: Hex | undefined): string | undefined {
     // The Pool's own errors, or those of the contracts a relay passes through on its way there and back.
     return decodeErrorResult({
       abi: [
-        ...poolAbi,
-        ...relayRouterAbi,
-        ...feeForwarderAbi,
+        ...moorPoolAbi,
+        ...moorRelayAbi,
+        ...moorRelayFeesAbi,
         ...feeAccountAbi,
-        ...relayerRegistryAbi,
+        ...moorRelayersAbi,
       ],
       data,
     }).errorName;

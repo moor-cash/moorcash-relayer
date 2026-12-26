@@ -152,6 +152,8 @@ export class FakeChain implements ChainBackend {
   swapOut: bigint | undefined = 1_100n;
   /** The fee a simulation reports the relay router would pay. */
   routerFee: bigint | undefined;
+  /** The stake a relay burns for its fee, in basis points of it. */
+  burnBps = 0n;
   feeQuote: FeeQuote = { gasPrice: 2n * GWEI, maxFeePerGas: 4n * GWEI, maxPriorityFeePerGas: GWEI };
   wallet = 10n ** 18n;
   /** Native coin by lowercase address; anything not listed holds none. */
@@ -199,6 +201,9 @@ export class FakeChain implements ChainBackend {
   }
   balanceOf(address: Address) {
     return Promise.resolve(this.coins.get(address.toLowerCase()) ?? 0n);
+  }
+  burnOf(_router: Address, fee: bigint) {
+    return Promise.resolve((fee * this.burnBps) / 10_000n);
   }
   send(call: Call, gas: bigint, fees: { maxFeePerGas: bigint }): Promise<Hex> {
     this.sent.push({ call, gas, maxFeePerGas: fees.maxFeePerGas });

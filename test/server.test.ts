@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { decodeFunctionData } from 'viem';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { poolAbi, relayRouterAbi } from '@moor/contracts';
+import { moorPoolAbi, moorRelayAbi } from '@moor/contracts';
 
 import { createLogger } from '../src/log';
 import { NATIVE_FEE_KEY, Relayer } from '../src/relayer';
@@ -135,7 +135,7 @@ describe('POST /v1/relay', () => {
     expect(sent.call.to).toBe(POOL);
     expect(sent.gas).toBe(720_000n);
     expect(sent.maxFeePerGas).toBe(4n * GWEI);
-    const { functionName, args } = decodeFunctionData({ abi: poolAbi, data: sent.call.data });
+    const { functionName, args } = decodeFunctionData({ abi: moorPoolAbi, data: sent.call.data });
     if (functionName !== 'transact') throw new Error('not a transact call');
     expect(args[1].relayerFee).toBe(FEE);
     expect(args[0].nullifiers).toEqual([11n, 12n, 13n]);
@@ -160,17 +160,37 @@ describe('POST /v1/relay', () => {
   it('sends through the relay router when the chain has one, naming the pool', async () => {
     const router = '0x00000000000000000000000000000000000000bb';
     const { chain, post } = await start(undefined, undefined, { ...chainConfig, router });
+    chain.burnBps = 1_000n;
     expect((await post(relayBody())).status).toBe(200);
     const sent = chain.sent[0]!;
     expect(sent.call.to).toBe(router);
     expect(sent.call.pool).toBe(POOL);
     const { functionName, args } = decodeFunctionData({
-      abi: relayRouterAbi,
+      abi: moorRelayAbi,
       data: sent.call.data,
     });
     if (functionName !== 'transact') throw new Error('not a router transact call');
-    expect(args[0]).toBe(POOL);
-    expect(args[2].relayerFee).toBe(FEE);
+    expect(args[1].relayerFee).toBe(FEE);
+    expect(args[3]).toBe(FEE);
+    // Twice the tenth of the fee that burns now, so a price that moves meanwhile does not fail the relay.
+    expect(args[4]).toBe(FEE / 5n);
+  });
+
+  it('lets a router that burns nothing burn nothing', async () => {
+    const { chain, post } = await start(undefined, undefined, { ...chainConfig, router: ROUTER });
+    expect((await post(relayBody())).status).toBe(200);
+    const { args } = decodeFunctionData({ abi: moorRelayAbi, data: chain.sent[0]!.call.data });
+    expect(args?.at(-1)).toBe(0n);
+  });
+
+  it('knows a retry by its transaction, whatever the burn has come to since', async () => {
+    const { chain, post } = await start(undefined, undefined, { ...chainConfig, router: ROUTER });
+    chain.burnBps = 1_000n;
+    const first = (await (await post(relayBody())).json()) as { id: string };
+    chain.burnBps = 2_000n;
+    const again = (await (await post(relayBody())).json()) as { id: string };
+    expect(again.id).toBe(first.id);
+    expect(chain.sent).toHaveLength(1);
   });
 
   it('returns the same job for the same transaction and refuses another spending the same notes', async () => {
@@ -309,7 +329,7 @@ describe('POST /v1/relay', () => {
     const response = await post(body);
     expect(response.status).toBe(200);
     const { functionName, args } = decodeFunctionData({
-      abi: poolAbi,
+      abi: moorPoolAbi,
       data: chain.sent[0]!.call.data,
     });
     if (functionName !== 'swap') throw new Error('not a swap call');
@@ -511,7 +531,7 @@ describe('a fee paid out of the amount', () => {
   const routed: ChainConfig = { ...chainConfig, router: ROUTER };
   const startRouted = (chain: FakeChain) => start(chain, undefined, routed);
   const routerCall = (chain: FakeChain) =>
-    decodeFunctionData({ abi: relayRouterAbi, data: chain.sent.at(-1)!.call.data });
+    decodeFunctionData({ abi: moorRelayAbi, data: chain.sent.at(-1)!.call.data });
 
   it('relays a withdrawal with its terms, refusing on chain anything below what they state', async () => {
     const chain = new FakeChain();
@@ -522,9 +542,8 @@ describe('a fee paid out of the amount', () => {
     expect(chain.sent[0]!.call.to).toBe(ROUTER);
     const { functionName, args } = routerCall(chain);
     if (functionName !== 'withdraw') throw new Error('not a router withdraw call');
-    expect(args[0]).toBe(POOL);
-    expect(args[2].recipient).toBe(ONE_TIME);
-    expect(args[4]).toEqual({
+    expect(args[1].recipient).toBe(ONE_TIME);
+    expect(args[3]).toEqual({
       recipient: RECIPIENT,
       token: TOKEN_IN,
       fee: FEE,
@@ -532,7 +551,7 @@ describe('a fee paid out of the amount', () => {
       path: body.terms.path,
       salt: body.terms.salt,
     });
-    expect(args[5]).toBe(FEE);
+    expect(args[4]).toBe(FEE);
   });
 
   it('relays a native-coin withdrawal, which pays the fee as it is and trades nothing', async () => {
@@ -598,7 +617,7 @@ describe('a fee paid out of the amount', () => {
     expect((await post(swap(['31', '32', '33']))).status).toBe(200);
     const { functionName, args } = routerCall(chain);
     if (functionName !== 'swap') throw new Error('not a router swap call');
-    expect(args[6]).toBe(FEE);
+    expect(args[5]).toBe(FEE);
     chain.routerFee = FEE - 1n;
     expect(await errorOf(await post(swap(['41', '42', '43'])))).toMatchObject({
       code: 'fee_too_low',

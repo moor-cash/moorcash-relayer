@@ -1,9 +1,9 @@
 import {
-  feeForwarderAbi,
-  governanceAbi,
-  poolAbi,
-  relayRouterAbi,
-  relayerRegistryAbi,
+  moorGovernanceAbi,
+  moorPoolAbi,
+  moorRelayAbi,
+  moorRelayFeesAbi,
+  moorRelayersAbi,
 } from '@moor/contracts';
 import {
   concatHex,
@@ -19,7 +19,7 @@ import { forgeBytecode } from './local-chain';
 /** Sends creation code and returns the address it created. */
 export type Deploy = (bytecode: Hex) => Promise<Address>;
 
-export type PoolConfig = ContractFunctionArgs<typeof poolAbi, 'nonpayable', 'initialize'>[0];
+export type PoolConfig = ContractFunctionArgs<typeof moorPoolAbi, 'nonpayable', 'initialize'>[0];
 
 const proxyAbi = parseAbi(['constructor(address implementation, bytes data) payable']);
 
@@ -34,15 +34,15 @@ function withAddresses(file: string, contract: string, args: Address[]): Hex {
   ]);
 }
 
-function proxy(implementation: Address, init: Hex): Hex {
+function proxy(contract: 'MoorPool' | 'MoorRelayers', implementation: Address, init: Hex): Hex {
   return encodeDeployData({
     abi: proxyAbi,
-    bytecode: forgeBytecode('ERC1967Proxy.sol', 'ERC1967Proxy'),
+    bytecode: forgeBytecode(`${contract}.sol`, contract),
     args: [implementation, init],
   });
 }
 
-/** The Pool as DeployPool.s.sol deploys it: behind a proxy, its vaults on one beacon, all owned by a new Governance. */
+/** The Pool as DeployPool.s.sol deploys it: behind a proxy, its reserves on one beacon, all owned by a new Governance. */
 export async function deployPool(
   deploy: Deploy,
   tokenSetter: Address,
@@ -50,26 +50,30 @@ export async function deployPool(
 ): Promise<{ pool: Address; governance: Address }> {
   const governance = await deploy(
     encodeDeployData({
-      abi: governanceAbi,
-      bytecode: forgeBytecode('Governance.sol', 'Governance'),
+      abi: moorGovernanceAbi,
+      bytecode: forgeBytecode('MoorGovernance.sol', 'MoorGovernance'),
       args: [tokenSetter],
     }),
   );
-  const vault = await deploy(forgeBytecode('Vault.sol', 'Vault'));
+  const reserve = await deploy(forgeBytecode('MoorReserveV1.sol', 'MoorReserveV1'));
   const beacon = await deploy(
-    withAddresses('UpgradeableBeacon.sol', 'UpgradeableBeacon', [vault, governance]),
+    withAddresses('MoorReserveBeacon.sol', 'MoorReserveBeacon', [reserve, governance]),
   );
-  const factory = await deploy(withAddresses('VaultFactory.sol', 'VaultFactory', [beacon]));
+  const factory = await deploy(
+    withAddresses('MoorReserveFactory.sol', 'MoorReserveFactory', [beacon]),
+  );
   const init = encodeFunctionData({
-    abi: poolAbi,
+    abi: moorPoolAbi,
     functionName: 'initialize',
     args: [config, factory, governance],
   });
-  const pool = await deploy(proxy(await deploy(forgeBytecode('Pool.sol', 'Pool')), init));
+  const implementation = await deploy(forgeBytecode('MoorPoolV1.sol', 'MoorPoolV1'));
+  const pool = await deploy(proxy('MoorPool', implementation, init));
   return { pool, governance };
 }
 
 export interface RegistryConfig {
+  pool: Address;
   governance: Address;
   stakeToken: Address;
   minStake: bigint;
@@ -80,7 +84,7 @@ export interface RegistryConfig {
 }
 
 /**
- * The registry as DeployRegistry.s.sol deploys it, with its FeeForwarder and relay router. The stake burn is priced by
+ * The registry as DeployRegistry.s.sol deploys it, with its fee forwarder and relay router. The stake burn is priced by
  * a TEST ONLY oracle that never moves: one stake token for one native coin.
  */
 export async function deployRegistry(
@@ -93,30 +97,36 @@ export async function deployRegistry(
   );
   const forwarder = await deploy(
     encodeDeployData({
-      abi: feeForwarderAbi,
-      bytecode: forgeBytecode('FeeForwarder.sol', 'FeeForwarder'),
+      abi: moorRelayFeesAbi,
+      bytecode: forgeBytecode('MoorRelayFees.sol', 'MoorRelayFees'),
       args: [config.swapRouter, wrappedNative],
     }),
   );
   const router = await deploy(
     encodeDeployData({
-      abi: relayRouterAbi,
-      bytecode: forgeBytecode('RelayRouter.sol', 'RelayRouter'),
-      args: [forwarder],
+      abi: moorRelayAbi,
+      bytecode: forgeBytecode('MoorRelayV1.sol', 'MoorRelayV1'),
+      args: [config.pool, forwarder],
     }),
   );
   const init = encodeFunctionData({
-    abi: relayerRegistryAbi,
+    abi: moorRelayersAbi,
     functionName: 'initialize',
     args: [
       stakeToken,
       config.minStake,
       config.unstakeDelay,
-      { priceOracle, wrappedNative, burnBps: config.burnBps, twapWindow: 1_800 },
+      {
+        priceOracle,
+        wrappedNative,
+        burnBps: config.burnBps,
+        twapWindow: 1_800,
+        maxBurnPerNative: 10n ** 18n,
+      },
       router,
       config.governance,
     ],
   });
-  const implementation = await deploy(forgeBytecode('RelayerRegistry.sol', 'RelayerRegistry'));
-  return { registry: await deploy(proxy(implementation, init)), forwarder };
+  const implementation = await deploy(forgeBytecode('MoorRelayersV1.sol', 'MoorRelayersV1'));
+  return { registry: await deploy(proxy('MoorRelayers', implementation, init)), forwarder };
 }

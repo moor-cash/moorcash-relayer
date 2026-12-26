@@ -6,8 +6,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { moorRelayersAbi } from '@moor/contracts';
 import { NATIVE_FEE_KEY } from '@moor/shielded';
-import { relayerRegistryAbi } from '@moor/contracts';
 import {
   createPublicClient,
   createWalletClient,
@@ -83,6 +83,7 @@ it('runs a relayer from an unlisted wallet to a listed, staked one', async () =>
     sanctionsOracle: zeroAddress,
   });
   const { registry } = await deployRegistry(deploy, {
+    pool,
     governance,
     stakeToken,
     minStake: MIN_STAKE,
@@ -91,7 +92,7 @@ it('runs a relayer from an unlisted wallet to a listed, staked one', async () =>
     swapRouter,
     wrappedNative,
   });
-  const listing = { address: registry, abi: relayerRegistryAbi } as const;
+  const listing = { address: registry, abi: moorRelayersAbi } as const;
   const router = await client.readContract({ ...listing, functionName: 'router' });
   const give = async (amount: bigint) => {
     const hash = await wallet.writeContract({
