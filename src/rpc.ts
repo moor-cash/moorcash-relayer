@@ -1,4 +1,4 @@
-import { BaseError, custom, http, keccak256, webSocket } from 'viem';
+import { BaseError, HttpRequestError, custom, http, keccak256, webSocket } from 'viem';
 import type { Hex, Transport } from 'viem';
 
 /** Short enough that a dead endpoint leaves time to ask the next one before a wallet gives up on this relayer. */
@@ -15,6 +15,8 @@ const ENDPOINT_FAILURES = new Set([
   'MethodNotFoundRpcError',
   'MethodNotSupportedRpcError',
 ]);
+
+const UNANSWERED = new Set(['TimeoutError', 'WebSocketRequestError', 'SocketClosedError']);
 
 interface RpcCall {
   method: string;
@@ -64,9 +66,10 @@ export class RpcPool {
         if (!isEndpointFailure(error)) {
           const sent = failure === undefined ? null : await alreadySent(requests[i]!, args);
           if (sent) return sent;
-          throw error;
+          throw mayHaveActed(failure) ? failure : error;
         }
-        failure = error;
+        // One that may have carried the request out weighs more than a later one that did not.
+        if (!mayHaveActed(failure)) failure = error;
       }
     }
     throw failure;
@@ -84,6 +87,17 @@ async function alreadySent(request: Request, { method, params }: RpcCall): Promi
     () => null,
   );
   return found ? hash : null;
+}
+
+/** Whether an endpoint may have carried out a request it did not answer. One that turns it away over a limit has not. */
+export function mayHaveActed(error: unknown): boolean {
+  if (!(error instanceof BaseError)) return false;
+  return (
+    error.walk((e) => {
+      if (e instanceof HttpRequestError) return e.status === undefined || e.status >= 500;
+      return UNANSWERED.has((e as Error).name);
+    }) !== null
+  );
 }
 
 export function isEndpointFailure(error: unknown): boolean {

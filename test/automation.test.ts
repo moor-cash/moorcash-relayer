@@ -13,13 +13,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { RelayerLink } from '../src/agent/link';
 import type { Peer } from '../src/agent/link';
+import { viemBackend } from '../src/chain';
 import { carryOut } from '../src/orders';
 import type { OrderHandlers } from '../src/orders';
 import * as registry from '../src/registry';
 import type { RegistryContext } from '../src/registry';
 import { RpcPool } from '../src/rpc';
 import { StakeKeeper } from '../src/stake';
-import { RELAYER } from './helpers';
+import { RELAYER, chainConfig } from './helpers';
 
 const TX: Hex = `0x${'ab'.repeat(32)}`;
 type Answer = { result: unknown } | { error: { code: number; message: string } } | number;
@@ -31,19 +32,25 @@ describe('RpcPool', () => {
   });
 
   /** An RPC that answers with `answer`, a number being an HTTP error, and keeps the methods it was asked. */
-  async function rpc(answer: (method: string) => Answer) {
+  async function rpc(answer: (method: string, params: unknown[]) => Answer) {
     const asked: string[] = [];
     const server = createServer((req, res) => {
       let body = '';
       req.on('data', (chunk: Buffer) => (body += chunk.toString()));
       req.on('end', () => {
-        const { id, method } = JSON.parse(body) as { id: number; method: string };
+        const { id, method, params } = JSON.parse(body) as {
+          id: number;
+          method: string;
+          params?: unknown[];
+        };
         asked.push(method);
-        const reply = answer(method);
+        const reply = answer(method, params ?? []);
         res.writeHead(typeof reply === 'number' ? reply : 200, {
-          'content-type': 'application/json',
+          'content-type': typeof reply === 'number' ? 'text/plain' : 'application/json',
         });
-        res.end(typeof reply === 'number' ? '' : JSON.stringify({ jsonrpc: '2.0', id, ...reply }));
+        res.end(
+          typeof reply === 'number' ? 'no' : JSON.stringify({ jsonrpc: '2.0', id, ...reply }),
+        );
       });
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -82,6 +89,65 @@ describe('RpcPool', () => {
     );
     const client = clientOf(new RpcPool([flaky.url, second.url]));
     expect(await client.sendRawTransaction({ serializedTransaction: raw })).toBe(keccak256(raw));
+  });
+
+  describe('a transaction handed to the node', () => {
+    const NODE: Record<string, unknown> = {
+      eth_chainId: '0x7a69',
+      eth_getTransactionCount: '0x5',
+    };
+    const refused = { error: { code: -32000, message: 'insufficient funds for gas' } };
+    /** Sends through nodes that answer the send with `sends` and know the transaction, or do not, when asked. */
+    async function send(known: boolean, ...sends: Answer[]) {
+      const raw: Hex[] = [];
+      const nodes = await Promise.all(
+        sends.map((answer) =>
+          rpc((method, params) => {
+            if (method === 'eth_getTransactionByHash') {
+              return { result: known ? { hash: params[0], type: '0x2' } : null };
+            }
+            if (method !== 'eth_sendRawTransaction') return { result: NODE[method] };
+            raw.push(params[0] as Hex);
+            return answer;
+          }),
+        ),
+      );
+      const rpcUrls = nodes.map((n) => n.url);
+      const backend = viemBackend(
+        { ...chainConfig, chainId: 31337, rpcUrls },
+        `0x${'11'.repeat(32)}`,
+      );
+      const sent = backend.send({ to: RELAYER, data: '0x1234', pool: RELAYER }, 100_000n, {
+        maxFeePerGas: 10n,
+        maxPriorityFeePerGas: 1n,
+      });
+      const hash = await sent.catch((e: unknown) => e as Error);
+      return { hash, expected: keccak256(raw[0]!), raw };
+    }
+
+    it.each([
+      ['takes it in and loses the answer', true, [502]],
+      ['loses the answer and does not show it yet', false, [502]],
+      ['has it already, from a try whose answer was lost', true, [refused]],
+      ['loses the answer, and the next one turns it down', false, [502, refused]],
+      ['loses the answer, and the next one has no room', false, [502, 429]],
+    ] as [string, boolean, Answer[]][])(
+      'is not taken for unsent when the node %s',
+      async (_, known, sends) => {
+        const { hash, expected } = await send(known, ...sends);
+        expect(hash).toBe(expected);
+      },
+    );
+
+    it.each([
+      ['turns it down', [refused]],
+      ['has no room for the request', [429]],
+    ] as [string, Answer[]][])(
+      'is unsent when the node %s and does not know it',
+      async (_, sends) => {
+        expect((await send(false, ...sends)).hash).toBeInstanceOf(Error);
+      },
+    );
   });
 });
 

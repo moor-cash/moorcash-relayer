@@ -7,18 +7,20 @@ import {
 } from '@moor/contracts';
 import {
   BaseError,
+  TransactionNotFoundError,
   createPublicClient,
   createWalletClient,
   decodeErrorResult,
   defineChain,
   isAddressEqual,
+  keccak256,
   parseEventLogs,
 } from 'viem';
 import type { Account, Address, Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 import type { ChainConfig } from './config';
-import { RpcPool, isEndpointFailure } from './rpc';
+import { RpcPool, isEndpointFailure, mayHaveActed } from './rpc';
 
 export interface Call {
   to: Address;
@@ -106,6 +108,12 @@ export function viemBackend(
   const transport = rpc.transport();
   const client = createPublicClient({ chain, transport, pollingInterval: 250 });
   const wallet = createWalletClient({ account, chain, transport });
+  /** Whether the node has this transaction; one that does not say counts as a yes. */
+  const isKnown = (hash: Hex) =>
+    client.getTransaction({ hash }).then(
+      () => true,
+      (error: unknown) => !(error instanceof TransactionNotFoundError),
+    );
 
   return {
     chainId: config.chainId,
@@ -198,8 +206,8 @@ export function viemBackend(
         args: [fee],
       });
     },
-    send(call, gas, fees) {
-      return wallet.sendTransaction({
+    async send(call, gas, fees) {
+      const request = await wallet.prepareTransactionRequest({
         to: call.to,
         data: call.data,
         value: 0n,
@@ -207,6 +215,15 @@ export function viemBackend(
         maxFeePerGas: fees.maxFeePerGas,
         maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
       });
+      const signed = await wallet.signTransaction(request);
+      try {
+        return await wallet.sendRawTransaction({ serializedTransaction: signed });
+      } catch (error) {
+        // A node can take a transaction in and lose the answer. The sender is told no only when it cannot be on its way.
+        const hash = keccak256(signed);
+        if (mayHaveActed(error) || (await isKnown(hash))) return hash;
+        throw error;
+      }
     },
     async waitForReceipt(hash, confirmations) {
       const receipt = await client.waitForTransactionReceipt({
