@@ -1,6 +1,6 @@
 # MOOR's relayer on one server (ADR-0048 D3). The relayer and its agent share one container that publishes no port;
 # the only way in is the Cloudflare Tunnel, which shares that container's network and reaches the relayer on loopback.
-# See docs/operations.md. Run from this folder:
+# install.sh sets all of this up; docs/operations.md does it by hand. Run from this folder:
 #
 #   docker compose up -d --build
 
@@ -18,6 +18,7 @@ services:
     environment:
       RELAYER_PRIVATE_KEY_FILE: /run/secrets/relayer.key
       RELAYER_PAUSE_FILE: /var/lib/moor-relayer/paused
+      AGENT_TELEGRAM_TOKEN_FILE: /run/secrets/agent/telegram.token
       RELAYER_PORT: '8080'
       RELAYER_STATS_PORT: '8081'
       # One hop: the tunnel. The rate limit then counts the client, in memory only.
@@ -27,6 +28,8 @@ services:
     volumes:
       # Owned by uid 1000 (the image's node user), mode 600, read-only in here.
       - ./secrets/relayer.key:/run/secrets/relayer.key:ro
+      # Holds telegram.token when the owner uses Telegram; empty otherwise.
+      - ./secrets/agent:/run/secrets/agent:ro
       - relayer-state:/var/lib/moor-relayer
     read_only: true
     tmpfs:

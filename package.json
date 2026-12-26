@@ -22,6 +22,8 @@
   },
   "dependencies": {
     "@moor/contracts": "github:moor-cash/moorcash-interface#9431897c8736c9fdcde28cf90fda70fc8d5bb591&path:packages/contracts",
+    "hpke": "1.1.10",
+    "ohttp-ts": "1.0.0",
     "tsx": "4.23.15",
     "viem": "2.58.10"
   },

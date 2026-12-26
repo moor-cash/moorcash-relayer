@@ -58,11 +58,11 @@ import {
   zeroAddress,
 } from 'viem';
 import type { Account, Address, Chain, Hex, PublicClient, Transport, WalletClient } from 'viem';
-import { mnemonicToAccount } from 'viem/accounts';
+import { mnemonicToAccount, privateKeyToAccount } from 'viem/accounts';
 import { foundry } from 'viem/chains';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { connect, register, relayerState } from '../../src/cli/registry';
+import { connect, register, relayerState } from '../../src/registry';
 import { deployPool, deployRegistry } from './deploy';
 import {
   forgeBuild,
@@ -352,9 +352,13 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     broken = await startBrokenRelayer();
 
     // Both operators list themselves with the CLI's register (approve, then register with the stake).
-    const operator = await connect(anvil.url, registry, privateKeyOf(5));
+    const operator = await connect(http(anvil.url), registry, privateKeyToAccount(privateKeyOf(5)));
     await register(operator, relayerProcess.url, STAKE);
-    const brokenOperator = await connect(anvil.url, registry, privateKeyOf(6));
+    const brokenOperator = await connect(
+      http(anvil.url),
+      registry,
+      privateKeyToAccount(privateKeyOf(6)),
+    );
     await register(brokenOperator, broken.url, STAKE);
   });
 

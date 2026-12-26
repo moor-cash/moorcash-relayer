@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { decodeFunctionData } from 'viem';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { poolAbi, relayRouterAbi } from '@moor/contracts';
 
@@ -32,6 +32,7 @@ import {
   relayBody,
   swapRelayBody,
   termsRelayBody,
+  testSealing,
 } from './helpers';
 
 let server: Server | undefined;
@@ -60,6 +61,11 @@ async function start(
     chains,
     relayRateLimit: limits.relay,
     readRateLimit: limits.read,
+    sealing: testSealing(relayer),
+    forwarder: null,
+    forwardRateLimit: 100,
+    sealedRateLimit: 100,
+    sealedRelayRateLimit: 100,
     trustProxyHops: 0,
     log,
     pauseFile,
@@ -90,10 +96,10 @@ describe('GET /fees and /health', () => {
     const response = await fetch(`${base}/fees`);
     expect(response.status).toBe(200);
     expect(response.headers.get('access-control-allow-origin')).toBe('*');
-    expect(await response.json()).toEqual({
-      version: 1,
-      fees: { [String(CHAIN_ID)]: { [NATIVE_FEE_KEY]: FEE.toString() } },
-    });
+    const fees = { [String(CHAIN_ID)]: { [NATIVE_FEE_KEY]: FEE.toString() } };
+    const body = (await response.json()) as { document: string };
+    expect(body).toMatchObject({ version: 1, fees });
+    expect(JSON.parse(body.document)).toMatchObject({ version: 1, fees, forwards: false });
   });
 
   it('reports readiness without balances', async () => {
@@ -733,6 +739,25 @@ describe('pause switch', () => {
   });
 });
 
+describe('a fee that follows gas', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('stays in the range, is published at once, and leaves the old quote good for 15 minutes', async () => {
+    const config = { ...chainConfig, minFee: FEE, maxFee: 2n * FEE };
+    const { base, post, relayer } = await start(new FakeChain(), undefined, config);
+    relayer.setFee(CHAIN_ID, 100n * FEE);
+    const { fees } = (await (await fetch(`${base}/fees`)).json()) as {
+      fees: Record<string, Record<string, string>>;
+    };
+    expect(Object.values(fees[CHAIN_ID]!)).toEqual([(2n * FEE).toString()]);
+    expect((await post(relayBody({ relayerFee: FEE.toString() }))).status).toBe(200);
+
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 15 * 60_000 + 1 });
+    const late = await post(relayBody({ relayerFee: FEE.toString() }, ['4', '5', '6']));
+    expect(await errorOf(late)).toMatchObject({ code: 'fee_too_low' });
+  });
+});
+
 describe('stats for the agent', () => {
   it('counts confirmed and failed transactions and serves them on GET /stats only', async () => {
     const chain = new FakeChain();
@@ -751,6 +776,7 @@ describe('stats for the agent', () => {
       relayerAddress: RELAYER,
       chainIds: [CHAIN_ID],
       pauseFile: null,
+      keeper: null,
     });
     await new Promise<void>((resolve) => stats.listen(0, '127.0.0.1', resolve));
     try {
@@ -760,7 +786,11 @@ describe('stats for the agent', () => {
       expect(await (await fetch(`${url}/stats`)).json()).toEqual({
         relayer: RELAYER,
         chains: [CHAIN_ID],
+        fees: { [CHAIN_ID]: FEE.toString() },
         paused: false,
+        stakedToday: '0',
+        earned: '0',
+        gasPaid: '2',
         submitted: 2,
         confirmed: 0,
         failed: 2,

@@ -1,9 +1,19 @@
+import { createPublicClient } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
+
 import { viemBackend } from './chain';
 import { ConfigError, loadConfig } from './config';
+import { Directory } from './directory';
+import { Forwarder } from './forwarder';
 import { createLogger } from './log';
+import { carryOut } from './orders';
+import { connect } from './registry';
 import { Relayer } from './relayer';
 import type { ChainRuntime } from './relayer';
+import { RpcPool } from './rpc';
+import { Sealing } from './sealing';
 import { createRelayServer } from './server';
+import { StakeKeeper } from './stake';
 import { STATS_HOST, createStatsServer } from './stats';
 
 function main(): void {
@@ -19,8 +29,11 @@ function main(): void {
   }
   const log = createLogger(config.logLevel);
   const chains = new Map<number, ChainRuntime>();
+  const rpcs = new Map<number, RpcPool>();
   for (const [chainId, chain] of config.chains) {
-    chains.set(chainId, { config: chain, backend: viemBackend(chain, config.privateKey) });
+    const rpc = new RpcPool(chain.rpcUrls);
+    rpcs.set(chainId, rpc);
+    chains.set(chainId, { config: chain, backend: viemBackend(chain, config.privateKey, rpc) });
   }
   const relayer = new Relayer({
     chains,
@@ -28,11 +41,42 @@ function main(): void {
     confirmations: config.confirmations,
     log,
   });
+  const signer = privateKeyToAccount(config.privateKey);
+  const { registry, stakeFile, stakeDailyLimit } = config;
+  const registryRpc = registry && new RpcPool(registry.rpcUrls).transport();
+  const keeper =
+    registry && registryRpc && stakeFile && stakeDailyLimit > 0n
+      ? new StakeKeeper({
+          connect: () => connect(registryRpc, registry.address, signer),
+          exclusive: (chainId, task) => relayer.exclusive(chainId, task),
+          dailyLimit: stakeDailyLimit,
+          file: stakeFile,
+        })
+      : null;
+  const forwards = config.forward && registry !== null;
+  const sealing = new Sealing({ signer, fees: () => relayer.feeDocument().fees, forwards });
+  const allowLocal = config.allowLocalRelayers;
+  const directory =
+    forwards && registry && registryRpc
+      ? new Directory({
+          client: createPublicClient({ transport: registryRpc }),
+          registry: registry.address,
+          own: { address: signer.address, document: () => sealing.document() },
+          log,
+          allowLocal,
+        })
+      : null;
+  directory?.start();
   const server = createRelayServer({
     relayer,
     chains,
     relayRateLimit: config.relayRateLimit,
     readRateLimit: config.readRateLimit,
+    sealing,
+    forwarder: directory && new Forwarder(directory, allowLocal),
+    forwardRateLimit: config.forwardRateLimit,
+    sealedRateLimit: config.sealedRateLimit,
+    sealedRelayRateLimit: config.sealedRelayRateLimit,
     trustProxyHops: config.trustProxyHops,
     log,
     pauseFile: config.pauseFile,
@@ -47,6 +91,7 @@ function main(): void {
           relayerAddress,
           chainIds: [...config.chains.keys()],
           pauseFile: config.pauseFile,
+          keeper,
         }).listen(config.statsPort, STATS_HOST);
 
   server.listen(config.port, config.host, () => {
@@ -59,8 +104,27 @@ function main(): void {
     });
   });
 
+  // Only a process started by the agent has a channel to it.
+  if (process.send) {
+    const publicUrl = process.env.AGENT_PUBLIC_URL ?? '';
+    process.on('message', (message) => {
+      void carryOut(message, {
+        setFee: (chainId, fee) => relayer.setFee(chainId, fee),
+        preferRpc: (chainId, order) => rpcs.get(chainId)?.prefer(order),
+        stake: (action, amount) => {
+          if (!keeper) return Promise.reject(new Error('this relayer does not manage its stake'));
+          return action === 'join' ? keeper.join(publicUrl, amount) : keeper.add(amount);
+        },
+      }).then(
+        (answer) => answer && process.send?.(answer),
+        (error: unknown) => log.error('order_failed', { error: String(error) }),
+      );
+    });
+  }
+
   const stop = (signal: string) => {
     log.info('stopping', { signal });
+    directory?.stop();
     stats?.close();
     server.close(() => process.exit(0));
     server.closeIdleConnections();

@@ -120,20 +120,37 @@ export async function startAnvil(): Promise<Process> {
   return proc;
 }
 
-/** The relayer service as an operator runs it (`pnpm start`), in its own process. */
-export async function startRelayer(env: Record<string, string>): Promise<Process> {
+/** The relayer alone (`pnpm start`), in its own process. */
+export function startRelayer(env: Record<string, string>): Promise<Process> {
+  return startService(join('src', 'main.ts'), () => env);
+}
+
+/** The agent as an operator runs it (`pnpm agent`), with the relayer as its child. */
+export async function startAgent(env: Record<string, string>): Promise<Process> {
+  const statsPort = String(await freePort());
+  return startService(join('src', 'agent', 'main.ts'), (url) => ({
+    ...env,
+    AGENT_PUBLIC_URL: url,
+    RELAYER_STATS_PORT: statsPort,
+  }));
+}
+
+async function startService(
+  entry: string,
+  envFor: (url: string) => Record<string, string>,
+): Promise<Process> {
   const port = await freePort();
+  const url = `http://127.0.0.1:${port}`;
   const output: string[] = [];
-  const child = spawn(process.execPath, ['--import', 'tsx', join('src', 'main.ts')], {
+  const child = spawn(process.execPath, ['--import', 'tsx', entry], {
     cwd: ROOT,
-    env: { ...process.env, ...env, RELAYER_HOST: '127.0.0.1', RELAYER_PORT: String(port) },
+    env: { ...process.env, ...envFor(url), RELAYER_HOST: '127.0.0.1', RELAYER_PORT: String(port) },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.stdout.on('data', (chunk: Buffer) =>
     output.push(...chunk.toString().split('\n').filter(Boolean)),
   );
   child.stderr.on('data', (chunk: Buffer) => output.push(chunk.toString()));
-  const url = `http://127.0.0.1:${port}`;
   const proc = owned(child, url, output);
   try {
     await waitFor(`${url}/fees`, {}, child, `the relayer (${output.join(' ')})`);

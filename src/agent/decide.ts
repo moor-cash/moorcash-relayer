@@ -2,12 +2,12 @@
  * What the agent concludes from one round of readings. Pure functions, so every threshold and every reason to pause
  * is tested without a chain or a relayer.
  */
-import { isAddressEqual } from 'viem';
 import type { Address, Hex } from 'viem';
 
 import type { ChainConfig } from '../config';
 import { NATIVE_FEE_KEY } from '../relayer';
 import { normalizeUrl } from './config';
+import { eth, gwei, moor, utc } from './format';
 
 export type AlertLevel = 'info' | 'warn' | 'error';
 
@@ -19,6 +19,8 @@ export interface Finding {
   detail: string;
   /** Set when the condition must stop the relayer from taking new jobs; the text goes into the pause file. */
   pause?: string;
+  /** Set when the agent may lift that pause itself and see whether the trouble is over. */
+  passing?: true;
 }
 
 export interface FeeDocument {
@@ -27,15 +29,30 @@ export interface FeeDocument {
 
 export interface StatsReading {
   relayer: string | null;
+  /** Fee quoted now, by chain id. */
+  fees: Record<string, bigint | undefined>;
+  confirmed: number;
+  failed: number;
   consecutiveFailures: number;
+  earned: bigint;
+  gasPaid: bigint;
+  /** Stake added in the last 24 hours. */
+  stakedToday: bigint;
   lastConfirmed: { chainId: number; txHash: Hex } | null;
 }
 
-/** Null fields: the chain's RPC did not answer. */
+/** `behind`: it answers, but with a block long gone by, or for another chain. */
+export type RpcState = 'ok' | 'behind' | 'down';
+
+/** Null fields: no RPC of the chain answered. */
 export interface ChainReading {
   chainId: number;
   balance: bigint | null;
   gasPrice: bigint | null;
+  /** The relay router's burn, as a share of the fee; zero without a router. */
+  burnBps: number | null;
+  /** One entry per configured endpoint, in the configured order. */
+  rpc: readonly RpcState[];
 }
 
 export interface RegistryReading {
@@ -45,6 +62,8 @@ export interface RegistryReading {
   pending: bigint;
   unlockAt: bigint;
   minStake: bigint;
+  /** Stake token on the hot wallet, not staked. */
+  held: bigint;
 }
 
 export interface Observation {
@@ -61,6 +80,7 @@ export interface DecideConfig {
   relayerAddress: Address;
   maxFailedSubmissions: number;
   allowUnstake: boolean;
+  stakeDailyLimit: bigint;
   chains: ReadonlyMap<number, ChainConfig>;
 }
 
@@ -119,17 +139,23 @@ function publicFeeFindings(fees: Observation['publicFees'], config: DecideConfig
   const findings: Finding[] = [];
   for (const chain of config.chains.values()) {
     const published = fees.fees[String(chain.chainId)]?.[NATIVE_FEE_KEY];
-    if (published !== chain.fee.toString()) {
+    if (!isWithin(published, chain.minFee, chain.maxFee)) {
       // Usually the tunnel points at another service, or the relayer runs an older configuration.
       findings.push({
         key: `public_fees:${chain.chainId}`,
         level: 'error',
         event: 'public_fees_mismatch',
-        detail: `chain ${chain.chainId}: the public URL quotes ${published ?? 'nothing'}, configured ${chain.fee}`,
+        detail: `chain ${chain.chainId}: the public URL quotes ${String(published ?? 'nothing').slice(0, 40)}, configured ${chain.minFee} to ${chain.maxFee}`,
       });
     }
   }
   return findings;
+}
+
+function isWithin(fee: string | undefined, min: bigint, max: bigint): boolean {
+  return (
+    typeof fee === 'string' && /^\d{1,39}$/.test(fee) && BigInt(fee) >= min && BigInt(fee) <= max
+  );
 }
 
 function statsFindings(stats: Observation['stats'], config: DecideConfig): Finding[] {
@@ -144,7 +170,7 @@ function statsFindings(stats: Observation['stats'], config: DecideConfig): Findi
     ];
   }
   const findings: Finding[] = [];
-  if (!stats.relayer || !isAddressEqual(stats.relayer as Address, config.relayerAddress)) {
+  if (stats.relayer?.toLowerCase() !== config.relayerAddress.toLowerCase()) {
     findings.push({
       key: 'config_mismatch',
       level: 'error',
@@ -160,6 +186,7 @@ function statsFindings(stats: Observation['stats'], config: DecideConfig): Findi
       event: 'failed_submissions',
       detail: `${stats.consecutiveFailures} transactions in a row reverted or were never mined`,
       pause: `failed_submissions: ${stats.consecutiveFailures} in a row`,
+      passing: true,
     });
   }
   return findings;
@@ -186,25 +213,38 @@ function chainFindings(reading: ChainReading, chain: ChainConfig | undefined): F
         key: `rpc:${id}`,
         level: 'warn',
         event: 'rpc_unreachable',
-        detail: `chain ${id}: the RPC did not answer`,
+        detail: `chain ${id}: no RPC answered`,
       },
     ];
   }
-  const findings: Finding[] = [];
+  const findings: Finding[] = reading.rpc.flatMap((state, i): Finding[] => {
+    if (state === 'ok') return [];
+    // The place, not the URL, which often holds an API key.
+    const place = `RPC ${i + 1} of ${reading.rpc.length}`;
+    const trouble = state === 'down' ? 'does not answer' : 'is behind the chain';
+    return [
+      {
+        key: `rpc:${id}:${i}`,
+        level: 'warn',
+        event: 'rpc_endpoint_failing',
+        detail: `chain ${id}: ${place} ${trouble}; another one is used`,
+      },
+    ];
+  });
   const balance = balanceState(reading.balance, chain.minBalance);
   if (balance === 'below_minimum') {
     findings.push({
       key: `balance:${id}`,
       level: 'error',
       event: 'balance_below_minimum',
-      detail: `chain ${id}: hot wallet holds ${reading.balance} wei, floor ${chain.minBalance}; every job is refused until it is topped up`,
+      detail: `chain ${id}: hot wallet holds ${eth(reading.balance)}, floor ${eth(chain.minBalance)}; every job is refused until it is topped up`,
     });
   } else if (balance === 'low') {
     findings.push({
       key: `balance:${id}`,
       level: 'warn',
       event: 'balance_low',
-      detail: `chain ${id}: hot wallet holds ${reading.balance} wei, under twice the floor of ${chain.minBalance}`,
+      detail: `chain ${id}: hot wallet holds ${eth(reading.balance)}, under twice the floor of ${eth(chain.minBalance)}`,
     });
   }
   if (reading.gasPrice > chain.maxGasPrice) {
@@ -212,7 +252,7 @@ function chainFindings(reading: ChainReading, chain: ChainConfig | undefined): F
       key: `gas:${id}`,
       level: 'warn',
       event: 'gas_above_limit',
-      detail: `chain ${id}: gas is ${reading.gasPrice} wei, limit ${chain.maxGasPrice}; jobs are refused until it falls`,
+      detail: `chain ${id}: gas is ${gwei(reading.gasPrice)}, limit ${gwei(chain.maxGasPrice)}; jobs are refused until it falls`,
     });
   }
   return findings;
@@ -231,6 +271,8 @@ function registryFindings(registry: Observation['registry'], config: DecideConfi
     ];
   }
   if (!registry.registered) {
+    // With a stake limit set the agent registers by itself, and says what it is waiting for.
+    if (config.stakeDailyLimit > 0n && !config.allowUnstake) return [];
     return [
       {
         key: 'registry',
@@ -247,14 +289,14 @@ function registryFindings(registry: Observation['registry'], config: DecideConfi
       key: 'stake',
       level: 'error',
       event: 'stake_below_minimum',
-      detail: `staked ${registry.staked}, minStake ${registry.minStake}; wallets no longer list this relayer`,
+      detail: `staked ${moor(registry.staked)}, minimum ${moor(registry.minStake)}; wallets no longer list this relayer`,
     });
   } else if (stake === 'near_minimum') {
     findings.push({
       key: 'stake',
       level: 'warn',
       event: 'stake_near_minimum',
-      detail: `staked ${registry.staked}, within ${STAKE_WARN_PERCENT}% of minStake ${registry.minStake}`,
+      detail: `staked ${moor(registry.staked)}, within ${STAKE_WARN_PERCENT}% of the minimum of ${moor(registry.minStake)}`,
     });
   }
   if (normalizeUrl(registry.url) !== config.publicUrl) {
@@ -272,7 +314,7 @@ function registryFindings(registry: Observation['registry'], config: DecideConfi
       key: `unstake:${registry.unlockAt}`,
       level: config.allowUnstake ? 'warn' : 'error',
       event: 'unstake_started',
-      detail: `${registry.pending} pending unstake, unlocks at ${new Date(Number(registry.unlockAt) * 1_000).toISOString()}`,
+      detail: `${moor(registry.pending)} pending unstake, unlocks at ${utc(Number(registry.unlockAt) * 1_000)}`,
       ...(config.allowUnstake
         ? {}
         : { pause: 'unexpected_unstake: the hot wallet key may be exposed' }),

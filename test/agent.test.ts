@@ -7,11 +7,13 @@ import { getAddress } from 'viem';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { Agent } from '../src/agent/agent';
+import type { AgentOptions } from '../src/agent/agent';
 import { Alerts, alertSink } from '../src/agent/alerts';
 import type { Alert } from '../src/agent/alerts';
 import { loadAgentConfig } from '../src/agent/config';
+import type { AgentConfig } from '../src/agent/config';
 import { balanceState, evaluate, pauseTrigger, stakeState } from '../src/agent/decide';
-import type { DecideConfig, Observation } from '../src/agent/decide';
+import type { ChainReading, DecideConfig, Observation, StatsReading } from '../src/agent/decide';
 import { asStats } from '../src/agent/observe';
 import {
   CONFIG_ERROR_EXIT,
@@ -35,16 +37,36 @@ const decideConfig: DecideConfig = {
   relayerAddress: RELAYER,
   maxFailedSubmissions: 3,
   allowUnstake: false,
+  stakeDailyLimit: 0n,
   chains: new Map([[CHAIN_ID, { ...chainConfig, minBalance: MIN_BALANCE }]]),
+};
+
+const healthyStats: StatsReading = {
+  relayer: RELAYER,
+  fees: { [CHAIN_ID]: FEE },
+  confirmed: 0,
+  failed: 0,
+  consecutiveFailures: 0,
+  earned: 0n,
+  gasPaid: 0n,
+  stakedToday: 0n,
+  lastConfirmed: null,
+};
+const healthyChain: ChainReading = {
+  chainId: CHAIN_ID,
+  balance: 10n * MIN_BALANCE,
+  gasPrice: 2n * GWEI,
+  burnBps: 0,
+  rpc: ['ok'],
 };
 
 /** Everything in order: the state the agent sees on a quiet day. */
 function healthy(): Observation {
   return {
     publicFees: { fees: { [String(CHAIN_ID)]: { [NATIVE_FEE_KEY]: FEE.toString() } } },
-    stats: { relayer: RELAYER, consecutiveFailures: 0, lastConfirmed: null },
+    stats: healthyStats,
     lastConfirmed: null,
-    chains: [{ chainId: CHAIN_ID, balance: 10n * MIN_BALANCE, gasPrice: 2n * GWEI }],
+    chains: [{ ...healthyChain }],
     registry: {
       registered: true,
       url: `${PUBLIC_URL}/`,
@@ -52,12 +74,34 @@ function healthy(): Observation {
       pending: 0n,
       unlockAt: 0n,
       minStake: MIN_STAKE,
+      held: 0n,
     },
   };
 }
 
 const events = (obs: Observation, config = decideConfig) =>
   evaluate(obs, config).map((f) => f.event);
+
+/** Limits off, as in a setup where a person does everything but watch. */
+const agentConfig = (dir: string): AgentConfig => ({
+  ...decideConfig,
+  alertWebhook: null,
+  intervalMs: 60_000,
+  pauseFile: join(dir, 'paused'),
+  memoryFile: join(dir, 'agent.json'),
+  statsUrl: 'http://127.0.0.1:1/stats',
+  registry: null,
+  feeMarginPercent: 10,
+  gasPerRelay: 1_030_000,
+  stakeTargetPercent: 150,
+  telegram: null,
+  reportHourUtc: 8,
+});
+const idleRelayer: AgentOptions['relayer'] = {
+  settings: () => undefined,
+  stake: () => Promise.reject(new Error('not expected')),
+  restart: () => undefined,
+};
 
 describe('restart backoff', () => {
   it('doubles from one second and stops at a minute', () => {
@@ -180,7 +224,7 @@ describe('evaluate', () => {
     const obs: Observation = {
       ...healthy(),
       publicFees: { fees: { [String(CHAIN_ID)]: { [NATIVE_FEE_KEY]: '1' } } },
-      chains: [{ chainId: CHAIN_ID, balance: MIN_BALANCE + 1n, gasPrice: 51n * GWEI }],
+      chains: [{ ...healthyChain, balance: MIN_BALANCE + 1n, gasPrice: 51n * GWEI }],
       registry: {
         registered: true,
         url: 'https://elsewhere.example',
@@ -188,6 +232,7 @@ describe('evaluate', () => {
         pending: 0n,
         unlockAt: 0n,
         minStake: MIN_STAKE,
+        held: 0n,
       },
     };
     const findings = evaluate(obs, decideConfig);
@@ -209,7 +254,7 @@ describe('evaluate', () => {
       }),
     ).toEqual(['public_url_down', 'relayer_unreachable', 'registry_unreachable']);
     expect(
-      events({ ...healthy(), chains: [{ chainId: CHAIN_ID, balance: null, gasPrice: 1n }] }),
+      events({ ...healthy(), chains: [{ ...healthyChain, balance: null, gasPrice: 1n }] }),
     ).toEqual(['rpc_unreachable']);
   });
 
@@ -225,7 +270,7 @@ describe('evaluate', () => {
 
   it('pauses when the relayer signs with a key it is not registered with', () => {
     const findings = evaluate(
-      { ...healthy(), stats: { relayer: OTHER, consecutiveFailures: 0, lastConfirmed: null } },
+      { ...healthy(), stats: { ...healthyStats, relayer: OTHER, consecutiveFailures: 0 } },
       decideConfig,
     );
     expect(pauseTrigger(findings)).toMatchObject({ event: 'config_mismatch' });
@@ -238,7 +283,7 @@ describe('evaluate', () => {
         evaluate(
           {
             ...healthy(),
-            stats: { relayer: RELAYER, consecutiveFailures: failures, lastConfirmed: null },
+            stats: { ...healthyStats, relayer: RELAYER, consecutiveFailures: failures },
           },
           decideConfig,
         ),
@@ -260,6 +305,7 @@ describe('evaluate', () => {
         pending: 500n,
         unlockAt: 1_900_000_000n,
         minStake: MIN_STAKE,
+        held: 0n,
       },
     };
     const unexpected = pauseTrigger(evaluate(unstaking, decideConfig));
@@ -295,7 +341,8 @@ describe('Agent.check', () => {
     alerts = [];
     observation = healthy();
     agent = new Agent({
-      config: { ...decideConfig, pauseFile },
+      config: agentConfig(dir),
+      relayer: idleRelayer,
       observe: () => Promise.resolve(observation),
       alerts: new Alerts(
         (alert) => alerts.push(alert),
@@ -306,26 +353,27 @@ describe('Agent.check', () => {
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  it('pauses once with the reason, alerts once, and never clears the pause itself', async () => {
+  it('pauses once with the reason, alerts once, and keeps the pause until its wait is over', async () => {
     await agent.check();
     expect(alerts).toEqual([]);
     expect(existsSync(pauseFile)).toBe(false);
 
     observation = {
       ...healthy(),
-      stats: { relayer: RELAYER, consecutiveFailures: 3, lastConfirmed: null },
+      stats: { ...healthyStats, relayer: RELAYER, consecutiveFailures: 3 },
     };
     await agent.check();
     expect(JSON.parse(readFileSync(pauseFile, 'utf8'))).toEqual({
       reason: 'failed_submissions: 3 in a row',
       at: '1970-01-01T00:00:00.000Z',
+      attempt: 0,
     });
     expect(alerts.map((a) => [a.level, a.event])).toEqual([
       ['error', 'failed_submissions'],
       ['error', 'paused'],
     ]);
 
-    // A restart resets the relayer's counter; the pause stays until a person removes the file.
+    // A restart resets the relayer's counter, which alone does not end the pause.
     observation = healthy();
     await agent.check();
     await agent.check();
@@ -344,12 +392,12 @@ describe('Agent.check', () => {
   it('keeps the first reason when a second one turns up', async () => {
     observation = {
       ...healthy(),
-      stats: { relayer: OTHER, consecutiveFailures: 0, lastConfirmed: null },
+      stats: { ...healthyStats, relayer: OTHER, consecutiveFailures: 0 },
     };
     await agent.check();
     observation = {
       ...healthy(),
-      stats: { relayer: RELAYER, consecutiveFailures: 5, lastConfirmed: null },
+      stats: { ...healthyStats, relayer: RELAYER, consecutiveFailures: 5 },
     };
     await agent.check();
     expect(readFileSync(pauseFile, 'utf8')).toContain('config_mismatch');
@@ -364,11 +412,12 @@ describe('Agent.check', () => {
 
   it('says so when it cannot write the pause file', async () => {
     agent = new Agent({
-      config: { ...decideConfig, pauseFile: join(dir, 'missing', 'paused') },
+      config: { ...agentConfig(dir), pauseFile: join(dir, 'missing', 'paused') },
+      relayer: idleRelayer,
       observe: () =>
         Promise.resolve({
           ...healthy(),
-          stats: { relayer: OTHER, consecutiveFailures: 0, lastConfirmed: null },
+          stats: { ...healthyStats, relayer: OTHER, consecutiveFailures: 0 },
         }),
       alerts: new Alerts((alert) => alerts.push(alert)),
     });
@@ -392,7 +441,11 @@ describe('alertSink', () => {
       posts.push({ url: url as string, body: JSON.parse(init!.body as string) as unknown });
       return Promise.resolve(new Response(null, { status: 204 }));
     };
-    alertSink('https://hooks.example/secret-token', (l) => lines.push(l), post)(alert);
+    alertSink({
+      webhook: 'https://hooks.example/secret-token',
+      write: (l) => lines.push(l),
+      post,
+    })(alert);
     await new Promise((r) => setTimeout(r, 0));
     expect(lines.map((l) => JSON.parse(l) as unknown)).toEqual([{ source: 'agent', ...alert }]);
     expect(posts).toEqual([{ url: 'https://hooks.example/secret-token', body: alert }]);
@@ -402,7 +455,11 @@ describe('alertSink', () => {
     const lines: string[] = [];
     const post: typeof fetch = () =>
       Promise.reject(new TypeError('fetch failed for https://hooks.example/secret-token'));
-    alertSink('https://hooks.example/secret-token', (l) => lines.push(l), post)(alert);
+    alertSink({
+      webhook: 'https://hooks.example/secret-token',
+      write: (l) => lines.push(l),
+      post,
+    })(alert);
     await new Promise((r) => setTimeout(r, 0));
     expect(lines).toHaveLength(2);
     expect(JSON.parse(lines[1]!)).toMatchObject({
@@ -458,10 +515,23 @@ describe('loadAgentConfig', () => {
 
 describe('asStats', () => {
   it('reads the stats document and treats anything else as unreachable', () => {
-    expect(asStats({ relayer: RELAYER, consecutiveFailures: 1, lastConfirmed: null })).toEqual({
+    const body = {
       relayer: RELAYER,
+      fees: { [CHAIN_ID]: FEE.toString() },
+      confirmed: 4,
+      failed: 1,
       consecutiveFailures: 1,
+      earned: '12',
+      gasPaid: '5',
+      stakedToday: '7',
       lastConfirmed: null,
+    };
+    expect(asStats(body)).toEqual({
+      ...body,
+      fees: { [CHAIN_ID]: FEE },
+      earned: 12n,
+      gasPaid: 5n,
+      stakedToday: 7n,
     });
     expect(asStats(undefined)).toBe('unreachable');
     expect(asStats({ error: { code: 'not_found' } })).toBe('unreachable');

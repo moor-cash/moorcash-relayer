@@ -11,6 +11,12 @@ importers:
       '@moor/contracts':
         specifier: github:moor-cash/moorcash-interface#9431897c8736c9fdcde28cf90fda70fc8d5bb591&path:packages/contracts
         version: https://codeload.github.com/moor-cash/moorcash-interface/tar.gz/9431897c8736c9fdcde28cf90fda70fc8d5bb591#path:packages/contracts
+      hpke:
+        specifier: 1.1.10
+        version: 1.1.10
+      ohttp-ts:
+        specifier: 1.0.0
+        version: 1.0.0(hpke@1.1.10)
       tsx:
         specifier: 4.23.15
         version: 4.23.15
@@ -556,6 +562,9 @@ packages:
     resolution: {integrity: sha512-BLrgEcRTwX2o6gGxGOCNyMvGSp35YofuYzw9h1IMTRmKqttAZZVU67bdb9Pr2vUHA8+j3i2tJfjO6C6+4myGTA==}
     engines: {node: 18 || 20 || >=22}
 
+  bhttp-ts@1.0.0:
+    resolution: {integrity: sha512-alNetq5YjEz6ScVV7GqTC4qwJq+XJjiWys7+6wlwY8gh97IYXAluuFtgWM0Pdj4PYo0JTIt5c2B6VJ+z4/nlXg==}
+
   brace-expansion@5.1.4:
     resolution: {integrity: sha512-67xbBmHsLUybwUsV3GakzDq/IcaE7bdwqj3BVasf47RkxthHS8jWUTDVydoODGiIUJbsgqDlII9SAIA83YlfHQ==}
     engines: {node: 20 || >=22}
@@ -711,6 +720,9 @@ packages:
   hookified@2.2.0:
     resolution: {integrity: sha512-p/LgFzRN5FeoD3DLS6bkUapeye6E4SI6yJs6KetENd18S+FBthqYq2amJUWpt5z0EQwwHemidjY5OqJGEKm5uA==}
 
+  hpke@1.1.10:
+    resolution: {integrity: sha512-7jncBw+ZrgPtUt9CTe70sghBMggZQ1EwcIY32pwBuvRG7FMmBwmFzRUEfDEAOHnCVMafLKnW0D383USoTo5ukA==}
+
   ignore@5.3.2:
     resolution: {integrity: sha512-hsBTNUqQTDwkWtcdYI2i06Y/nUBEsNEDJKjWdigLvegy8kDuJAS8uRlpkkcQpyEXL0Z/pjDy5HBmMjRCJ2gq+g==}
     engines: {node: '>= 4'}
@@ -858,6 +870,11 @@ packages:
     resolution: {integrity: sha512-5vvB5+W7ePv+p3uqxi+RcW1XAzLW0/hxt3/4X4Lc4qHudzOhmBiBwOY6DRob4WnanAEGvNcLjF+KNOufrUoEQw==}
     engines: {node: '>=12.20.0'}
 
+  ohttp-ts@1.0.0:
+    resolution: {integrity: sha512-GC+LkHtczcNGde9/2vBBx+XSmlSjhMMPYl7qlNjncVxPUW1T/kc9EKKNvVozR40+KH5EkUjZLnNU0mGkeFB7OA==}
+    peerDependencies:
+      hpke: ^1
+
   optionator@0.9.4:
     resolution: {integrity: sha512-6IpQ7mKUxRcZNLIObR0hz7lxsapSSIYNZJwXPGeF0mTVqGKFIXj1DQcMoT22S3ROcLyY/rz0PWaWZ9ayWmad9g==}
     engines: {node: '>= 0.8.0'}
@@ -913,6 +930,9 @@ packages:
   qified@0.10.1:
     resolution: {integrity: sha512-+Owyggi9IxT1ePKGafcI87ubSmxol6smwJ+RAHDQlx9+9cPwFWDiKFFCPuWhr9ignlGpZ9vDQLw67N4dcTVFEA==}
     engines: {node: '>=20'}
+
+  quicvarint@0.2.2:
+    resolution: {integrity: sha512-hOWtlMbvB4rgnboUw7H5RU9V18xq8YcB0d77LL+HRTAqvnkx6AbAS9gZ8QHMUbmGD2kEeqTMbShVjW13GuTYkg==}
 
   rolldown@1.4.0:
     resolution: {integrity: sha512-Ta8smLdthVphb6Zmlyv4YisqDiIYDEbBq1YredOKKeZ2BiA20iQNdXH2Ox6k8y0g+sqH3JOu46rvnaU2MmO8nQ==}
@@ -1493,6 +1513,10 @@ snapshots:
 
   balanced-match@4.0.4: {}
 
+  bhttp-ts@1.0.0:
+    dependencies:
+      quicvarint: 0.2.2
+
   brace-expansion@5.1.4:
     dependencies:
       balanced-match: 4.0.4
@@ -1674,6 +1698,8 @@ snapshots:
 
   hookified@2.2.0: {}
 
+  hpke@1.1.10: {}
+
   ignore@5.3.2: {}
 
   ignore@7.0.17: {}
@@ -1778,6 +1804,12 @@ snapshots:
 
   obug@3.0.0: {}
 
+  ohttp-ts@1.0.0(hpke@1.1.10):
+    dependencies:
+      bhttp-ts: 1.0.0
+      hpke: 1.1.10
+      quicvarint: 0.2.2
+
   optionator@0.9.4:
     dependencies:
       deep-is: 0.1.4
@@ -1833,6 +1865,8 @@ snapshots:
   qified@0.10.1:
     dependencies:
       hookified: 2.2.0
+
+  quicvarint@0.2.2: {}
 
   rolldown@1.4.0:
     dependencies:

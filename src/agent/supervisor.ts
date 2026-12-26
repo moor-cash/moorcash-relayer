@@ -67,6 +67,15 @@ export class Supervisor {
     child.once('exit', (code, signal) => this.exited(code, signal));
   }
 
+  /** Ends a relayer that hangs, so that it is started again like one that crashed. */
+  restart(): void {
+    const child = this.child;
+    if (!child || this.stopped) return;
+    const forceKill = this.schedule(() => child.kill('SIGKILL'), STOP_GRACE_MS);
+    child.once('exit', forceKill);
+    child.kill('SIGTERM');
+  }
+
   /** Stops the relayer and does not restart it; resolves once it has exited. */
   stop(): Promise<void> {
     this.stopped = true;

@@ -1,10 +1,14 @@
 import { getAddress, keccak256, zeroAddress } from 'viem';
 import type { Address, Hex } from 'viem';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 
 import type { Call, ChainBackend, FeeQuote, GasFees, Receipt, Simulated } from '../src/chain';
 import { SimulationError } from '../src/chain';
 import { swapDataHash } from '../src/validate';
 import type { ChainConfig } from '../src/config';
+import type { Relayer } from '../src/relayer';
+import { Sealing } from '../src/sealing';
+import type { SealingOptions } from '../src/sealing';
 
 export const CHAIN_ID = 31337;
 export const POOL = getAddress('0x00000000000000000000000000000000000000aa');
@@ -14,14 +18,26 @@ export const GWEI = 1_000_000_000n;
 
 export const chainConfig: ChainConfig = {
   chainId: CHAIN_ID,
-  rpcUrl: 'http://127.0.0.1:1',
+  rpcUrls: ['http://127.0.0.1:1'],
   pools: [POOL],
   router: null,
   fee: FEE,
+  minFee: FEE,
+  maxFee: FEE,
   maxGasPrice: 50n * GWEI,
   minBalance: 0n,
   swapMarginBps: 10,
 };
+
+/** Keys sealed requests are made for, published under an address of its own. */
+export function testSealing(relayer: Relayer, options: Partial<SealingOptions> = {}): Sealing {
+  return new Sealing({
+    signer: privateKeyToAccount(generatePrivateKey()),
+    fees: () => relayer.feeDocument().fees,
+    forwards: false,
+    ...options,
+  });
+}
 
 const ciphertexts = [1, 2, 3, 4, 5].map((i) => `0x${i.toString(16).padStart(2, '0').repeat(316)}`);
 export const ZERO_WORD = `0x${'00'.repeat(32)}`;

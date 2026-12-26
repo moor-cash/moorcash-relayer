@@ -5,7 +5,8 @@ import type { AlertLevel, Finding } from './decide';
  * never request data, client addresses, RPC URLs (they often hold an API key) or keys.
  */
 export interface Alert {
-  level: AlertLevel;
+  /** `debug` stays in the log. */
+  level: AlertLevel | 'debug';
   event: string;
   detail: string;
   at: string;
@@ -13,19 +14,34 @@ export interface Alert {
 
 export type AlertSink = (alert: Alert) => void;
 
+export interface AlertSinkOptions {
+  webhook: string | null;
+  chat?: ((text: string) => Promise<void>) | null;
+  write?: (line: string) => void;
+  post?: typeof fetch;
+}
+
 const WEBHOOK_TIMEOUT_MS = 10_000;
 
 /**
- * Prints every alert as one JSON line, then posts it to `webhook` when one is set. A webhook that fails is reported on
- * stdout without its URL, which may carry a token.
+ * Prints every alert as one JSON line, then sends it to the owner's chat and to `webhook` where they are set. One that
+ * fails is reported on stdout without its URL, which may carry a token.
  */
-export function alertSink(
-  webhook: string | null,
-  write: (line: string) => void = (line) => process.stdout.write(`${line}\n`),
-  post: typeof fetch = fetch,
-): AlertSink {
+export function alertSink({
+  webhook,
+  chat = null,
+  write = (line) => process.stdout.write(`${line}\n`),
+  post = fetch,
+}: AlertSinkOptions): AlertSink {
   return (alert) => {
     write(JSON.stringify({ source: 'agent', ...alert }));
+    if (alert.level === 'debug') return;
+    if (chat) {
+      const title = alert.event.replaceAll('_', ' ');
+      chat(`${title.charAt(0).toUpperCase()}${title.slice(1)}\n${alert.detail}`).catch(() =>
+        failed('telegram_failed', 'no answer'),
+      );
+    }
     if (!webhook) return;
     post(webhook, {
       method: 'POST',
@@ -34,18 +50,19 @@ export function alertSink(
       signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
     }).then(
       (response) => {
-        if (!response.ok) failed(`status ${response.status}`);
+        if (!response.ok) failed('alert_webhook_failed', `status ${response.status}`);
       },
       // The error's name only: fetch messages can quote the URL.
-      (error: unknown) => failed(error instanceof Error ? error.name : 'unknown error'),
+      (error: unknown) =>
+        failed('alert_webhook_failed', error instanceof Error ? error.name : 'unknown error'),
     );
 
-    function failed(reason: string) {
+    function failed(event: string, reason: string) {
       write(
         JSON.stringify({
           source: 'agent',
           level: 'warn',
-          event: 'alert_webhook_failed',
+          event,
           detail: `${alert.event}: ${reason}`,
           at: new Date().toISOString(),
         }),
@@ -75,6 +92,11 @@ export class Alerts {
       if (!current.has(key)) this.event('info', `${finding.event}_resolved`, finding.detail);
     }
     this.active = current;
+  }
+
+  /** Routine work, for whoever reads the log; nobody is told. */
+  note(event: string, detail: string): void {
+    this.sink({ level: 'debug', event, detail, at: this.now().toISOString() });
   }
 
   event(level: AlertLevel, event: string, detail: string): void {

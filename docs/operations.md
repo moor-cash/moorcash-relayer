@@ -7,6 +7,18 @@ once it has registered and staked.
 MOOR runs its own relayer from these files, on a Hetzner server in the EU (ADR-0048). It has no special path: it
 registers, stakes, burns stake per transaction and is picked by wallets exactly like yours.
 
+## The short way
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/moor-cash/moorcash-relayer/main/deploy/install.sh -o install.sh
+bash install.sh
+```
+
+The script does steps 2 to 5 below on a server prepared as in step 1, with a tunnel created as in step 3. It asks for your
+domain, RPC endpoints, the range for the fee, the gas limit, the floor of the wallet, how much MOOR may go into the stake
+in a day, the tunnel's token and, optionally, a Telegram bot. Run it again to update. Everything after step 5 applies
+either way.
+
 ## What runs
 
 | Service   | What it is                                                                                              |
@@ -17,8 +29,9 @@ registers, stakes, burns stake per transaction and is picked by wallets exactly 
 The relayer listens on loopback inside the container. The tunnel is the only way in, so the server's own address is
 never in DNS, the registry, the app or these docs, and the server needs no open inbound port for the relayer.
 
-The agent never reads the key, never signs and never moves funds. Top-ups and stake changes are done by a person from
-a separate wallet.
+The agent never reads the key. The relayer signs, and besides relays it signs one kind of transaction: putting MOOR that
+is already in the wallet into its own stake, up to the limit you set per day. You send ETH and MOOR to the wallet; nothing
+here can send them on to anyone.
 
 ## 1. Server
 
@@ -37,6 +50,7 @@ The key is created on the server and stays there. It never passes through a repo
 ```sh
 cd /opt/moor-relayer/deploy
 install -d -m 700 secrets
+install -d -m 755 secrets/agent             # for the Telegram bot's token, if you use one
 (umask 077 && openssl rand -hex 32 > secrets/relayer.key)
 sudo chown 1000:1000 secrets/relayer.key   # the image's node user
 sudo chmod 600 secrets/relayer.key
@@ -45,7 +59,7 @@ sudo chmod 600 secrets/relayer.key
 Do not `cat` the file. Read the address it belongs to once the image is built (step 5):
 
 ```sh
-docker compose run --rm --no-deps relayer node -e "import('viem/accounts').then(({ privateKeyToAccount }) => console.log(privateKeyToAccount('0x' + require('fs').readFileSync('/run/secrets/relayer.key', 'utf8').trim()).address))"
+docker compose run --rm --no-deps relayer node --import tsx src/cli/address.ts
 ```
 
 Keep one offline copy of the key (encrypted, not on a computer that goes online). The stake is tied to this address: if
@@ -79,8 +93,12 @@ chmod 600 .env
 Fill in `.env`:
 
 - `RELAYER_4663_RPC_URL`, `RELAYER_4663_POOLS`, `RELAYER_4663_ROUTER` for Robinhood Chain.
-- `RELAYER_4663_FEE`: about 1.03 million gas times a typical gas price, plus the router's stake burn per transaction,
-  plus about 10%. It covers cost; it is not set to undercut anyone.
+- `RELAYER_4663_RPC_URL` takes several endpoints, best first. With only one, an outage of that endpoint is an outage of
+  your relayer.
+- `RELAYER_4663_FEE_MIN` and `RELAYER_4663_FEE_MAX`: the range the agent sets the fee in, and `RELAYER_4663_FEE` within it,
+  the fee it starts from. The fee covers gas and the router's stake burn; it is not set to undercut anyone.
+- `RELAYER_STAKE_DAILY_LIMIT`: the most MOOR, in base units, that may go from the wallet into the stake in 24 hours. Leave
+  it at 0 to do that yourself.
 - `RELAYER_4663_MAX_GAS_PRICE` and `RELAYER_4663_MIN_BALANCE`: what you are willing to lose in a bad hour, and the
   floor the hot wallet never spends below.
 - `AGENT_PUBLIC_URL=https://relay.<moor domain>` and `AGENT_RELAYER_ADDRESS` from step 2.
@@ -121,8 +139,26 @@ relayers.
 
 ## 7. Topping up
 
-The hot wallet holds gas money only, about one week of expected relays. Refill it by hand from the separate cold
-wallet when the agent sends `balance_low`. Never send it more than that, and never use it for anything else.
+The hot wallet holds gas money for about one week of expected relays, and the MOOR for the next top-ups of the stake.
+Refill it by hand from the separate cold wallet when the agent sends `balance_low` or `stake_wanted`. Never send it more
+than that, and never use it for anything else.
+
+## Telegram
+
+1. Create a bot with @BotFather and put its token in `secrets/agent/telegram.token`, owned by uid 1000, mode 600.
+2. Run the command below, send `/start 12345` to the bot, and put the number it prints in `.env` as
+   `AGENT_TELEGRAM_OWNER`. Pick your own code instead of 12345.
+
+   ```sh
+   docker compose run --rm --no-deps relayer node --import tsx src/cli/telegram.ts 12345
+   ```
+
+3. `docker compose up -d`.
+
+The agent asks Telegram for messages, so this opens no port. It answers one account, in a private chat, and ignores
+everyone else. `/status`, `/fee` and `/report` only show; `/pause` stops taking transactions and `/resume` starts again.
+No command moves money or changes a limit, and `/resume` does not lift a pause set because the key may be known to someone
+else. Telegram can read what the bot sends: amounts, public addresses and transaction hashes, never a user's data.
 
 ## 8. Alerts
 
@@ -130,35 +166,42 @@ Every alert is one JSON line in `docker compose logs relayer` (with `"source":"a
 webhook. A condition alerts when it starts and once more, as `<event>_resolved`, when it clears. Details carry chain
 ids, amounts, public addresses and transaction hashes only.
 
-| Event                   | Level | Pauses | What to do                                                                                                                                                                               |
-| ----------------------- | ----- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `paused`                | error | -      | Relaying is stopped. Read the reason, deal with it, then clear the pause (below).                                                                                                        |
-| `config_mismatch`       | error | yes    | The relayer signs with another address than `AGENT_RELAYER_ADDRESS`. Check `secrets/relayer.key` and `.env`; a key that changed without you changing it means the server is compromised. |
-| `failed_submissions`    | error | yes    | Transactions in a row reverted or were never mined, each costing gas. Check the RPC, gas settings and whether someone is front-running; restart once understood.                         |
-| `unstake_started`       | error | yes    | An unstake you did not announce: the key may be in other hands. You have the registry's delay (7 days) to act: see "Unexpected unstake".                                                 |
-| `public_url_down`       | error | no     | `/fees` does not answer through the tunnel. Check `docker compose ps`, the tunnel's status in the dashboard, and DNS.                                                                    |
-| `public_fees_mismatch`  | error | no     | The public URL quotes a different fee: the hostname points elsewhere, or the relayer runs an old `.env`. Fix and restart.                                                                |
-| `relayer_unreachable`   | error | no     | The relayer process is not answering, usually while it restarts. If it lasts, read the logs.                                                                                             |
-| `relayer_restarting`    | warn  | no     | The relayer exited and is being restarted with a growing delay. Several in a row: read the logs.                                                                                         |
-| `relayer_config_error`  | error | no     | The relayer refused its configuration and is left stopped. Fix `.env`, then `docker compose up -d`.                                                                                      |
-| `confirmed_tx_missing`  | error | no     | The relayer reported a transaction confirmed that the agent's RPC has no receipt for. Compare with a block explorer; a lying or broken RPC must be replaced.                             |
-| `balance_low`           | warn  | no     | Under twice `MIN_BALANCE`. Top up from the cold wallet.                                                                                                                                  |
-| `balance_below_minimum` | error | no     | At or below `MIN_BALANCE`: every job is refused. Top up now.                                                                                                                             |
-| `gas_above_limit`       | warn  | no     | Gas is above `MAX_GAS_PRICE`, so jobs are refused until it falls. Raise the limit only if the fee still covers cost.                                                                     |
-| `stake_near_minimum`    | warn  | no     | Within 10% of `minStake`; the router's burn will take it under. Add stake from the cold wallet via the hot wallet.                                                                       |
-| `stake_below_minimum`   | error | no     | Wallets no longer list the relayer. Add stake.                                                                                                                                           |
-| `not_registered`        | warn  | no     | The address is not in the registry. Register (step 6).                                                                                                                                   |
-| `registry_url_mismatch` | warn  | no     | The registered URL differs from `AGENT_PUBLIC_URL`. Fix one of them (`registry set-url`).                                                                                                |
-| `rpc_unreachable`       | warn  | no     | The chain's RPC did not answer the agent. If it lasts, switch RPC.                                                                                                                       |
-| `registry_unreachable`  | warn  | no     | The registry could not be read. Check `REGISTRY_RPC_URL`.                                                                                                                                |
-| `pause_failed`          | error | -      | The agent could not write the pause file. Stop relaying by hand: `docker compose stop tunnel`.                                                                                           |
-| `alert_webhook_failed`  | warn  | no     | The webhook refused or timed out. Fix the webhook; alerts are still in the logs.                                                                                                         |
+| Event                                       | Level         | Pauses | What to do                                                                                                                                                                                                    |
+| ------------------------------------------- | ------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `paused`                                    | error         | -      | Relaying is stopped. Read the reason, deal with it, then clear the pause (below).                                                                                                                             |
+| `config_mismatch`                           | error         | yes    | The relayer signs with another address than `AGENT_RELAYER_ADDRESS`. Check `secrets/relayer.key` and `.env`; a key that changed without you changing it means the server is compromised.                      |
+| `failed_submissions`                        | error         | yes    | Transactions in a row reverted or were never mined, each costing gas. The agent tries again by itself, five times. Check the RPC, gas settings and whether someone is front-running; restart once understood. |
+| `unstake_started`                           | error         | yes    | An unstake you did not announce: the key may be in other hands. You have the registry's delay (4 days) to act: see "Unexpected unstake".                                                                      |
+| `public_url_down`                           | error         | no     | `/fees` does not answer through the tunnel. Check `docker compose ps`, the tunnel's status in the dashboard, and DNS.                                                                                         |
+| `public_fees_mismatch`                      | error         | no     | The public URL quotes a different fee: the hostname points elsewhere, or the relayer runs an old `.env`. Fix and restart.                                                                                     |
+| `relayer_unreachable`                       | error         | no     | The relayer process is not answering, usually while it restarts. If it lasts, read the logs.                                                                                                                  |
+| `relayer_restarting`                        | warn          | no     | The relayer exited and is being restarted with a growing delay. Several in a row: read the logs.                                                                                                              |
+| `relayer_config_error`                      | error         | no     | The relayer refused its configuration and is left stopped. Fix `.env`, then `docker compose up -d`.                                                                                                           |
+| `confirmed_tx_missing`                      | error         | no     | The relayer reported a transaction confirmed that the agent's RPC has no receipt for. Compare with a block explorer; a lying or broken RPC must be replaced.                                                  |
+| `balance_low`                               | warn          | no     | Under twice `MIN_BALANCE`. Top up from the cold wallet.                                                                                                                                                       |
+| `balance_below_minimum`                     | error         | no     | At or below `MIN_BALANCE`: every job is refused. Top up now.                                                                                                                                                  |
+| `gas_above_limit`                           | warn          | no     | Gas is above `MAX_GAS_PRICE`, so jobs are refused until it falls. Raise the limit only if the fee still covers cost.                                                                                          |
+| `stake_near_minimum`                        | warn          | no     | Within 10% of `minStake`; the router's burn will take it under. The agent tops it up if it may; otherwise add stake.                                                                                          |
+| `stake_below_minimum`                       | error         | no     | Wallets no longer list the relayer. Add stake.                                                                                                                                                                |
+| `not_registered`                            | warn          | no     | The address is not in the registry. Register (step 6).                                                                                                                                                        |
+| `registry_url_mismatch`                     | warn          | no     | The registered URL differs from `AGENT_PUBLIC_URL`. Fix one of them (`registry set-url`).                                                                                                                     |
+| `rpc_unreachable`                           | warn          | no     | None of the chain's RPCs answered the agent. Add another one.                                                                                                                                                 |
+| `rpc_endpoint_failing`                      | warn          | no     | One RPC is down or behind; the others are used. Replace it if it lasts.                                                                                                                                       |
+| `fee_at_ceiling`                            | warn          | no     | Gas asks for more than `FEE_MAX`; some transactions are refused until it falls. Raise the ceiling if you want them.                                                                                           |
+| `stake_wanted`                              | warn or error | no     | The wallet needs MOOR for its stake, or today's limit is used up. The alert says how much.                                                                                                                    |
+| `stake_failed`                              | error         | no     | A stake transaction did not go through. It counts against the day's limit only if it may have been sent.                                                                                                      |
+| `relayer_restarted`                         | warn          | no     | The relayer ran but did not answer for three checks, so the agent restarted it.                                                                                                                               |
+| `registered`, `stake_added`, `trying_again` | info          | no     | What the agent did by itself.                                                                                                                                                                                 |
+| `registry_unreachable`                      | warn          | no     | The registry could not be read. Check `REGISTRY_RPC_URL`.                                                                                                                                                     |
+| `pause_failed`                              | error         | -      | The agent could not write the pause file. Stop relaying by hand: `docker compose stop tunnel`.                                                                                                                |
+| `alert_webhook_failed`                      | warn          | no     | The webhook refused or timed out. Fix the webhook; alerts are still in the logs.                                                                                                                              |
 
 ## Pausing and clearing a pause
 
 While `/var/lib/moor-relayer/paused` exists, `POST /v1/relay` answers `paused` (503) and wallets move on to the next
 relayer; `/fees`, `/health` and job status keep answering. The file sits on a volume, so it survives restarts. The
-agent creates it and never removes it.
+agent lifts only the pauses it set after `failed_submissions`, to see whether the trouble is over: after 15 minutes, then
+30, and so on up to five times. A pause from Telegram ends with `/resume`. Every other pause ends when you delete the file.
 
 ```sh
 # Why it is paused:
@@ -169,9 +212,8 @@ docker compose exec relayer sh -c 'echo "{\"reason\":\"manual\"}" > /var/lib/moo
 docker compose exec relayer rm /var/lib/moor-relayer/paused
 ```
 
-If the cause still holds, the agent pauses again on its next round. After `failed_submissions`, restart the relayer
-before clearing (`docker compose restart relayer`), so its failure
-count starts again from zero.
+If the cause still holds, the agent pauses again on its next round. After `failed_submissions`, use `/resume`, or restart
+the relayer before deleting the file (`docker compose restart relayer`), so its failure count starts again from zero.
 
 ## Unexpected unstake
 

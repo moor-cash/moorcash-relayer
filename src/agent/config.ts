@@ -1,8 +1,20 @@
+import { dirname, join } from 'node:path';
+
 import { getAddress, isAddress } from 'viem';
 import type { Address } from 'viem';
 
-import { ConfigError, integer, loadChains, required } from '../config';
+import {
+  ConfigError,
+  flag,
+  integer,
+  loadChains,
+  loadRegistry,
+  required,
+  secretFile,
+  wei,
+} from '../config';
 import type { ChainConfig } from '../config';
+import { TYPICAL_RELAY_GAS } from '../fee';
 
 export interface AgentConfig {
   /** The relayer's public origin, as registered in RelayerRegistry, without a trailing slash. */
@@ -19,7 +31,17 @@ export interface AgentConfig {
   statsUrl: string;
   chains: ReadonlyMap<number, ChainConfig>;
   /** Null until RelayerRegistry is deployed (ADR-0048 D6); stake and unstake are then not watched. */
-  registry: { rpcUrl: string; address: Address } | null;
+  registry: { rpcUrls: readonly string[]; address: Address } | null;
+  /** Profit over the gas a relay uses, in percent, when the fee follows gas (a chain with FEE_MIN and FEE_MAX). */
+  feeMarginPercent: number;
+  gasPerRelay: number;
+  /** Zero: the stake is left to a person. The relayer keeps to this limit; the agent reads it to explain itself. */
+  stakeDailyLimit: bigint;
+  /** What a first stake or a top-up brings the stake to, in percent of `minStake`. */
+  stakeTargetPercent: number;
+  telegram: { token: string; owner: number } | null;
+  reportHourUtc: number;
+  memoryFile: string;
 }
 
 type Env = Record<string, string | undefined>;
@@ -34,6 +56,12 @@ type Env = Record<string, string | undefined>;
  *   AGENT_CHECK_INTERVAL_SECONDS=60               optional
  *   AGENT_MAX_FAILED_SUBMISSIONS=3                optional
  *   AGENT_ALLOW_UNSTAKE=false                     optional
+ *   AGENT_FEE_MARGIN_PERCENT=10                   optional
+ *   AGENT_GAS_PER_RELAY=1030000                   optional
+ *   AGENT_STAKE_TARGET_PERCENT=150                optional, percent of minStake
+ *   AGENT_TELEGRAM_TOKEN_FILE=/run/secrets/...    optional, with AGENT_TELEGRAM_OWNER
+ *   AGENT_TELEGRAM_OWNER=123456789                the owner's Telegram user id
+ *   AGENT_REPORT_HOUR_UTC=8                       optional
  */
 export function loadAgentConfig(env: Env = process.env): AgentConfig {
   // The agent hands its environment to the relayer, so an inline key would sit in this process too.
@@ -49,6 +77,7 @@ export function loadAgentConfig(env: Env = process.env): AgentConfig {
   const webhook = env.AGENT_ALERT_WEBHOOK?.trim();
   if (webhook && !isHttpsUrl(webhook))
     throw new ConfigError('AGENT_ALERT_WEBHOOK must be an https URL');
+  const pauseFile = required(env, 'RELAYER_PAUSE_FILE');
   const statsPort = integer(required(env, 'RELAYER_STATS_PORT'), 'RELAYER_STATS_PORT', 1, 65_535);
   return {
     publicUrl: publicUrl(required(env, 'AGENT_PUBLIC_URL')),
@@ -64,10 +93,43 @@ export function loadAgentConfig(env: Env = process.env): AgentConfig {
       100,
     ),
     allowUnstake: flag(env.AGENT_ALLOW_UNSTAKE, 'AGENT_ALLOW_UNSTAKE'),
-    pauseFile: required(env, 'RELAYER_PAUSE_FILE'),
+    pauseFile,
     statsUrl: `http://127.0.0.1:${statsPort}/stats`,
     chains: loadChains(env),
-    registry: registry(env),
+    registry: loadRegistry(env),
+    feeMarginPercent: integer(
+      env.AGENT_FEE_MARGIN_PERCENT ?? '10',
+      'AGENT_FEE_MARGIN_PERCENT',
+      0,
+      1_000,
+    ),
+    gasPerRelay: integer(
+      env.AGENT_GAS_PER_RELAY ?? String(TYPICAL_RELAY_GAS),
+      'AGENT_GAS_PER_RELAY',
+      100_000,
+      6_000_000,
+    ),
+    stakeDailyLimit: wei(env.RELAYER_STAKE_DAILY_LIMIT?.trim() || '0', 'RELAYER_STAKE_DAILY_LIMIT'),
+    stakeTargetPercent: integer(
+      env.AGENT_STAKE_TARGET_PERCENT ?? '150',
+      'AGENT_STAKE_TARGET_PERCENT',
+      115,
+      200,
+    ),
+    telegram: loadTelegram(env),
+    reportHourUtc: integer(env.AGENT_REPORT_HOUR_UTC ?? '8', 'AGENT_REPORT_HOUR_UTC', 0, 23),
+    memoryFile: join(dirname(pauseFile), 'agent.json'),
+  };
+}
+
+function loadTelegram(env: Env): AgentConfig['telegram'] {
+  const file = env.AGENT_TELEGRAM_TOKEN_FILE?.trim();
+  const owner = env.AGENT_TELEGRAM_OWNER?.trim();
+  if (!owner) return null;
+  if (!file) throw new ConfigError('AGENT_TELEGRAM_OWNER needs AGENT_TELEGRAM_TOKEN_FILE');
+  return {
+    token: secretFile(file, 'AGENT_TELEGRAM_TOKEN_FILE'),
+    owner: integer(owner, 'AGENT_TELEGRAM_OWNER', 1, Number.MAX_SAFE_INTEGER),
   };
 }
 
@@ -91,30 +153,10 @@ function publicUrl(value: string): string {
   return normalizeUrl(value);
 }
 
-function registry(env: Env): AgentConfig['registry'] {
-  const rpcUrl = env.REGISTRY_RPC_URL?.trim();
-  const address = env.REGISTRY_ADDRESS?.trim();
-  if (!rpcUrl && !address) return null;
-  if (!rpcUrl || !address) {
-    throw new ConfigError('set both REGISTRY_RPC_URL and REGISTRY_ADDRESS, or neither');
-  }
-  if (!/^(https?|wss?):\/\//.test(rpcUrl)) throw new ConfigError('REGISTRY_RPC_URL is not a URL');
-  if (!isAddress(address, { strict: false })) {
-    throw new ConfigError('REGISTRY_ADDRESS is not an address');
-  }
-  return { rpcUrl, address: getAddress(address) };
-}
-
 function isHttpsUrl(value: string): boolean {
   try {
     return new URL(value).protocol === 'https:';
   } catch {
     return false;
   }
-}
-
-function flag(value: string | undefined, name: string): boolean {
-  if (value === undefined || value === '' || value === 'false') return false;
-  if (value === 'true') return true;
-  throw new ConfigError(`${name} must be true or false`);
 }

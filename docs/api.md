@@ -25,7 +25,7 @@ Anyone can run a relayer and list it in RelayerRegistry. MOOR runs one on the sa
 
 ## GET /fees
 
-The relayer's fixed fee per transaction, by chain and token. The relayer fee is always paid in the native coin, under
+The relayer's fee per transaction, by chain and token. It may change as gas does. The relayer fee is always paid in the native coin, under
 the key `0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee`. A fee is a fixed amount, never a percentage.
 
 ```json
@@ -40,8 +40,8 @@ the key `0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee`. A fee is a fixed amount, n
 - Chain ids are decimal strings without leading zeros; token keys are lowercase addresses; fees are decimal strings
   in base units (wei for the native coin), at most 39 digits.
 - Wallets skip a document over 16 KiB, with more than 64 chains or 64 tokens per chain, or with anything malformed.
-- The fee is a promise: a relay request whose `extData.relayerFee` is at least this amount must not be refused for its
-  fee alone, except when gas has risen so far that the fee no longer covers it (`fee_too_low` with `requiredFee`).
+- The fee is a promise, and a fee that was replaced is honoured for another 15 minutes: a relay request whose
+  `extData.relayerFee` is at least that amount must not be refused for its fee alone, except when gas has risen so far that the fee no longer covers it (`fee_too_low` with `requiredFee`).
 
 ## GET /health
 

@@ -5,6 +5,7 @@ import type { Address } from 'viem';
 
 import { isPaused } from './pause';
 import type { Relayer } from './relayer';
+import type { StakeKeeper } from './stake';
 
 export const STATS_HOST = '127.0.0.1';
 
@@ -13,6 +14,7 @@ export interface StatsOptions {
   relayerAddress: Address | undefined;
   chainIds: readonly number[];
   pauseFile: string | null;
+  keeper: StakeKeeper | null;
 }
 
 /**
@@ -33,12 +35,17 @@ export function createStatsServer(options: StatsOptions): Server {
       'cache-control': 'no-store',
     });
     res.end(
-      JSON.stringify({
-        relayer: options.relayerAddress ?? null,
-        chains: options.chainIds,
-        paused: isPaused(options.pauseFile),
-        ...options.relayer.stats(),
-      }),
+      JSON.stringify(
+        {
+          relayer: options.relayerAddress ?? null,
+          chains: options.chainIds,
+          fees: Object.fromEntries(options.chainIds.map((id) => [id, options.relayer.fee(id)])),
+          paused: isPaused(options.pauseFile),
+          stakedToday: options.keeper?.addedToday() ?? 0n,
+          ...options.relayer.stats(),
+        },
+        (_key, value: unknown) => (typeof value === 'bigint' ? value.toString() : value),
+      ),
     );
   });
   server.headersTimeout = 5_000;

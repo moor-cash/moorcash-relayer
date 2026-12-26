@@ -1,0 +1,6 @@
+.git
+node_modules
+**/.env*
+deploy/secrets
+test
+docs

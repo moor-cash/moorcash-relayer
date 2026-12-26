@@ -1,0 +1,226 @@
+/** The relayer's own side of what the agent asks for: backup RPCs, and the limits it holds whoever asks. */
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { createPublicClient, keccak256 } from 'viem';
+import type { Hex } from 'viem';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { RelayerLink } from '../src/agent/link';
+import type { Peer } from '../src/agent/link';
+import { carryOut } from '../src/orders';
+import type { OrderHandlers } from '../src/orders';
+import * as registry from '../src/registry';
+import type { RegistryContext } from '../src/registry';
+import { RpcPool } from '../src/rpc';
+import { StakeKeeper } from '../src/stake';
+import { RELAYER } from './helpers';
+
+const TX: Hex = `0x${'ab'.repeat(32)}`;
+type Answer = { result: unknown } | { error: { code: number; message: string } } | number;
+
+describe('RpcPool', () => {
+  const servers: Server[] = [];
+  afterEach(() => {
+    for (const server of servers.splice(0)) server.close();
+  });
+
+  /** An RPC that answers with `answer`, a number being an HTTP error, and keeps the methods it was asked. */
+  async function rpc(answer: (method: string) => Answer) {
+    const asked: string[] = [];
+    const server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk: Buffer) => (body += chunk.toString()));
+      req.on('end', () => {
+        const { id, method } = JSON.parse(body) as { id: number; method: string };
+        asked.push(method);
+        const reply = answer(method);
+        res.writeHead(typeof reply === 'number' ? reply : 200, {
+          'content-type': 'application/json',
+        });
+        res.end(typeof reply === 'number' ? '' : JSON.stringify({ jsonrpc: '2.0', id, ...reply }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    servers.push(server);
+    return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, asked };
+  }
+  const clientOf = (pool: RpcPool) => createPublicClient({ transport: pool.transport() });
+
+  it('asks the next endpoint when one fails, and the preferred one first', async () => {
+    const down = await rpc(() => 503);
+    const up = await rpc(() => ({ result: '0x10' }));
+    const pool = new RpcPool([down.url, up.url]);
+    expect(await clientOf(pool).getBlockNumber({ cacheTime: 0 })).toBe(16n);
+    expect(down.asked).toHaveLength(1);
+    pool.prefer([1]);
+    await clientOf(pool).getBlockNumber({ cacheTime: 0 });
+    expect(down.asked).toHaveLength(1);
+    expect(up.asked).toHaveLength(2);
+  });
+
+  it('takes a refusal as the answer instead of shopping for another', async () => {
+    const refuses = await rpc(() => ({ error: { code: 3, message: 'execution reverted' } }));
+    const other = await rpc(() => ({ result: '0x' }));
+    const client = clientOf(new RpcPool([refuses.url, other.url]));
+    await expect(client.call({ to: RELAYER })).rejects.toThrow(/reverted/);
+    expect(other.asked).toEqual([]);
+  });
+
+  it('counts a transaction as sent when the endpoint that failed had passed it on', async () => {
+    const raw: Hex = '0x02f0';
+    const flaky = await rpc(() => 502);
+    const second = await rpc((method) =>
+      method === 'eth_sendRawTransaction'
+        ? { error: { code: -32000, message: 'already known' } }
+        : { result: { hash: keccak256(raw) } },
+    );
+    const client = clientOf(new RpcPool([flaky.url, second.url]));
+    expect(await client.sendRawTransaction({ serializedTransaction: raw })).toBe(keccak256(raw));
+  });
+});
+
+describe('StakeKeeper', () => {
+  let dir: string;
+  let clock: number;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'relayer-stake-'));
+    clock = Date.now();
+    vi.spyOn(registry, 'stake').mockImplementation((_ctx, _amount, beforeSend) => {
+      beforeSend?.();
+      return Promise.resolve(TX);
+    });
+    vi.spyOn(registry, 'register').mockResolvedValue(TX);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const keeper = () => {
+    let last: Promise<unknown> = Promise.resolve();
+    return new StakeKeeper({
+      connect: () =>
+        Promise.resolve({
+          client: { chain: { id: 1 } },
+          wallet: { account: { address: RELAYER } },
+        } as unknown as RegistryContext),
+      exclusive: (_chainId, task) => {
+        const next = last.then(task, task);
+        last = next.catch(() => undefined);
+        return next;
+      },
+      dailyLimit: 100n,
+      file: join(dir, 'stake.json'),
+      now: () => clock,
+    });
+  };
+
+  it('refuses more than the limit in a day, also after a restart and for two orders at once', async () => {
+    const both = await Promise.allSettled([keeper().add(60n), keeper().add(0n)]);
+    expect(both.map((r) => r.status)).toEqual(['fulfilled', 'rejected']);
+    const again = keeper();
+    const pair = await Promise.allSettled([again.add(30n), again.add(30n)]);
+    expect(pair.map((r) => r.status)).toEqual(['fulfilled', 'rejected']);
+    expect(again.addedToday()).toBe(90n);
+    clock += 24 * 60 * 60_000 + 1;
+    expect(keeper().addedToday()).toBe(0n);
+    await expect(keeper().add(100n)).resolves.toBe(TX);
+  });
+
+  it('counts an attempt that failed, since its transaction may still go through', async () => {
+    vi.spyOn(registry, 'stake').mockImplementation((_ctx, _amount, beforeSend) => {
+      beforeSend?.();
+      return Promise.reject(new Error('timeout'));
+    });
+    await expect(keeper().add(80n)).rejects.toThrow('timeout');
+    await expect(keeper().add(30n)).rejects.toThrow('over the daily limit');
+  });
+
+  it('gives the limit back when nothing was sent', async () => {
+    vi.spyOn(registry, 'stake').mockRejectedValue(new Error('no gas money'));
+    await expect(keeper().add(80n)).rejects.toThrow('no gas money');
+    expect(keeper().addedToday()).toBe(0n);
+  });
+
+  it.each(['', '[{"at":1', '[{"at":"x","amount":"5"}]', '{}'])(
+    'counts a damaged file (%j) as the full limit for a day, then recovers',
+    async (text) => {
+      writeFileSync(join(dir, 'stake.json'), text);
+      expect(keeper().addedToday()).toBe(100n);
+      await expect(keeper().add(1n)).rejects.toThrow('over the daily limit');
+      clock += 24 * 60 * 60_000 + 60_000;
+      await expect(keeper().add(100n)).resolves.toBe(TX);
+    },
+  );
+
+  it('joins once, with at most twice the minimum', async () => {
+    const state = { registered: false, minStake: 1_000n };
+    vi.spyOn(registry, 'relayerState').mockImplementation(() =>
+      Promise.resolve(state as unknown as Awaited<ReturnType<typeof registry.relayerState>>),
+    );
+    await expect(keeper().join('https://relay.example', 2_001n)).rejects.toThrow('more than twice');
+    await expect(keeper().join('https://relay.example', 1_500n)).resolves.toBe(TX);
+    state.registered = true;
+    await expect(keeper().join('https://relay.example', 1_500n)).rejects.toThrow('already');
+  });
+});
+
+describe('orders between the agent and the relayer', () => {
+  function pair(handlers: Partial<OrderHandlers>) {
+    const child = new EventEmitter();
+    const peer: Peer = {
+      connected: true,
+      send: (order) => {
+        // What the channel does to a message on its way.
+        const copy: unknown = JSON.parse(JSON.stringify(order));
+        void carryOut(copy, handlers as OrderHandlers).then(
+          (answer) => answer && child.emit('message', answer),
+        );
+        return true;
+      },
+      on: (event, listener) => child.on(event, listener),
+    };
+    const link = new RelayerLink();
+    link.attach(peer);
+    return link;
+  }
+
+  it('carries fees, the RPC order and a stake with its result', async () => {
+    const setFee = vi.fn();
+    const preferRpc = vi.fn();
+    const stake = vi.fn(() => Promise.resolve(TX));
+    const link = pair({ setFee, preferRpc, stake });
+    link.settings(new Map([[4663, 10n ** 15n]]), new Map([[4663, [1, 0]]]));
+    expect(setFee).toHaveBeenCalledWith(4663, 10n ** 15n);
+    expect(preferRpc).toHaveBeenCalledWith(4663, [1, 0]);
+    await expect(link.stake('add', 5n)).resolves.toBe(TX);
+    expect(stake).toHaveBeenCalledWith('add', 5n);
+  });
+
+  it('gives a restarted relayer the last settings at once', () => {
+    const link = new RelayerLink();
+    link.settings(new Map([[1, 9n]]), new Map());
+    const sent: unknown[] = [];
+    link.attach({ connected: true, send: (order) => sent.push(order) > 0, on: () => undefined });
+    expect(sent).toEqual([{ type: 'settings', fees: { 1: '9' }, rpc: {} }]);
+  });
+
+  it('passes a refusal on without the RPC URL, and fails at once with no relayer', async () => {
+    const link = pair({
+      stake: () => Promise.reject(new Error('request to https://rpc.example/secret failed')),
+    });
+    await expect(link.stake('add', 5n)).rejects.toThrow(/^Error$/);
+    await expect(new RelayerLink().stake('add', 5n)).rejects.toThrow('not running');
+  });
+
+  it('ignores anything that is not an order', async () => {
+    expect(await carryOut({ type: 'withdraw' }, {} as OrderHandlers)).toBeUndefined();
+    expect(await carryOut(null, {} as OrderHandlers)).toBeUndefined();
+  });
+});

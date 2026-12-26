@@ -11,15 +11,14 @@ import {
   createWalletClient,
   decodeErrorResult,
   defineChain,
-  http,
   isAddressEqual,
   parseEventLogs,
-  webSocket,
 } from 'viem';
 import type { Account, Address, Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 import type { ChainConfig } from './config';
+import { RpcPool } from './rpc';
 
 export interface Call {
   to: Address;
@@ -95,17 +94,19 @@ export interface ChainBackend {
  */
 const SIMULATION_GAS = 30_000_000n;
 
-export function viemBackend(config: ChainConfig, privateKey: Hex): ChainBackend {
+export function viemBackend(
+  config: ChainConfig,
+  privateKey: Hex,
+  rpc = new RpcPool(config.rpcUrls),
+): ChainBackend {
   const account: Account = privateKeyToAccount(privateKey);
   const chain = defineChain({
     id: config.chainId,
     name: `chain-${config.chainId}`,
     nativeCurrency: { name: 'native', symbol: 'NATIVE', decimals: 18 },
-    rpcUrls: { default: { http: [config.rpcUrl] } },
+    rpcUrls: { default: { http: [config.rpcUrls[0]!] } },
   });
-  const transport = config.rpcUrl.startsWith('ws')
-    ? webSocket(config.rpcUrl)
-    : http(config.rpcUrl, { timeout: 15_000 });
+  const transport = rpc.transport();
   const client = createPublicClient({ chain, transport, pollingInterval: 1_000 });
   const wallet = createWalletClient({ account, chain, transport });
 

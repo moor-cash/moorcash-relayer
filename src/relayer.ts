@@ -7,14 +7,18 @@ import type { Address, Hex } from 'viem';
 import { SimulationError } from './chain';
 import type { Call, ChainBackend, GasFees } from './chain';
 import type { ChainConfig } from './config';
+import { GAS_HEADROOM, clampFee } from './fee';
 import type { Logger } from './log';
 import type { RelayRequest } from './validate';
 
 /** Key of the native coin in the fee document, as the app and @moor/shielded read it. */
 export const NATIVE_FEE_KEY = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
 
-/** Gas limit headroom over the node's estimate, in percent. */
-const GAS_HEADROOM = 120n;
+/**
+ * A fee once quoted is honoured this long after it rises: the wallet reads the quote, then spends up to a minute or two
+ * on the proof that commits to it. The gas check still refuses any transaction it no longer covers.
+ */
+const QUOTE_GRACE_MS = 15 * 60_000;
 /** Jobs are forgotten this long after they were created. */
 const JOB_TTL_MS = 60 * 60_000;
 const MAX_JOBS = 10_000;
@@ -55,6 +59,9 @@ export type ErrorCode =
   | 'unavailable'
   | 'paused'
   | 'not_found'
+  | 'unknown_key'
+  | 'unknown_relayer'
+  | 'relayer_unreachable'
   | 'method_not_allowed'
   | 'internal';
 
@@ -77,6 +84,9 @@ export const HTTP_STATUS: Record<ErrorCode, number> = {
   unavailable: 503,
   paused: 503,
   not_found: 404,
+  unknown_key: 422,
+  unknown_relayer: 404,
+  relayer_unreachable: 502,
   method_not_allowed: 405,
   internal: 500,
 };
@@ -104,6 +114,8 @@ export interface Job {
   code?: 'reverted' | 'dropped';
   reason?: string;
   createdAt: number;
+  /** When a held transaction is due to be sent. */
+  heldUntil?: number;
   calldataHash: Hex;
   nullifiers: readonly bigint[];
   /** What outside the pool can make it revert once mined. */
@@ -124,6 +136,9 @@ export interface RelayStats {
   /** Failed transactions since the last confirmed one. */
   consecutiveFailures: number;
   lastConfirmed: { chainId: number; txHash: Hex } | null;
+  /** Wei of native coin: fees of the confirmed transactions, and gas paid for every mined one, reverted or not. */
+  earned: bigint;
+  gasPaid: bigint;
 }
 
 export interface ChainRuntime {
@@ -154,14 +169,51 @@ export class Relayer {
     failed: 0,
     consecutiveFailures: 0,
     lastConfirmed: null,
+    earned: 0n,
+    gasPaid: 0n,
   };
+  /** Fees quoted on each chain, the current one first; the others with the time they stop being honoured. */
+  private readonly quotes = new Map<number, { fee: bigint; until: number }[]>();
 
-  constructor(private readonly options: RelayerOptions) {}
+  constructor(private readonly options: RelayerOptions) {
+    for (const [chainId, { config }] of options.chains) {
+      this.quotes.set(chainId, [{ fee: config.fee, until: Infinity }]);
+    }
+  }
+
+  /** Quotes `fee` from now on, kept within the operator's range whatever is asked for. */
+  setFee(chainId: number, fee: bigint): void {
+    const chain = this.options.chains.get(chainId);
+    if (!chain) return;
+    const next = clampFee(fee, chain.config.minFee, chain.config.maxFee);
+    const [current, ...older] = this.quotes.get(chainId)!;
+    if (current!.fee === next) return;
+    const now = this.now();
+    this.quotes.set(chainId, [
+      { fee: next, until: Infinity },
+      { fee: current!.fee, until: now + QUOTE_GRACE_MS },
+      ...older.filter((q) => q.until > now),
+    ]);
+  }
+
+  /** The fee quoted now. */
+  fee(chainId: number): bigint {
+    return this.quotes.get(chainId)![0]!.fee;
+  }
+
+  /** The lowest fee still honoured. */
+  private lowestFee(chainId: number): bigint {
+    const now = this.now();
+    return this.quotes
+      .get(chainId)!
+      .filter((q) => q.until > now)
+      .reduce((lowest, { fee }) => min(lowest, fee), this.fee(chainId));
+  }
 
   feeDocument() {
     const fees: Record<string, Record<string, string>> = {};
-    for (const [chainId, { config }] of this.options.chains) {
-      fees[String(chainId)] = { [NATIVE_FEE_KEY]: config.fee.toString() };
+    for (const chainId of this.options.chains.keys()) {
+      fees[String(chainId)] = { [NATIVE_FEE_KEY]: this.fee(chainId).toString() };
     }
     return { version: 1, fees };
   }
@@ -175,11 +227,16 @@ export class Relayer {
     return this.jobs.get(id);
   }
 
-  async relay(request: RelayRequest): Promise<Job> {
+  /**
+   * `holdMs` keeps the transaction here that long before it is sent, so whoever carried the request cannot match its
+   * arrival with a transaction seconds later (ADR-0050 D8). It is checked in full both when it arrives and when it is
+   * due. The job is returned at once, without a hash.
+   */
+  async relay(request: RelayRequest, holdMs = 0): Promise<Job> {
     const chain = this.options.chains.get(request.chainId);
     if (!chain)
       throw new RelayError('unsupported_chain', `chain ${request.chainId} is not served here`);
-    const { config, backend } = chain;
+    const { config } = chain;
     if (!config.pools.includes(request.pool)) {
       throw new RelayError('unsupported_pool', 'this pool is not served here');
     }
@@ -202,9 +259,10 @@ export class Relayer {
     }
     // A swap's route may pay the router a fee of its own, which only the simulation shows.
     const feeInRoute = request.swap !== undefined && config.router !== null;
-    if (!feeInRoute && statedFee(request) < config.fee) {
+    const lowestFee = this.lowestFee(request.chainId);
+    if (!feeInRoute && statedFee(request) < lowestFee) {
       throw new RelayError('fee_too_low', "the relayer fee is below this relayer's quote", {
-        requiredFee: config.fee,
+        requiredFee: this.fee(request.chainId),
       });
     }
     ciphertexts.forEach((ciphertext, i) => {
@@ -223,7 +281,7 @@ export class Relayer {
     const call = router
       ? {
           to: router,
-          data: routerCalldata(request, max(config.fee, statedFee(request))),
+          data: routerCalldata(request, max(lowestFee, statedFee(request))),
           pool: request.pool,
         }
       : { to: request.pool, data: calldata(request), pool: request.pool };
@@ -269,40 +327,96 @@ export class Relayer {
       exposure,
     };
     this.jobs.set(job.id, job);
-    const queuedAt = this.now();
-    job.submission = this.serial(request.chainId, () =>
-      this.submit(chain, call, request, queuedAt),
-    );
     try {
-      job.txHash = await job.submission;
+      if (holdMs > 0) {
+        await this.check(chain, call, request, lowestFee, holdMs);
+        job.heldUntil = this.now() + holdMs;
+        setTimeout(() => void this.sendHeld(chain, call, request, job, lowestFee), holdMs);
+      } else {
+        await this.send(chain, call, request, job, lowestFee);
+      }
     } catch (error) {
       this.jobs.delete(job.id);
       throw error;
     }
-    job.status = 'submitted';
-    this.counters.submitted += 1;
-    this.options.log.info('submitted', { id: job.id, chainId: job.chainId, txHash: job.txHash });
-    void this.watch(backend, job);
     return job;
   }
 
-  private async submit(
-    { config, backend }: ChainRuntime,
+  private async send(
+    chain: ChainRuntime,
     call: Call,
     request: RelayRequest,
+    job: Job,
+    lowestFee: bigint,
+  ): Promise<void> {
+    const queuedAt = this.now();
+    const sent = this.exclusive(job.chainId, () =>
+      this.submit(chain, call, request, lowestFee, queuedAt),
+    );
+    job.submission = sent.then(({ hash }) => hash);
+    // Often nobody waits for it; a refusal reaches the caller through `sent`.
+    job.submission.catch(() => undefined);
+    const { hash, fee } = await sent;
+    job.txHash = hash;
+    job.status = 'submitted';
+    this.counters.submitted += 1;
+    this.options.log.info('submitted', { id: job.id, chainId: job.chainId, txHash: job.txHash });
+    void this.watch(chain.backend, job, fee);
+  }
+
+  private async sendHeld(
+    chain: ChainRuntime,
+    call: Call,
+    request: RelayRequest,
+    job: Job,
+    lowestFee: bigint,
+  ): Promise<void> {
+    try {
+      await this.send(chain, call, request, job, lowestFee);
+    } catch (error) {
+      job.status = 'failed';
+      job.code = 'dropped';
+      job.reason = error instanceof RelayError ? error.code : 'internal';
+      this.options.log.info('held transaction not sent', {
+        id: job.id,
+        chainId: job.chainId,
+        code: job.reason,
+      });
+    }
+  }
+
+  private async submit(
+    chain: ChainRuntime,
+    call: Call,
+    request: RelayRequest,
+    lowestFee: bigint,
     queuedAt: number,
-  ): Promise<Hex> {
-    const { extData } = request;
+  ): Promise<{ hash: Hex; fee: bigint }> {
     if (this.now() - queuedAt > MAX_QUEUE_WAIT_MS) {
       throw new RelayError('unavailable', 'too busy to send this transaction in time');
     }
+    const { gas, gasFees, fee } = await this.check(chain, call, request, lowestFee);
+    try {
+      return { hash: await chain.backend.send(call, gas, gasFees), fee };
+    } catch (error) {
+      throw this.asRelayError(error, chain.config, request);
+    }
+  }
+
+  /** Everything that must hold for this relayer to send `call` now; `holdMs` is how much later it means to. */
+  private async check(
+    { config, backend }: ChainRuntime,
+    call: Call,
+    request: RelayRequest,
+    lowestFee: bigint,
+    holdMs = 0,
+  ): Promise<{ gas: bigint; gasFees: GasFees; fee: bigint }> {
+    const { extData } = request;
     try {
       const now = await backend.blockTimestamp();
-      if (extData.deadline < now + BigInt(this.options.minDeadlineSeconds)) {
-        throw new RelayError(
-          'deadline_too_soon',
-          `the deadline must be at least ${this.options.minDeadlineSeconds} s ahead`,
-        );
+      const ahead = this.options.minDeadlineSeconds + Math.ceil(holdMs / 1000);
+      if (extData.deadline < now + BigInt(ahead)) {
+        throw new RelayError('deadline_too_soon', `the deadline must be at least ${ahead} s ahead`);
       }
       const payee = await this.nativePayee(backend, request);
       if (payee && ((await backend.code(payee)) ?? '0x') !== '0x') {
@@ -323,10 +437,10 @@ export class Relayer {
         maxFeePerGas,
         maxPriorityFeePerGas: min(fees.maxPriorityFeePerGas, maxFeePerGas),
       };
-      const fee = await this.simulatedFee(backend, call, request, gasFees, config);
-      if (fee < config.fee) {
+      const fee = await this.simulatedFee(backend, call, request, gasFees, config, lowestFee);
+      if (fee < lowestFee) {
         throw new RelayError('fee_too_low', "the relayer fee is below this relayer's quote", {
-          requiredFee: config.fee,
+          requiredFee: this.fee(config.chainId),
         });
       }
       const gas = ((await backend.estimateGas(call, gasFees)) * GAS_HEADROOM) / 100n;
@@ -337,7 +451,7 @@ export class Relayer {
       }
       // The worst case: every unit of the gas limit at the highest price the transaction may pay, against the fee the
       // call itself enforces. What the simulation paid can be more, but the route decides that again once mined.
-      if (gas * maxFeePerGas > max(config.fee, statedFee(request))) {
+      if (gas * maxFeePerGas > max(lowestFee, statedFee(request))) {
         throw new RelayError('fee_too_low', 'the relayer fee does not cover the gas right now', {
           requiredFee: gas * maxFeePerGas,
         });
@@ -350,27 +464,31 @@ export class Relayer {
           'this relayer cannot pay for gas right now',
         );
       }
-      return await backend.send(call, gas, gasFees);
+      return { gas, gasFees, fee };
     } catch (error) {
-      if (error instanceof RelayError) throw error;
-      if (error instanceof SimulationError && error.reason === 'FeeBelowMinimum') {
-        throw new RelayError('fee_too_low', "the relayer fee is below this relayer's quote", {
-          requiredFee: max(config.fee, statedFee(request)),
-        });
-      }
-      if (error instanceof SimulationError) {
-        throw new RelayError(
-          'simulation_failed',
-          error.message,
-          error.reason ? { reason: error.reason } : {},
-        );
-      }
-      this.options.log.error('chain call failed', {
-        chainId: config.chainId,
-        error: error instanceof Error ? error.name : 'unknown',
-      });
-      throw new RelayError('unavailable', 'the chain cannot be reached right now');
+      throw this.asRelayError(error, config, request);
     }
+  }
+
+  private asRelayError(error: unknown, config: ChainConfig, request: RelayRequest): RelayError {
+    if (error instanceof RelayError) return error;
+    if (error instanceof SimulationError && error.reason === 'FeeBelowMinimum') {
+      return new RelayError('fee_too_low', "the relayer fee is below this relayer's quote", {
+        requiredFee: max(this.fee(config.chainId), statedFee(request)),
+      });
+    }
+    if (error instanceof SimulationError) {
+      return new RelayError(
+        'simulation_failed',
+        error.message,
+        error.reason ? { reason: error.reason } : {},
+      );
+    }
+    this.options.log.error('chain call failed', {
+      chainId: config.chainId,
+      error: error instanceof Error ? error.name : 'unknown',
+    });
+    return new RelayError('unavailable', 'the chain cannot be reached right now');
   }
 
   /** Runs the call without sending it, and returns the fee it would pay this relayer. */
@@ -379,10 +497,11 @@ export class Relayer {
     call: Call,
     request: RelayRequest,
     gasFees: GasFees,
-    { fee: quote, swapMarginBps: marginBps }: ChainConfig,
+    { swapMarginBps: marginBps }: ChainConfig,
+    lowestFee: bigint,
   ): Promise<bigint> {
     const stated = statedFee(request);
-    const minimum = max(quote, stated);
+    const minimum = max(lowestFee, stated);
     if (!trades(request)) {
       await backend.simulate(call, gasFees);
       return stated;
@@ -408,13 +527,15 @@ export class Relayer {
     return relayerFee;
   }
 
-  private async watch(backend: ChainBackend, job: Job): Promise<void> {
+  private async watch(backend: ChainBackend, job: Job, fee: bigint): Promise<void> {
     try {
       const receipt = await backend.waitForReceipt(job.txHash!, this.options.confirmations);
       job.blockNumber = receipt.blockNumber;
+      this.counters.gasPaid += receipt.gasUsed * receipt.effectiveGasPrice;
       if (receipt.status === 'success') {
         job.status = 'confirmed';
         this.counters.confirmed += 1;
+        this.counters.earned += fee;
         this.counters.consecutiveFailures = 0;
         this.counters.lastConfirmed = { chainId: job.chainId, txHash: job.txHash! };
         this.options.log.info('confirmed', {
@@ -475,8 +596,8 @@ export class Relayer {
     this.counters.consecutiveFailures += 1;
   }
 
-  /** Runs `task` after every earlier task of the same chain has settled. */
-  private serial<T>(chainId: number, task: () => Promise<T>): Promise<T> {
+  /** Runs `task` once everything else this wallet is sending on the chain has gone out, so nonces never clash. */
+  exclusive<T>(chainId: number, task: () => Promise<T>): Promise<T> {
     const previous = this.queues.get(chainId) ?? Promise.resolve();
     const next = previous.then(task, task);
     this.queues.set(

@@ -39,10 +39,12 @@ describe('loadConfig', () => {
     const config = loadConfig(env);
     expect(config.chains.get(31337)).toEqual({
       chainId: 31337,
-      rpcUrl: 'http://127.0.0.1:8545',
+      rpcUrls: ['http://127.0.0.1:8545'],
       pools: [POOL],
       router: null,
       fee: 3_000_000_000_000_000n,
+      minFee: 3_000_000_000_000_000n,
+      maxFee: 3_000_000_000_000_000n,
       maxGasPrice: 50_000_000_000n,
       minBalance: 0n,
       swapMarginBps: 10,
@@ -67,6 +69,8 @@ describe('loadConfig', () => {
   it.each([
     ['no chains', { RELAYER_CHAINS: '' }],
     ['a bad pool', { RELAYER_31337_POOLS: '0x1234' }],
+    ['a fee outside its range', { RELAYER_31337_FEE_MAX: '1' }],
+    ['a stake limit without a registry', { RELAYER_STAKE_DAILY_LIMIT: '1' }],
     ['a fee with decimals', { RELAYER_31337_FEE: '0.003' }],
     ['a short key', { RELAYER_PRIVATE_KEY: '0x1234' }],
     ['both key sources', { RELAYER_PRIVATE_KEY_FILE: '/nonexistent' }],
