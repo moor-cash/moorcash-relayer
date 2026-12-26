@@ -4,7 +4,8 @@ From an empty server to a listed relayer that runs unattended: one container on 
 Cloudflare Tunnel, looked after by the agent. Anyone can follow it, and nobody approves operators: a relayer is listed
 once it has registered and staked.
 
-MOOR runs its own relayer from these files, on a Hetzner server in the EU (ADR-0048). It has no special path: it
+MOOR runs its own relayer from these files, on a Hetzner server in the EU (ADR-0048). Until RelayerRegistry is deployed it
+is the only one the app uses (ADR-0065), and another one gets nothing to send. From then on it has no special path: it
 registers, stakes, burns stake per transaction and is picked by wallets exactly like yours.
 
 ## The short way
