@@ -104,7 +104,7 @@ export function viemBackend(
     rpcUrls: { default: { http: [config.rpcUrls[0]!] } },
   });
   const transport = rpc.transport();
-  const client = createPublicClient({ chain, transport, pollingInterval: 1_000 });
+  const client = createPublicClient({ chain, transport, pollingInterval: 250 });
   const wallet = createWalletClient({ account, chain, transport });
 
   return {
