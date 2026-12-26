@@ -244,6 +244,11 @@ async function startBrokenRelayer(): Promise<NonNullable<typeof broken>> {
       );
       return;
     }
+    // Wallets knock before they hand anything over; this one is up, and breaks on the transaction.
+    if (req.url?.endsWith('/health')) {
+      res.writeHead(200).end();
+      return;
+    }
     req.resume();
     state.posts++;
     if (state.mode === 'silent') return;
