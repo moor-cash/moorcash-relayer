@@ -1,7 +1,10 @@
 /** Gas limit headroom over the node's estimate, in percent. */
 export const GAS_HEADROOM = 120n;
-/** Gas one relayed transaction typically uses (ADR-0048 D5). */
-export const TYPICAL_RELAY_GAS = 1_030_000n;
+/**
+ * Gas the one fee has to carry, whatever it is paid for: a send through the router needs a limit of about 1.35M, a swap
+ * 1.76M, and a swap over more pools somewhat more (ADR-0048 D5).
+ */
+export const RELAY_GAS = 2_000_000n;
 /** viem offers this many percent of the current base fee, so gas may rise before the transaction is mined. */
 const PRICE_HEADROOM = 120n;
 /** A fee this many percent above what is needed comes down; anything closer stays, so quotes do not flicker. */
@@ -17,7 +20,7 @@ export interface FeeInputs {
 }
 
 /**
- * The fee that pays for a typical relay now: its gas plus the margin, and never less than the most that gas could cost,
+ * The fee that pays for any relay now: its gas plus the margin, and never less than the most that gas could cost,
  * which the relayer checks before it sends. The burn comes out of the stake, so the fee carries it as well.
  */
 export function neededFee({ gasPrice, gasPerRelay, marginPercent, burnBps }: FeeInputs): bigint {

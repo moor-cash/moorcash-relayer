@@ -18,7 +18,7 @@ import type { Account, Address, Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 import type { ChainConfig } from './config';
-import { RpcPool } from './rpc';
+import { RpcPool, isEndpointFailure } from './rpc';
 
 export interface Call {
   to: Address;
@@ -91,7 +91,7 @@ export interface ChainBackend {
 }
 
 /**
- * Far above what a swap uses. Without it some nodes assume the whole block's gas limit, which on Robinhood Chain is so
+ * Far above what any relay uses. Without it some nodes assume the whole block's gas limit, which on Robinhood Chain is so
  * large that no hot wallet could pay for it, and refuse the simulation.
  */
 const SIMULATION_GAS = 30_000_000n;
@@ -123,9 +123,15 @@ export function viemBackend(
     },
     async simulate(call, gasFees) {
       try {
-        await client.call({ account: account.address, to: call.to, data: call.data, ...gasFees });
+        await client.call({
+          account: account.address,
+          to: call.to,
+          data: call.data,
+          gas: SIMULATION_GAS,
+          ...gasFees,
+        });
       } catch (error) {
-        throw new SimulationError(revertReason(error));
+        throw simulationFailure(error);
       }
     },
     async simulateTrade(call, gasFees) {
@@ -169,7 +175,7 @@ export function viemBackend(
           ...gasFees,
         });
       } catch (error) {
-        throw new SimulationError(revertReason(error));
+        throw simulationFailure(error);
       }
     },
     async fees() {
@@ -224,6 +230,11 @@ export function viemBackend(
 }
 
 /** The Pool's custom error name from a failed call, when the node returned revert data. */
+/** A node that did not answer says nothing about the call, so only its own refusal counts as one. */
+export function simulationFailure(error: unknown): unknown {
+  return isEndpointFailure(error) ? error : new SimulationError(revertReason(error));
+}
+
 export function revertReason(error: unknown): string | undefined {
   if (!(error instanceof BaseError)) return undefined;
   const found = error.walk((e) => typeof (e as { data?: unknown }).data === 'string');

@@ -94,12 +94,17 @@ function owned(child: ChildProcess, url: string, output: string[]): Process {
   return { url, output, stop };
 }
 
+/** Robinhood Chain's block gas limit, which a node takes for a call that names no gas of its own. */
+const BLOCK_GAS_LIMIT = String(2 ** 50);
+
 /** Anvil with Prague, so the EIP-2537 BLS12-381 precompiles the verifier calls exist. */
 export async function startAnvil(): Promise<Process> {
   const port = await freePort();
-  const child = spawn('anvil', ['--hardfork', 'prague', '--port', String(port), '--silent'], {
-    stdio: 'ignore',
-  });
+  const child = spawn(
+    'anvil',
+    ['--hardfork', 'prague', '--gas-limit', BLOCK_GAS_LIMIT, '--port', String(port), '--silent'],
+    { stdio: 'ignore' },
+  );
   const url = `http://127.0.0.1:${port}`;
   const proc = owned(child, url, []);
   try {

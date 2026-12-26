@@ -23,6 +23,7 @@ import { mnemonicToAccount } from 'viem/accounts';
 import { foundry } from 'viem/chains';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 
+import { RELAY_GAS } from '../../src/fee';
 import { deployPool, deployRegistry } from './deploy';
 import { forgeBuild, forgeBytecode, startAgent, startAnvil } from './local-chain';
 import type { Process } from './local-chain';
@@ -156,8 +157,8 @@ it('runs a relayer from an unlisted wallet to a listed, staked one', async () =>
     return BigInt(fees[foundry.id]![NATIVE_FEE_KEY]!);
   };
   const gasPrice = await client.getGasPrice();
-  expect(await quoted()).toBeGreaterThan(1_030_000n * gasPrice);
-  expect(await quoted()).toBeLessThan(3n * 1_030_000n * gasPrice);
+  expect(await quoted()).toBeGreaterThan(RELAY_GAS * gasPrice);
+  expect(await quoted()).toBeLessThan(2n * RELAY_GAS * gasPrice);
   expect(said('paused')).toBe(false);
   expect(output.join('\n')).not.toContain(toHex(hotWallet.getHdKey().privateKey!).slice(2));
 });

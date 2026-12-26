@@ -116,7 +116,7 @@ token into its own stake; there is no order that pays anyone else, takes stake o
 | `RELAYER_PAUSE_FILE`, `RELAYER_STATS_PORT`          | required  | How the agent pauses and reads the relayer                   |
 | `REGISTRY_RPC_URL`, `REGISTRY_ADDRESS`              |           | Turn on everything about the stake                           |
 | `AGENT_FEE_MARGIN_PERCENT`                          | `10`      | Least profit over the gas used                               |
-| `AGENT_GAS_PER_RELAY`                               | `1030000` | Gas a relayed transaction uses                               |
+| `AGENT_GAS_PER_RELAY`                               | `2000000` | Gas the fee has to cover, a swap included                    |
 | `AGENT_STAKE_TARGET_PERCENT`                        | `150`     | What a top-up brings the stake to, in percent of the minimum |
 | `AGENT_MAX_FAILED_SUBMISSIONS`                      | `3`       | Failures in a row before it pauses                           |
 | `AGENT_CHECK_INTERVAL_SECONDS`                      | `60`      | Time between checks                                          |

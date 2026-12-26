@@ -262,10 +262,8 @@ export class Relayer {
         { reason: 'router_required' },
       );
     }
-    // A swap's route may pay the router a fee of its own, which only the simulation shows.
-    const feeInRoute = request.swap !== undefined && config.router !== null;
     const lowestFee = this.lowestFee(request.chainId);
-    if (!feeInRoute && statedFee(request) < lowestFee) {
+    if (!feeInRoute(request, config) && statedFee(request) < lowestFee) {
       throw new RelayError('fee_too_low', "the relayer fee is below this relayer's quote", {
         requiredFee: this.fee(request.chainId),
       });
@@ -282,10 +280,10 @@ export class Relayer {
       throw new RelayError('ciphertext_mismatch', 'surplusCiphertext does not match its hash');
     }
 
-    // The transaction itself, without the limit on the burn, which follows a price and would tell a retry apart.
+    // The transaction itself, without the limits this relayer adds: they follow prices and would tell a retry apart.
     const minFee = max(lowestFee, statedFee(request));
     const calldataHash = keccak256(
-      config.router ? routerCalldata(request, minFee, 0n) : calldata(request),
+      config.router ? routerCalldata(request, 0n, 0n) : calldata(request),
     );
     // Read before the jobs are looked through: from there to the queue nothing may wait, or a retry would slip in.
     const call = await this.callFor(chain, request, minFee);
@@ -414,22 +412,26 @@ export class Relayer {
     if (this.now() - queuedAt > MAX_QUEUE_WAIT_MS) {
       throw new RelayError('unavailable', 'too busy to send this transaction in time');
     }
-    const { gas, gasFees, fee } = await this.check(chain, call, request, lowestFee);
+    const { checked, gas, gasFees, fee } = await this.check(chain, call, request, lowestFee);
     try {
-      return { hash: await chain.backend.send(call, gas, gasFees), fee };
+      return { hash: await chain.backend.send(checked, gas, gasFees), fee };
     } catch (error) {
       throw this.asRelayError(error, chain.config, request);
     }
   }
 
-  /** Everything that must hold for this relayer to send `call` now; `holdMs` is how much later it means to. */
+  /**
+   * Everything that must hold for this relayer to send `call` now; `holdMs` is how much later it means to. `checked` is
+   * the call to send: `call`, or the same one insisting on a higher fee.
+   */
   private async check(
-    { config, backend }: ChainRuntime,
+    chain: ChainRuntime,
     call: Call,
     request: RelayRequest,
     lowestFee: bigint,
     holdMs = 0,
-  ): Promise<{ gas: bigint; gasFees: GasFees; fee: bigint }> {
+  ): Promise<{ checked: Call; gas: bigint; gasFees: GasFees; fee: bigint }> {
+    const { config, backend } = chain;
     const { extData } = request;
     try {
       const now = await backend.blockTimestamp();
@@ -469,21 +471,29 @@ export class Relayer {
         });
       }
       // The worst case: every unit of the gas limit at the highest price the transaction may pay, against the fee the
-      // call itself enforces. What the simulation paid can be more, but the route decides that again once mined.
-      if (gas * maxFeePerGas > max(lowestFee, statedFee(request))) {
-        throw new RelayError('fee_too_low', 'the relayer fee does not cover the gas right now', {
-          requiredFee: gas * maxFeePerGas,
-        });
+      // call itself enforces.
+      const cost = gas * maxFeePerGas;
+      let checked = call;
+      if (cost > max(lowestFee, statedFee(request))) {
+        // A swap names no fee, so its call insists on the lowest quote still honoured, which after a rise is the old one.
+        // Where the route pays enough, the call insists on the gas instead: the route decides the fee again once mined.
+        const required = withMargin(cost, config.swapMarginBps);
+        if (!feeInRoute(request, config) || fee < required) {
+          throw new RelayError('fee_too_low', 'the relayer fee does not cover the gas right now', {
+            requiredFee: feeInRoute(request, config) ? required : cost,
+          });
+        }
+        checked = await this.callFor(chain, request, cost);
       }
       const balance = await backend.balance();
-      if (balance < gas * maxFeePerGas + config.minBalance) {
+      if (balance < cost + config.minBalance) {
         this.options.log.warn('hot wallet balance too low', { chainId: config.chainId });
         throw new RelayError(
           'insufficient_relayer_balance',
           'this relayer cannot pay for gas right now',
         );
       }
-      return { gas, gasFees, fee };
+      return { checked, gas, gasFees, fee };
     } catch (error) {
       throw this.asRelayError(error, config, request);
     }
@@ -708,6 +718,11 @@ function statedFee(request: RelayRequest): bigint {
   return request.extData.relayerFee + (request.terms?.fee ?? 0n);
 }
 
+/** A swap's route may pay the router a fee of its own, which only the simulation shows. */
+function feeInRoute(request: RelayRequest, config: ChainConfig): boolean {
+  return request.swap !== undefined && config.router !== null;
+}
+
 /**
  * The code outside the pool a transaction runs, which can make it revert once mined after the simulation passed: a
  * market it trades in, or the token and recipient of a payout. A private send runs none.
@@ -745,13 +760,18 @@ function checkMargin(
   what: string,
   above: string,
 ): void {
-  if (result * 10_000n < minimum * (10_000n + BigInt(marginBps))) {
+  if (result < withMargin(minimum, marginBps)) {
     throw new RelayError(
       'simulation_failed',
       `${what} runs less than ${marginBps / 100}% above ${above}; widen the price protection or send it yourself`,
       { reason: 'slippage_too_tight' },
     );
   }
+}
+
+/** `marginBps` above `amount`, rounded up. */
+function withMargin(amount: bigint, marginBps: number): bigint {
+  return (amount * (10_000n + BigInt(marginBps)) + 9_999n) / 10_000n;
 }
 
 function revertKey(chainId: number, nullifier: bigint): string {

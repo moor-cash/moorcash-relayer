@@ -2,8 +2,10 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { ExecutionRevertedError, TimeoutError } from 'viem';
 import { describe, expect, it } from 'vitest';
 
+import { SimulationError, simulationFailure } from '../src/chain';
 import { ConfigError, loadConfig } from '../src/config';
 import { createLogger } from '../src/log';
 import { RateLimiter } from '../src/rate-limit';
@@ -153,5 +155,13 @@ describe('createLogger', () => {
     const entry = JSON.parse(lines[0]!) as Record<string, unknown>;
     expect(entry).toMatchObject({ level: 'info', msg: 'x', id: 'j', relayer: '0xabc', fee: '5' });
     expect(Object.keys(entry).sort()).toEqual(['fee', 'id', 'level', 'msg', 'relayer', 'time']);
+  });
+});
+
+describe('a trial run that fails', () => {
+  it('counts as a refusal only when the chain gave one', () => {
+    const silent = new TimeoutError({ body: {}, url: 'http://127.0.0.1:8545' });
+    expect(simulationFailure(silent)).toBe(silent);
+    expect(simulationFailure(new ExecutionRevertedError())).toBeInstanceOf(SimulationError);
   });
 });

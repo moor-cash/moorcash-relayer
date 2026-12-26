@@ -14,7 +14,7 @@ import {
   wei,
 } from '../config';
 import type { ChainConfig } from '../config';
-import { TYPICAL_RELAY_GAS } from '../fee';
+import { RELAY_GAS } from '../fee';
 
 export interface AgentConfig {
   /** The relayer's public origin, as registered in RelayerRegistry, without a trailing slash. */
@@ -57,7 +57,7 @@ type Env = Record<string, string | undefined>;
  *   AGENT_MAX_FAILED_SUBMISSIONS=3                optional
  *   AGENT_ALLOW_UNSTAKE=false                     optional
  *   AGENT_FEE_MARGIN_PERCENT=10                   optional
- *   AGENT_GAS_PER_RELAY=1030000                   optional
+ *   AGENT_GAS_PER_RELAY=2000000                   optional
  *   AGENT_STAKE_TARGET_PERCENT=150                optional, percent of minStake
  *   AGENT_TELEGRAM_TOKEN_FILE=/run/secrets/...    optional, with AGENT_TELEGRAM_OWNER
  *   AGENT_TELEGRAM_OWNER=123456789                the owner's Telegram user id
@@ -104,7 +104,7 @@ export function loadAgentConfig(env: Env = process.env): AgentConfig {
       1_000,
     ),
     gasPerRelay: integer(
-      env.AGENT_GAS_PER_RELAY ?? String(TYPICAL_RELAY_GAS),
+      env.AGENT_GAS_PER_RELAY ?? String(RELAY_GAS),
       'AGENT_GAS_PER_RELAY',
       100_000,
       6_000_000,

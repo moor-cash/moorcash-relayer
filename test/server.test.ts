@@ -645,6 +645,24 @@ describe('a fee paid out of the amount', () => {
     expect(chain.sent).toHaveLength(1);
   });
 
+  it('has a swap insist on the gas once that is above the quote, when its route pays enough', async () => {
+    const chain = new FakeChain();
+    chain.gas = 900_000n;
+    const cost = 1_080_000n * 4n * GWEI;
+    const required = (cost * 10_010n) / 10_000n;
+    const { post } = await startRouted(chain);
+    const body = swapRelayBody();
+    body.extData.relayerFee = '0';
+    chain.routerFee = required - 1n;
+    expect(await errorOf(await post(body))).toMatchObject({
+      code: 'fee_too_low',
+      requiredFee: required.toString(),
+    });
+    chain.routerFee = required;
+    expect((await post(body)).status).toBe(200);
+    expect(routerCall(chain).args[5]).toBe(cost);
+  });
+
   it('puts no more gas than its limit on one transaction, whatever fee it states', async () => {
     const chain = new FakeChain();
     chain.routerFee = FEE * 1_000n;

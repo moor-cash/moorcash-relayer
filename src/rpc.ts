@@ -86,7 +86,7 @@ async function alreadySent(request: Request, { method, params }: RpcCall): Promi
   return found ? hash : null;
 }
 
-function isEndpointFailure(error: unknown): boolean {
+export function isEndpointFailure(error: unknown): boolean {
   return (
     error instanceof BaseError &&
     error.walk((e) => ENDPOINT_FAILURES.has((e as Error).name)) !== null
