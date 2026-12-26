@@ -262,12 +262,6 @@ export class Relayer {
         { reason: 'router_required' },
       );
     }
-    const lowestFee = this.lowestFee(request.chainId);
-    if (!feeInRoute(request, config) && statedFee(request) < lowestFee) {
-      throw new RelayError('fee_too_low', "the relayer fee is below this relayer's quote", {
-        requiredFee: this.fee(request.chainId),
-      });
-    }
     ciphertexts.forEach((ciphertext, i) => {
       if (keccak256(ciphertext) !== extData.ciphertextHashes[i]) {
         throw new RelayError('ciphertext_mismatch', `ciphertexts[${i}] does not match its hash`);
@@ -281,10 +275,22 @@ export class Relayer {
     }
 
     // The transaction itself, without the limits this relayer adds: they follow prices and would tell a retry apart.
-    const minFee = max(lowestFee, statedFee(request));
     const calldataHash = keccak256(
       config.router ? routerCalldata(request, 0n, 0n) : calldata(request),
     );
+    // Before anything that changes with prices or the node: a refusal tells the sender that it was never sent.
+    const known = this.jobOf(calldataHash);
+    if (known) {
+      await known.submission;
+      return known;
+    }
+    const lowestFee = this.lowestFee(request.chainId);
+    if (!feeInRoute(request, config) && statedFee(request) < lowestFee) {
+      throw new RelayError('fee_too_low', "the relayer fee is below this relayer's quote", {
+        requiredFee: this.fee(request.chainId),
+      });
+    }
+    const minFee = max(lowestFee, statedFee(request));
     // Read before the jobs are looked through: from there to the queue nothing may wait, or a retry would slip in.
     const call = await this.callFor(chain, request, minFee);
     this.sweep();
@@ -301,13 +307,14 @@ export class Relayer {
         { reason: 'swap_reverted' },
       );
     }
+    // Looked up again, since the same transaction may have come in twice while the call was made.
+    const twin = this.jobOf(calldataHash);
+    if (twin) {
+      await twin.submission;
+      return twin;
+    }
     for (const job of this.jobs.values()) {
       if (job.status === 'failed') continue;
-      // The same transaction again (a client retrying after a lost answer) gets the same job back, once it is sent.
-      if (job.calldataHash === calldataHash) {
-        await job.submission;
-        return job;
-      }
       if (job.nullifiers.some((n) => request.transaction.nullifiers.includes(n))) {
         throw new RelayError(
           'conflict',
@@ -341,6 +348,14 @@ export class Relayer {
       throw error;
     }
     return job;
+  }
+
+  /** The job of this very transaction: a client that lost the answer sends it again, and gets the same one back. */
+  private jobOf(calldataHash: Hex): Job | undefined {
+    for (const job of this.jobs.values()) {
+      if (job.status !== 'failed' && job.calldataHash === calldataHash) return job;
+    }
+    return undefined;
   }
 
   /** The call this relayer sends for `request`: through the relay router where the chain has one. */

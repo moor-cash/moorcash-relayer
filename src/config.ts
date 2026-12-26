@@ -42,7 +42,7 @@ export interface Config {
   privateKey: Hex;
   host: string;
   port: number;
-  /** POST /v1/relay requests per client per minute. */
+  /** POST /v1/relay requests per client per minute. People on one phone network or office line are one client. */
   relayRateLimit: number;
   /** Carry other relayers' sealed requests (ADR-0050 D2). Needs `registry`, which says who they are. */
   forward: boolean;
@@ -130,7 +130,7 @@ export function loadConfig(env: Env = process.env): Config {
     privateKey: readPrivateKey(env),
     host: env.RELAYER_HOST ?? '127.0.0.1',
     port: integer(env.RELAYER_PORT ?? '8080', 'RELAYER_PORT', 0, 65_535),
-    relayRateLimit: integer(env.RELAYER_RATE_LIMIT ?? '6', 'RELAYER_RATE_LIMIT', 1, 10_000),
+    relayRateLimit: integer(env.RELAYER_RATE_LIMIT ?? '30', 'RELAYER_RATE_LIMIT', 1, 10_000),
     readRateLimit: integer(
       env.RELAYER_READ_RATE_LIMIT ?? '120',
       'RELAYER_READ_RATE_LIMIT',

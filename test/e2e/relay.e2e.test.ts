@@ -358,8 +358,6 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
       RELAYER_31337_MAX_GAS_PRICE: parseEther('0.0000001').toString(),
       RELAYER_PRIVATE_KEY: privateKeyOf(5),
       RELAYER_LOG_LEVEL: 'debug',
-      // These tests send more than the default six a minute.
-      RELAYER_RATE_LIMIT: '60',
     });
     broken = await startBrokenRelayer();
 

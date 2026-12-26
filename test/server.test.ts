@@ -193,6 +193,24 @@ describe('POST /v1/relay', () => {
     expect(chain.sent).toHaveLength(1);
   });
 
+  it('knows a retry even when it would turn the same transaction down now', async () => {
+    const routed = { ...chainConfig, router: ROUTER, maxFee: FEE * 2n };
+    const { chain, post, relayer } = await start(undefined, undefined, routed);
+    const first = (await (await post(relayBody())).json()) as { id: string };
+    relayer.setFee(CHAIN_ID, FEE * 2n);
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 16 * 60_000 });
+    try {
+      const fresh = await post(relayBody({ deadline: '1900000900' }));
+      expect(await errorOf(fresh)).toMatchObject({ code: 'fee_too_low' });
+      chain.burnOf = () => Promise.reject(new Error('the node is gone'));
+      const again = (await (await post(relayBody())).json()) as { id: string };
+      expect(again.id).toBe(first.id);
+      expect(chain.sent).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('returns the same job for the same transaction and refuses another spending the same notes', async () => {
     const { chain, post } = await start();
     const first = (await (await post(relayBody())).json()) as { id: string };
