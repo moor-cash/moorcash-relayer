@@ -239,7 +239,8 @@ Success, HTTP 200:
 { "id": "5f0c1c8e9b7a4d2e8f6a1b3c4d5e6f70", "txHash": "0x..." }
 ```
 
-The transaction is in the node's mempool when this answer is sent. Posting the same body again returns the same `id`
+The transaction has been handed to the node when this answer is sent. Where the node lost its answer, it may not have
+arrived: `status` tells. Posting the same body again returns the same `id`
 and `txHash`, waiting for the first request to be sent if it is still in progress.
 
 ### Front-running
