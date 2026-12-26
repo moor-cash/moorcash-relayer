@@ -4,7 +4,7 @@ From an empty server to a listed relayer that runs unattended: one container on 
 Cloudflare Tunnel, looked after by the agent. Anyone can follow it, and nobody approves operators: a relayer is listed
 once it has registered and staked.
 
-MOOR runs its own relayer from these files, on one small server in the EU (ADR-0048). Until RelayerRegistry is deployed it
+MOOR runs its own relayer from these files, on one small server (ADR-0048). Until RelayerRegistry is deployed it
 is the only one the app uses (ADR-0065), and another one gets nothing to send. From then on it has no special path: it
 registers, stakes, burns stake per transaction and is picked by wallets exactly like yours.
 
@@ -36,8 +36,8 @@ here can send them on to anyone.
 
 ## 1. Server
 
-1. Create a small server (2 GB of memory) in an EU location at any provider, with a current Debian or Ubuntu image and SSH
-   keys only.
+1. Create a small server (2 GB of memory) at any provider, with a current Debian or Ubuntu image and SSH keys only. Any
+   country works; we recommend the EU, where the law protects personal data strictly.
 2. Attach the provider's firewall in front of it, one that allows no inbound traffic except SSH, and SSH only from where you work. The
    tunnel needs outbound traffic only.
 3. Install Docker Engine with the compose plugin from Docker's own packages.
