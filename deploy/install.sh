@@ -13,9 +13,9 @@ DIR=${MOOR_RELAYER_DIR:-/opt/moor-relayer}
 
 CHAIN=4663
 RPC=https://rpc.mainnet.chain.robinhood.com
-POOL=0x9e137aE1aCF09fEF18705cB0c497f51672822035
-# Filled in once these contracts are live. Until then a relayer runs, but no wallet can find it.
-ROUTER=
+POOL=0x00000000333a85a114daE0eC29c4A626caEcd1bd
+ROUTER=0xCd8b4D4b1784Fbe79fFC458F4a7548ef48f39aa1
+# Filled in once the registry is live. Until then wallets know only the relayer their app was built with.
 REGISTRY=
 
 say() { printf '%s\n' "$*"; }
@@ -116,8 +116,8 @@ main() {
 
   if [ -z "$REGISTRY" ]; then
     title 'Before you start'
-    say 'The relayer registry is not live yet. You can set everything up now, but wallets find relayers through'
-    say 'the registry, so this one gets nothing to send until the registry is live and you have staked.'
+    say 'The relayer registry is not live yet. Until it is, an app sends only through the relayer named in its own'
+    say 'settings. Any other relayer gets nothing to send until the registry is live and it has staked.'
     yes_to 'Set it up anyway' n || die 'Nothing was changed.'
   fi
 
