@@ -7,7 +7,7 @@ import type { Address, Hex } from 'viem';
 import { SimulationError } from './chain';
 import type { Call, ChainBackend, GasFees } from './chain';
 import type { ChainConfig } from './config';
-import { GAS_HEADROOM, clampFee } from './fee';
+import { GAS_HEADROOM, RELAY_GAS, clampFee } from './fee';
 import type { Logger } from './log';
 import type { RelayRequest } from './validate';
 
@@ -458,7 +458,21 @@ export class Relayer {
         maxFeePerGas,
         maxPriorityFeePerGas: min(fees.maxPriorityFeePerGas, maxFeePerGas),
       };
-      const fee = await this.simulatedFee(backend, call, request, gasFees, config, lowestFee);
+      // Looked at first: a node also refuses to run what the wallet could not pay for, and that would read as a fault of
+      // the transaction.
+      const balance = await backend.balance();
+      if (balance < RELAY_GAS * maxFeePerGas + config.minBalance) throw this.walletTooLow(config);
+      const simulationGas =
+        maxFeePerGas > 0n ? min(MAX_RELAY_GAS, balance / maxFeePerGas) : MAX_RELAY_GAS;
+      const fee = await this.simulatedFee(
+        backend,
+        call,
+        request,
+        gasFees,
+        config,
+        lowestFee,
+        simulationGas,
+      );
       if (fee < lowestFee) {
         throw new RelayError('fee_too_low', "the relayer fee is below this relayer's quote", {
           requiredFee: this.fee(config.chainId),
@@ -485,18 +499,19 @@ export class Relayer {
         }
         checked = await this.callFor(chain, request, cost);
       }
-      const balance = await backend.balance();
-      if (balance < cost + config.minBalance) {
-        this.options.log.warn('hot wallet balance too low', { chainId: config.chainId });
-        throw new RelayError(
-          'insufficient_relayer_balance',
-          'this relayer cannot pay for gas right now',
-        );
-      }
+      if (balance < cost + config.minBalance) throw this.walletTooLow(config);
       return { checked, gas, gasFees, fee };
     } catch (error) {
       throw this.asRelayError(error, config, request);
     }
+  }
+
+  private walletTooLow({ chainId }: ChainConfig): RelayError {
+    this.options.log.warn('hot wallet balance too low', { chainId });
+    return new RelayError(
+      'insufficient_relayer_balance',
+      'this relayer cannot pay for gas right now',
+    );
   }
 
   private asRelayError(error: unknown, config: ChainConfig, request: RelayRequest): RelayError {
@@ -528,14 +543,15 @@ export class Relayer {
     gasFees: GasFees,
     { swapMarginBps: marginBps }: ChainConfig,
     lowestFee: bigint,
+    simulationGas: bigint,
   ): Promise<bigint> {
     const stated = statedFee(request);
     const minimum = max(lowestFee, stated);
     if (!trades(request)) {
-      await backend.simulate(call, gasFees);
+      await backend.simulate(call, gasFees, simulationGas);
       return stated;
     }
-    const { amountOut, relayerFee } = await backend.simulateTrade(call, gasFees);
+    const { amountOut, relayerFee } = await backend.simulateTrade(call, gasFees, simulationGas);
     if (request.swap) {
       if (amountOut === undefined) throw new SimulationError('SwapExecuted missing');
       checkMargin(amountOut, request.swap.data.minOut, marginBps, "the swap's output", 'minOut');

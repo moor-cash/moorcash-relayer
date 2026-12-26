@@ -279,6 +279,8 @@ describe('POST /v1/relay', () => {
     });
     chain.feeQuote = { gasPrice: 2n * GWEI, maxFeePerGas: 4n * GWEI, maxPriorityFeePerGas: GWEI };
     chain.wallet = 1000n;
+    // A node turns down what the wallet could not pay for, as it does a transaction that would revert.
+    chain.revert = undefined;
     expect(await errorOf(await post(relayBody()))).toMatchObject({
       status: 503,
       code: 'insufficient_relayer_balance',

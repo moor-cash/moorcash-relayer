@@ -71,14 +71,15 @@ export interface ChainBackend {
   code(address: Address): Promise<Hex | undefined>;
   /**
    * eth_call from the hot wallet at the gas price the transaction will pay, so a contract that checks
-   * `tx.gasprice` sees what it will see once mined; throws SimulationError when it reverts.
+   * `tx.gasprice` sees what it will see once mined; throws SimulationError when it reverts. `gas` is always named: some
+   * nodes otherwise assume the whole block's limit, which on Robinhood Chain is more than any wallet could pay for.
    */
-  simulate(call: Call, gasFees: GasFees): Promise<void>;
+  simulate(call: Call, gasFees: GasFees, gas: bigint): Promise<void>;
   /**
    * `simulate` for a call that trades, through eth_simulateV1 so the events come back: they tell how far above its
    * minimums the trade runs right now.
    */
-  simulateTrade(call: Call, gasFees: GasFees): Promise<Simulated>;
+  simulateTrade(call: Call, gasFees: GasFees, gas: bigint): Promise<Simulated>;
   estimateGas(call: Call, gasFees: GasFees): Promise<bigint>;
   fees(): Promise<FeeQuote>;
   balance(): Promise<bigint>;
@@ -89,12 +90,6 @@ export interface ChainBackend {
   send(call: Call, gas: bigint, fees: GasFees): Promise<Hex>;
   waitForReceipt(hash: Hex, confirmations: number): Promise<Receipt>;
 }
-
-/**
- * Far above what any relay uses. Without it some nodes assume the whole block's gas limit, which on Robinhood Chain is so
- * large that no hot wallet could pay for it, and refuse the simulation.
- */
-const SIMULATION_GAS = 30_000_000n;
 
 export function viemBackend(
   config: ChainConfig,
@@ -121,20 +116,20 @@ export function viemBackend(
     code(address) {
       return client.getCode({ address });
     },
-    async simulate(call, gasFees) {
+    async simulate(call, gasFees, gas) {
       try {
         await client.call({
           account: account.address,
           to: call.to,
           data: call.data,
-          gas: SIMULATION_GAS,
+          gas,
           ...gasFees,
         });
       } catch (error) {
         throw simulationFailure(error);
       }
     },
-    async simulateTrade(call, gasFees) {
+    async simulateTrade(call, gasFees, gas) {
       const [block] = await client.simulateBlocks({
         blocks: [
           {
@@ -143,7 +138,7 @@ export function viemBackend(
                 account: account.address,
                 to: call.to,
                 data: call.data,
-                gas: SIMULATION_GAS,
+                gas,
                 ...gasFees,
               },
             ],
@@ -229,12 +224,12 @@ export function viemBackend(
   };
 }
 
-/** The Pool's custom error name from a failed call, when the node returned revert data. */
 /** A node that did not answer says nothing about the call, so only its own refusal counts as one. */
 export function simulationFailure(error: unknown): unknown {
   return isEndpointFailure(error) ? error : new SimulationError(revertReason(error));
 }
 
+/** The Pool's custom error name from a failed call, when the node returned revert data. */
 export function revertReason(error: unknown): string | undefined {
   if (!(error instanceof BaseError)) return undefined;
   const found = error.walk((e) => typeof (e as { data?: unknown }).data === 'string');
