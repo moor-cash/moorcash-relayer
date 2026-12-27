@@ -8,9 +8,10 @@ import { describe, expect, it } from 'vitest';
 import { SimulationError, simulationFailure } from '../src/chain';
 import { ConfigError, loadConfig } from '../src/config';
 import { createLogger } from '../src/log';
+import { openingFees } from '../src/opening';
 import { RateLimiter } from '../src/rate-limit';
 import { ValidationError, parseRelayRequest } from '../src/validate';
-import { POOL, relayBody } from './helpers';
+import { CHAIN_ID, FakeChain, GWEI, POOL, ROUTER, chainConfig, relayBody } from './helpers';
 
 // A throwaway key for parsing tests (keccak of a label would do as well); it never signs anything.
 const KEY = `0x${'42'.repeat(32)}`;
@@ -134,6 +135,43 @@ describe('RateLimiter', () => {
     now = 60_000;
     expect(limiter.take('a')).toBe(0);
     expect(limiter.size).toBe(1);
+  });
+});
+
+describe('the fee a relayer opens at', () => {
+  const log = createLogger('info', () => undefined);
+  const range = { ...chainConfig, minFee: 10n ** 13n, maxFee: 10n ** 16n, fee: 10n ** 13n };
+  const open = (config = range, backend = new FakeChain(), timeoutMs = 50) =>
+    openingFees(new Map([[CHAIN_ID, { config, backend }]]), log, timeoutMs).then((f) =>
+      f.get(CHAIN_ID),
+    );
+
+  it('is what gas calls for now, not the floor of its range', async () => {
+    // 2,000,000 gas at 2 gwei, with room for a dearer limit and a dearer block (120% each).
+    expect(await open()).toBe(5_800_000_000_000_000n);
+  });
+
+  it('carries the burn of the router', async () => {
+    const backend = new FakeChain();
+    backend.burnBps = 5_000n;
+    backend.feeQuote = { ...backend.feeQuote, gasPrice: GWEI };
+    expect(await open({ ...range, router: ROUTER }, backend)).toBe(5_800_000_000_000_000n);
+  });
+
+  it('stays inside the range', async () => {
+    const backend = new FakeChain();
+    backend.feeQuote = { ...backend.feeQuote, gasPrice: 100n * GWEI };
+    expect(await open(range, backend)).toBe(10n ** 16n);
+  });
+
+  it('is left alone without a range, or when the node fails or hangs', async () => {
+    expect(await open(chainConfig)).toBeUndefined();
+    const failing = new FakeChain();
+    failing.fees = () => Promise.reject(new Error('down'));
+    expect(await open(range, failing)).toBeUndefined();
+    const hanging = new FakeChain();
+    hanging.fees = () => new Promise(() => undefined);
+    expect(await open(range, hanging)).toBeUndefined();
   });
 });
 

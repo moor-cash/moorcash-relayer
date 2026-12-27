@@ -97,8 +97,9 @@ Fill in `.env`:
 - `RELAYER_4663_RPC_URL`, `RELAYER_4663_POOLS`, `RELAYER_4663_ROUTER` for Robinhood Chain.
 - `RELAYER_4663_RPC_URL` takes several endpoints, best first. With only one, an outage of that endpoint is an outage of
   your relayer.
-- `RELAYER_4663_FEE_MIN` and `RELAYER_4663_FEE_MAX`: the range the agent sets the fee in, and `RELAYER_4663_FEE` within it,
-  the fee it starts from. The fee covers gas and the router's stake burn; it is not set to undercut anyone.
+- `RELAYER_4663_FEE_MIN` and `RELAYER_4663_FEE_MAX`: the range the agent sets the fee in. The relayer starts at what gas calls
+  for, and at `RELAYER_4663_FEE`, which lies within the range, only while no node answers. The fee covers gas and the
+  router's stake burn; it is not set to undercut anyone.
 - `RELAYER_STAKE_DAILY_LIMIT`: the most MOOR, in base units, that may go from the wallet into the stake in 24 hours. Leave
   it at 0 to do that yourself.
 - `RELAYER_4663_MAX_GAS_PRICE` and `RELAYER_4663_MIN_BALANCE`: what you are willing to lose in a bad hour, and the

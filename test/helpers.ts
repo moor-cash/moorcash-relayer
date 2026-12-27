@@ -200,6 +200,9 @@ export class FakeChain implements ChainBackend {
   burnOf(_router: Address, fee: bigint) {
     return Promise.resolve((fee * this.burnBps) / 10_000n);
   }
+  burnShare() {
+    return Promise.resolve(Number(this.burnBps));
+  }
   send(call: Call, gas: bigint, fees: { maxFeePerGas: bigint }): Promise<Hex> {
     this.sent.push({ call, gas, maxFeePerGas: fees.maxFeePerGas });
     const hash: Hex = `0x${this.sent.length.toString(16).padStart(64, '0')}`;

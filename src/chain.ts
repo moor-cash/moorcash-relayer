@@ -87,6 +87,8 @@ export interface ChainBackend {
   balance(): Promise<bigint>;
   /** What a relay paying `fee` through `router` burns of the stake right now; zero for a router that burns nothing. */
   burnOf(router: Address, fee: bigint): Promise<bigint>;
+  /** The share of a fee whose worth in stake `router` burns, in basis points. */
+  burnShare(router: Address): Promise<number>;
   send(call: Call, gas: bigint, fees: GasFees): Promise<Hex>;
   waitForReceipt(hash: Hex, confirmations: number): Promise<Receipt>;
 }
@@ -200,6 +202,9 @@ export function viemBackend(
         functionName: 'burnAmount',
         args: [fee],
       });
+    },
+    burnShare(router) {
+      return client.readContract({ address: router, abi: moorRelayAbi, functionName: 'burnBps' });
     },
     async send(call, gas, fees) {
       const request = await wallet.prepareTransactionRequest({

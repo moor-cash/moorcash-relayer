@@ -6,6 +6,7 @@ import { ConfigError, loadConfig } from './config';
 import { Directory } from './directory';
 import { Forwarder } from './forwarder';
 import { createLogger } from './log';
+import { openingFees } from './opening';
 import { carryOut } from './orders';
 import { connect } from './registry';
 import { Relayer } from './relayer';
@@ -16,7 +17,7 @@ import { createRelayServer } from './server';
 import { StakeKeeper } from './stake';
 import { STATS_HOST, createStatsServer } from './stats';
 
-function main(): void {
+async function main(): Promise<void> {
   let config;
   try {
     config = loadConfig();
@@ -41,6 +42,11 @@ function main(): void {
     confirmations: config.confirmations,
     log,
   });
+  // Only a process started by the agent has a channel to it, and only the agent moves the fee afterwards. Fees quoted
+  // before a restart stay good, since the configured one is honoured for a while longer.
+  if (process.send) {
+    for (const [chainId, fee] of await openingFees(chains, log)) relayer.setFee(chainId, fee);
+  }
   const signer = privateKeyToAccount(config.privateKey);
   const { registry, stakeFile, stakeDailyLimit } = config;
   const registryRpc = registry && new RpcPool(registry.rpcUrls).transport();
@@ -104,7 +110,6 @@ function main(): void {
     });
   });
 
-  // Only a process started by the agent has a channel to it.
   if (process.send) {
     const publicUrl = process.env.AGENT_PUBLIC_URL ?? '';
     process.on('message', (message) => {
@@ -134,4 +139,4 @@ function main(): void {
   process.once('SIGTERM', () => stop('SIGTERM'));
 }
 
-main();
+void main();
