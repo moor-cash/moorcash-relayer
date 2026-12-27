@@ -85,8 +85,6 @@ export interface ChainBackend {
   estimateGas(call: Call, gasFees: GasFees): Promise<bigint>;
   fees(): Promise<FeeQuote>;
   balance(): Promise<bigint>;
-  /** Native coin held by `address`. */
-  balanceOf(address: Address): Promise<bigint>;
   /** What a relay paying `fee` through `router` burns of the stake right now; zero for a router that burns nothing. */
   burnOf(router: Address, fee: bigint): Promise<bigint>;
   send(call: Call, gas: bigint, fees: GasFees): Promise<Hex>;
@@ -194,9 +192,6 @@ export function viemBackend(
     },
     balance() {
       return client.getBalance({ address: account.address });
-    },
-    balanceOf(address) {
-      return client.getBalance({ address });
     },
     burnOf(router, fee) {
       return client.readContract({

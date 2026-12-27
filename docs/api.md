@@ -161,10 +161,9 @@ this until ADR-0030's open point on the swap simulation step is ruled on:
   `minOut * (10000 + RELAYER_<chainId>_SWAP_MARGIN_BPS) / 10000` (default 10, so 0.10% above `minOut`). A swap made
   with the app's default 0.50% price protection clears it; one with `minOut` at the quote itself does not. A chain
   whose RPC lacks `eth_simulateV1` cannot relay swaps (`unavailable`).
-- A swap that reverted once mined is remembered by its nullifiers for 24 hours (in memory, per relayer). A swap
-  spending any of them is refused in that time with `unsupported_transaction`, reason `swap_reverted`. Private sends
-  and withdrawals of the same notes are not affected. After a withdrawal that reverted, every withdrawal and swap of
-  its notes is refused the same way, since its token or its recipient can do that on purpose.
+- A transaction that reverted once mined can be tried again at once, with the same notes. Reverts that a market, a
+  token or a recipient's code can cause (swaps, token withdrawals, native coin sent to an address with code) are left
+  out of the failures in a row that pause the relayer.
 - Where the route pays the relayer, what it pays in the simulation must clear the quote by the same margin, unless it is
   exactly the quote.
 
@@ -206,32 +205,28 @@ Its proof names a one-time address as `extData.recipient`, and the body adds the
 
 The relayer submits `RelayRouter.withdraw(pool, txn, extData, ciphertexts, terms, minFee)`. The router recomputes the
 address, so changed terms revert in the simulation. A relayer without `RELAYER_<chainId>_ROUTER` refuses with
-`unsupported_transaction`, reason `router_required`. When a part is sold, the two limits on swaps above apply here too:
-the sale must raise the margin above `terms.fee` in the simulation, and one that reverted once mined is refused for 24
-hours.
+`unsupported_transaction`, reason `router_required`. When a part is sold, the limit on swaps above applies here too:
+the sale must raise the margin above `terms.fee` in the simulation.
 
 `minFee` is the relayer's quote or the fee the request states, whichever is higher. The router reverts when less
 arrives, burns the ADR-0043 share and pays the relayer everything that arrived.
-
-The one-time address passes on any native coin it holds, so `contract_recipient` also applies to `terms.recipient` when
-the request carries a `refund` or the address already holds coin, whatever token is withdrawn.
 
 Unknown fields are refused, at every level. The body is at most **32 KiB** (a real request is about 6 KB).
 
 What the relayer does, in order: checks the shape; checks the chain and pool; checks `extData.relayer == 0`, that the
 transaction is not a deposit, that the stated fee meets its quote, and that every ciphertext matches its hash; returns
 the existing job if the exact same transaction is already in flight, or refuses one that spends a nullifier another
-in-flight job spends; then, one transaction at a time per chain, drops the request if it waited in the queue more
-than 5 s (the wallet has moved on by then), checks the deadline against the latest block, refuses a native-coin
-payout (a native-coin withdrawal, or any `refund`) to an address that has code, reads the gas price and checks it
+in-flight job spends; then, one transaction at a time per chain, drops the request if it waited in the queue more than
+5 s (the wallet has moved on by then), checks the deadline against the latest block, reads the gas price and checks it
 against its limit, simulates the call with `eth_call` from its hot wallet at the fee per gas it will pay, estimates
 gas, checks the fee against the worst-case gas cost (gas limit times the highest fee per gas it may pay), checks its
 balance, and sends.
 
-Native-coin payouts to contracts are refused because the pool forwards the coins with a plain call: a recipient
-contract can succeed in the simulation and revert once mined (by checking `tx.gasprice`, the block or the coinbase),
-and the relayer would pay the gas for nothing, as often as someone cares to repeat it. That covers EIP-7702 delegated
-accounts too, whose code starts with `0xef0100`. Such a withdrawal is sent from the user's own wallet.
+An address with code (a contract wallet, or an account delegated under EIP-7702, whose code starts with `0xef0100`) is
+paid native coin like any other. The coin reaches it with a plain call, so its code can succeed in the simulation and
+revert once mined (by checking `tx.gasprice`, the block or the coinbase), and the relayer then pays the gas for
+nothing, as often as someone repeats it. The relayer accepts that cost. It ends at the configured minimum balance,
+below which nothing is sent.
 
 Success, HTTP 200:
 
@@ -284,39 +279,37 @@ Every error is JSON with the HTTP status below:
 
 `reason` is present on `simulation_failed` and carries the Pool's custom error name when the revert decodes (for
 example `NullifierAlreadySpent`, `UnknownRoot`, `InvalidProof`, `Expired`). On `unsupported_transaction` it is
-`contract_recipient` when a native-coin payout goes to an address with code, `router_required` when the fee is paid out
-of the amount and this relayer does not use the relay router, and `swap_reverted` when it spends notes of a swap or
-withdrawal that reverted on chain here recently. On a swap, `simulation_failed` carries `slippage_too_tight` when
-the simulated output runs too close to `minOut` (see Private Swap). `requiredFee` is present on
-`fee_too_low`.
+`router_required` when the fee is paid out of the amount and this relayer does not use the relay router. On a swap,
+`simulation_failed` carries `slippage_too_tight` when the simulated output runs too close to `minOut` (see Private
+Swap). `requiredFee` is present on `fee_too_low`.
 
 A relayer's error never ends a wallet's attempt: a wallet cannot tell an honest refusal from a relayer that refuses
 to keep it from reaching the next one. Every error moves the wallet to the next relayer, up to the number it is
 willing to try. The wallet's own `eth_call` before the first relayer sees the transaction is what catches a
 transaction that is wrong in itself. The last column says what the code means for the wallet.
 
-| Code                           | HTTP | Meaning                                                                                                         | For the wallet                                             |
-| ------------------------------ | ---- | --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `bad_request`                  | 400  | Malformed JSON or a field breaks the rules above                                                                | Next relayer                                               |
-| `payload_too_large`            | 413  | Body over 32 KiB                                                                                                | Next relayer                                               |
-| `unsupported_media_type`       | 415  | Not `application/json`                                                                                          | Next relayer                                               |
-| `unsupported_chain`            | 400  | This relayer does not serve the chain                                                                           | Next relayer                                               |
-| `unsupported_pool`             | 400  | This relayer does not serve the pool                                                                            | Next relayer                                               |
-| `relayer_must_be_zero`         | 400  | `extData.relayer` is not zero                                                                                   | Next relayer                                               |
-| `unsupported_transaction`      | 400  | A deposit, a native-coin payout to an address with code, or a swap of notes whose swap reverted here (`reason`) | Next relayer; if all refuse, send from the user's wallet   |
-| `fee_too_low`                  | 400  | Below the quote, or below the worst-case gas cost right now (`requiredFee`)                                     | The same relayer once more at `requiredFee`, then the next |
-| `deadline_too_soon`            | 400  | `deadline` is less than 60 s ahead                                                                              | Next relayer; if all refuse, prove again                   |
-| `ciphertext_mismatch`          | 400  | A ciphertext does not hash to its `ciphertextHashes` entry                                                      | Next relayer                                               |
-| `simulation_failed`            | 422  | `eth_call` reverts; see `reason`                                                                                | Next relayer; check the pool first if it may have landed   |
-| `conflict`                     | 409  | Another in-flight transaction here spends one of these nullifiers                                               | Next relayer                                               |
-| `rate_limited`                 | 429  | Too many requests from this client; `retry-after` header in seconds                                             | Next relayer                                               |
-| `gas_price_too_high`           | 503  | Gas is above the relayer's limit                                                                                | Next relayer                                               |
-| `insufficient_relayer_balance` | 503  | The hot wallet cannot pay for gas                                                                               | Next relayer                                               |
-| `unavailable`                  | 503  | The relayer cannot reach its node, is full, or the request queued over 5 s                                      | Next relayer                                               |
-| `paused`                       | 503  | The operator has paused relaying; fees, health and job status still answer                                      | Next relayer                                               |
-| `not_found`                    | 404  | Unknown path or job                                                                                             |                                                            |
-| `method_not_allowed`           | 405  | Wrong method; `allow` header lists the right one                                                                |                                                            |
-| `internal`                     | 500  | Anything else                                                                                                   | Next relayer                                               |
+| Code                           | HTTP | Meaning                                                                     | For the wallet                                             |
+| ------------------------------ | ---- | --------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `bad_request`                  | 400  | Malformed JSON or a field breaks the rules above                            | Next relayer                                               |
+| `payload_too_large`            | 413  | Body over 32 KiB                                                            | Next relayer                                               |
+| `unsupported_media_type`       | 415  | Not `application/json`                                                      | Next relayer                                               |
+| `unsupported_chain`            | 400  | This relayer does not serve the chain                                       | Next relayer                                               |
+| `unsupported_pool`             | 400  | This relayer does not serve the pool                                        | Next relayer                                               |
+| `relayer_must_be_zero`         | 400  | `extData.relayer` is not zero                                               | Next relayer                                               |
+| `unsupported_transaction`      | 400  | A deposit, or a fee paid out of the amount without the router (`reason`)    | Next relayer; if all refuse, send from the user's wallet   |
+| `fee_too_low`                  | 400  | Below the quote, or below the worst-case gas cost right now (`requiredFee`) | The same relayer once more at `requiredFee`, then the next |
+| `deadline_too_soon`            | 400  | `deadline` is less than 60 s ahead                                          | Next relayer; if all refuse, prove again                   |
+| `ciphertext_mismatch`          | 400  | A ciphertext does not hash to its `ciphertextHashes` entry                  | Next relayer                                               |
+| `simulation_failed`            | 422  | `eth_call` reverts; see `reason`                                            | Next relayer; check the pool first if it may have landed   |
+| `conflict`                     | 409  | Another in-flight transaction here spends one of these nullifiers           | Next relayer                                               |
+| `rate_limited`                 | 429  | Too many requests from this client; `retry-after` header in seconds         | Next relayer                                               |
+| `gas_price_too_high`           | 503  | Gas is above the relayer's limit                                            | Next relayer                                               |
+| `insufficient_relayer_balance` | 503  | The hot wallet cannot pay for gas                                           | Next relayer                                               |
+| `unavailable`                  | 503  | The relayer cannot reach its node, is full, or the request queued over 5 s  | Next relayer                                               |
+| `paused`                       | 503  | The operator has paused relaying; fees, health and job status still answer  | Next relayer                                               |
+| `not_found`                    | 404  | Unknown path or job                                                         |                                                            |
+| `method_not_allowed`           | 405  | Wrong method; `allow` header lists the right one                            |                                                            |
+| `internal`                     | 500  | Anything else                                                               | Next relayer                                               |
 
 ## Limits
 

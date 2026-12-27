@@ -319,28 +319,49 @@ describe('POST /v1/relay', () => {
     expect(chain.sent[0]!.maxFeePerGas).toBe(50n * GWEI);
   });
 
-  it('refuses native-coin payouts to a contract or delegated account, but relays token payouts', async () => {
-    const chain = new FakeChain();
+  describe('native coin for an account with code', () => {
     const contract = '0x00000000000000000000000000000000000000c0';
     const delegated = '0x00000000000000000000000000000000000000d0';
-    chain.codes.set(contract, '0x6000');
-    chain.codes.set(delegated, `0xef0100${'11'.repeat(20)}`);
-    const { post } = await start(chain);
-    const nativeWithdrawal = { extAmount: '-1000', recipient: contract };
-    expect(await errorOf(await post(relayBody(nativeWithdrawal)))).toMatchObject({
-      status: 400,
-      code: 'unsupported_transaction',
-      reason: 'contract_recipient',
+    const reverted = {
+      status: 'reverted',
+      blockNumber: 9n,
+      gasUsed: 1n,
+      effectiveGasPrice: 1n,
+    } as const;
+    /** A withdrawal of native coin that spends notes of its own. */
+    const payout = (recipient: string, seed: number, extData = {}) =>
+      relayBody(
+        { extAmount: '-1000', recipient, ...extData },
+        [0, 1, 2].map((i) => `${seed * 10 + i}`),
+      );
+    const settled = () => new Promise((r) => setTimeout(r, 20));
+
+    it('is relayed like any other, a refund included', async () => {
+      const chain = new FakeChain();
+      chain.codes.set(contract, '0x6000');
+      chain.codes.set(delegated, `0xef0100${'11'.repeat(20)}`);
+      const { post } = await start(chain);
+      expect((await post(payout(contract, 1))).status).toBe(200);
+      expect((await post(payout(delegated, 2, { refund: '5', token: POOL }))).status).toBe(200);
+      expect(chain.sent).toHaveLength(2);
     });
-    const refund = { extAmount: '-1000', refund: '5', recipient: delegated, token: POOL };
-    expect(await errorOf(await post(relayBody(refund, ['31', '32', '33'])))).toMatchObject({
-      code: 'unsupported_transaction',
-      reason: 'contract_recipient',
+
+    it('is still paid after payouts to it reverted, which the agent does not pause over', async () => {
+      const chain = new FakeChain();
+      chain.codes.set(contract, '0x6000');
+      chain.receipt = reverted;
+      chain.mine();
+      const { post, relayer } = await start(chain);
+      for (let n = 1; n <= 6; n++) {
+        expect((await post(payout(contract, n))).status).toBe(200);
+        await settled();
+      }
+      expect(relayer.stats()).toMatchObject({ failed: 6, consecutiveFailures: 0 });
+      // A payout to a plain account runs no code but the pool's, so one that reverts does count.
+      expect((await post(payout(delegated, 7))).status).toBe(200);
+      await settled();
+      expect(relayer.stats()).toMatchObject({ failed: 7, consecutiveFailures: 1 });
     });
-    expect(chain.sent).toHaveLength(0);
-    const tokenWithdrawal = { extAmount: '-1000', recipient: contract, token: POOL };
-    expect((await post(relayBody(tokenWithdrawal, ['41', '42', '43']))).status).toBe(200);
-    expect(chain.sent).toHaveLength(1);
   });
 
   it('relays a Private Swap as Pool.swap with its swap data and surplus ciphertext', async () => {
@@ -420,21 +441,20 @@ describe('POST /v1/relay', () => {
     expect(chain.sent).toHaveLength(1);
   });
 
-  it('refuses for a while a swap spending notes of a swap that reverted on chain', async () => {
+  it('takes notes again after a swap of them reverted, which the agent does not pause over', async () => {
     const chain = new FakeChain();
     chain.receipt = { status: 'reverted', blockNumber: 9n, gasUsed: 1n, effectiveGasPrice: 1n };
-    const { post } = await start(chain);
-    expect((await post(swapRelayBody())).status).toBe(200);
     chain.mine();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(await errorOf(await post(swapRelayBody({ minOut: '900' })))).toMatchObject({
-      status: 400,
-      code: 'unsupported_transaction',
-      reason: 'swap_reverted',
-    });
-    // A plain send of the same notes is not affected: its simulation stays valid until the notes move.
+    const { post, relayer } = await start(chain);
+    for (const minOut of ['1000', '900', '800', '700']) {
+      expect((await post(swapRelayBody({ minOut }))).status).toBe(200);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(relayer.stats()).toMatchObject({ failed: 4, consecutiveFailures: 0 });
+    // A private send runs nothing outside the pool, so one that reverts does count.
     expect((await post(relayBody({}, ['31', '40', '41']))).status).toBe(200);
-    expect(chain.sent).toHaveLength(2);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(relayer.stats()).toMatchObject({ failed: 5, consecutiveFailures: 1 });
   });
 
   it('answers a repeated request that arrives while the first is still pending with the same sent job', async () => {
@@ -584,23 +604,26 @@ describe('a fee paid out of the amount', () => {
     expect(functionName).toBe('withdraw');
   });
 
-  it('refuses native coin for a contract named in the terms, not a one-time address with code', async () => {
+  it('looks for code at the recipient its terms name, not at its one-time address', async () => {
     const chain = new FakeChain();
-    const { post } = await startRouted(chain);
+    chain.receipt = { status: 'reverted', blockNumber: 9n, gasUsed: 1n, effectiveGasPrice: 1n };
+    chain.mine();
+    const { post, relayer } = await startRouted(chain);
     const native = '0x0000000000000000000000000000000000000000';
     const asIs = { token: native, sold: '0', path: '0x' };
+    const pay = async (seed: number, terms = {}) => {
+      const notes = [1, 2, 3].map((i) => `${seed * 10 + i}`);
+      const response = await post(termsRelayBody({ ...asIs, ...terms }, { token: native }, notes));
+      expect(response.status).toBe(200);
+      await new Promise((r) => setTimeout(r, 20));
+      return relayer.stats().consecutiveFailures;
+    };
     chain.codes.set(ONE_TIME.toLowerCase(), '0x60');
-    expect((await post(termsRelayBody(asIs, { token: native }))).status).toBe(200);
+    expect(await pay(6)).toBe(1);
     chain.codes.set(RECIPIENT.toLowerCase(), '0x60');
-    const again = termsRelayBody(asIs, { token: native }, ['71', '72', '73']);
-    expect(await errorOf(await post(again))).toMatchObject({ reason: 'contract_recipient' });
+    expect(await pay(7)).toBe(1);
     // A send names no recipient: everything withdrawn is the fee.
-    const send = termsRelayBody({ ...asIs, recipient: native }, { token: native }, [
-      '81',
-      '82',
-      '83',
-    ]);
-    expect((await post(send)).status).toBe(200);
+    expect(await pay(8, { recipient: native })).toBe(2);
   });
 
   it('needs the relay router', async () => {
@@ -702,44 +725,19 @@ describe('a fee paid out of the amount', () => {
     expect(await errorOf(await post(body))).toMatchObject({ reason: 'slippage_too_tight' });
   });
 
-  it('refuses a contract recipient when native coin comes with the token withdrawn', async () => {
-    const chain = new FakeChain();
-    chain.routerFee = FEE * 2n;
-    chain.codes.set(RECIPIENT.toLowerCase(), '0x60');
-    const { post } = await startRouted(chain);
-    const refund = termsRelayBody({}, { refund: '1' });
-    expect(await errorOf(await post(refund))).toMatchObject({ reason: 'contract_recipient' });
-    chain.coins.set(ONE_TIME.toLowerCase(), 1n);
-    expect(await errorOf(await post(termsRelayBody()))).toMatchObject({
-      reason: 'contract_recipient',
-    });
-    chain.coins.clear();
-    expect((await post(termsRelayBody())).status).toBe(200);
-  });
-
-  it('refuses for a while any payout of notes whose payout reverted on chain', async () => {
-    const chain = new FakeChain();
-    chain.receipt = { status: 'reverted', blockNumber: 9n, gasUsed: 1n, effectiveGasPrice: 1n };
-    const { post } = await startRouted(chain);
-    const payout = { sold: '0', path: '0x' };
-    expect((await post(termsRelayBody(payout))).status).toBe(200);
-    chain.mine();
-    await new Promise((r) => setTimeout(r, 20));
-    const again = termsRelayBody({ ...payout, salt: `0x${'5b'.repeat(32)}` });
-    expect(await errorOf(await post(again))).toMatchObject({ reason: 'swap_reverted' });
-    expect((await post(relayBody({}, ['61', '40', '41']))).status).toBe(200);
-  });
-
-  it('refuses for a while a withdrawal whose sale reverted on chain', async () => {
+  it('takes notes again after a withdrawal of them reverted on chain', async () => {
     const chain = new FakeChain();
     chain.routerFee = FEE * 2n;
     chain.receipt = { status: 'reverted', blockNumber: 9n, gasUsed: 1n, effectiveGasPrice: 1n };
-    const { post } = await startRouted(chain);
-    expect((await post(termsRelayBody())).status).toBe(200);
     chain.mine();
-    await new Promise((r) => setTimeout(r, 20));
-    const again = termsRelayBody({ salt: `0x${'5b'.repeat(32)}` });
-    expect(await errorOf(await post(again))).toMatchObject({ reason: 'swap_reverted' });
+    const { post } = await startRouted(chain);
+    for (const terms of [{ sold: '0', path: '0x' }, {}]) {
+      for (const salt of ['5a', '5b']) {
+        const body = termsRelayBody({ ...terms, salt: `0x${salt.repeat(32)}` });
+        expect((await post(body)).status).toBe(200);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    }
   });
 
   it('refuses malformed terms, and terms on a swap', async () => {

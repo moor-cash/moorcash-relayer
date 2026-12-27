@@ -156,8 +156,6 @@ export class FakeChain implements ChainBackend {
   burnBps = 0n;
   feeQuote: FeeQuote = { gasPrice: 2n * GWEI, maxFeePerGas: 4n * GWEI, maxPriorityFeePerGas: GWEI };
   wallet = 10n ** 18n;
-  /** Native coin by lowercase address; anything not listed holds none. */
-  coins = new Map<string, bigint>();
   receipt: Receipt | Error = {
     status: 'success',
     blockNumber: 7n,
@@ -198,9 +196,6 @@ export class FakeChain implements ChainBackend {
   }
   balance() {
     return Promise.resolve(this.wallet);
-  }
-  balanceOf(address: Address) {
-    return Promise.resolve(this.coins.get(address.toLowerCase()) ?? 0n);
   }
   burnOf(_router: Address, fee: bigint) {
     return Promise.resolve((fee * this.burnBps) / 10_000n);

@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 
 import { moorPoolAbi, moorRelayAbi } from '@moor/contracts';
 import { encodeFunctionData, keccak256 } from 'viem';
-import type { Address, Hex } from 'viem';
+import type { Hex } from 'viem';
 
 import { SimulationError } from './chain';
 import type { Call, ChainBackend, GasFees } from './chain';
@@ -27,12 +27,6 @@ const MAX_JOBS = 10_000;
  * about 8 s and moves on to another relayer, so sending it late would only race that relayer and pay for a revert.
  */
 const MAX_QUEUE_WAIT_MS = 5_000;
-/**
- * A transaction that reverted once mined is refused for this long when it comes back spending the same notes: the
- * revert paid this relayer nothing, and the notes are still unspent, so the same one could otherwise be replayed
- * against it at no cost. Provisional, as ADR-0030 leaves the relayer's swap handling open.
- */
-const REVERT_COOLDOWN_MS = 24 * 60 * 60_000;
 /**
  * The most gas this relayer puts on one transaction, about three times what the dearest relay seen uses. The caller
  * chooses the route, and a route can burn whatever it is given and then revert, so a high stated fee must not buy an
@@ -123,8 +117,8 @@ export interface Job {
   heldUntil?: number;
   calldataHash: Hex;
   nullifiers: readonly bigint[];
-  /** What outside the pool can make it revert once mined. */
-  exposure: Exposure;
+  /** Whether it runs code outside the pool, which can make it revert once mined after the simulation passed. */
+  exposed?: boolean;
   /** Settles once the transaction is sent (or refused); a repeated POST waits on it while the job is pending. */
   submission?: Promise<Hex>;
 }
@@ -166,8 +160,6 @@ export interface RelayerOptions {
 export class Relayer {
   private readonly jobs = new Map<string, Job>();
   private readonly queues = new Map<number, Promise<unknown>>();
-  /** Notes of transactions that reverted on chain, by chain and nullifier, with the time the refusal ends. */
-  private readonly revertedNotes = new Map<string, { exposure: Exposure; until: number }>();
   private readonly counters: RelayStats = {
     submitted: 0,
     confirmed: 0,
@@ -294,19 +286,6 @@ export class Relayer {
     // Read before the jobs are looked through: from there to the queue nothing may wait, or a retry would slip in.
     const call = await this.callFor(chain, request, minFee);
     this.sweep();
-    const exposure = exposureOf(request);
-    if (
-      request.transaction.nullifiers.some((n) => {
-        const reverted = this.revertedNotes.get(revertKey(request.chainId, n));
-        return reverted !== undefined && repeats(reverted.exposure, exposure);
-      })
-    ) {
-      throw new RelayError(
-        'unsupported_transaction',
-        'a transaction spending these notes reverted here recently; send it from your own wallet or try later',
-        { reason: 'swap_reverted' },
-      );
-    }
     // Looked up again, since the same transaction may have come in twice while the call was made.
     const twin = this.jobOf(calldataHash);
     if (twin) {
@@ -332,7 +311,6 @@ export class Relayer {
       createdAt: this.now(),
       calldataHash,
       nullifiers: request.transaction.nullifiers,
-      exposure,
     };
     this.jobs.set(job.id, job);
     try {
@@ -383,7 +361,7 @@ export class Relayer {
   ): Promise<void> {
     const queuedAt = this.now();
     const sent = this.exclusive(job.chainId, () =>
-      this.submit(chain, call, request, lowestFee, queuedAt),
+      this.submit(chain, call, request, job, lowestFee, queuedAt),
     );
     job.submission = sent.then(({ hash }) => hash);
     // Often nobody waits for it; a refusal reaches the caller through `sent`.
@@ -421,13 +399,20 @@ export class Relayer {
     chain: ChainRuntime,
     call: Call,
     request: RelayRequest,
+    job: Job,
     lowestFee: bigint,
     queuedAt: number,
   ): Promise<{ hash: Hex; fee: bigint }> {
     if (this.now() - queuedAt > MAX_QUEUE_WAIT_MS) {
       throw new RelayError('unavailable', 'too busy to send this transaction in time');
     }
-    const { checked, gas, gasFees, fee } = await this.check(chain, call, request, lowestFee);
+    const { checked, gas, gasFees, fee, exposed } = await this.check(
+      chain,
+      call,
+      request,
+      lowestFee,
+    );
+    job.exposed = exposed;
     try {
       return { hash: await chain.backend.send(checked, gas, gasFees), fee };
     } catch (error) {
@@ -445,7 +430,13 @@ export class Relayer {
     request: RelayRequest,
     lowestFee: bigint,
     holdMs = 0,
-  ): Promise<{ checked: Call; gas: bigint; gasFees: GasFees; fee: bigint }> {
+  ): Promise<{
+    checked: Call;
+    gas: bigint;
+    gasFees: GasFees;
+    fee: bigint;
+    exposed: boolean;
+  }> {
     const { config, backend } = chain;
     const { extData } = request;
     try {
@@ -453,16 +444,6 @@ export class Relayer {
       const ahead = this.options.minDeadlineSeconds + Math.ceil(holdMs / 1000);
       if (extData.deadline < now + BigInt(ahead)) {
         throw new RelayError('deadline_too_soon', `the deadline must be at least ${ahead} s ahead`);
-      }
-      const payee = await this.nativePayee(backend, request);
-      if (payee && ((await backend.code(payee)) ?? '0x') !== '0x') {
-        // The coins are forwarded with a plain call, so a contract recipient (or an EIP-7702 delegated account)
-        // can pass the simulation and revert once mined, leaving the gas with this relayer.
-        throw new RelayError(
-          'unsupported_transaction',
-          'native-coin payouts to a contract or delegated account are sent by the user, not relayed',
-          { reason: 'contract_recipient' },
-        );
       }
       const fees = await backend.fees();
       if (fees.gasPrice > config.maxGasPrice) {
@@ -515,7 +496,7 @@ export class Relayer {
         checked = await this.callFor(chain, request, cost);
       }
       if (balance < cost + config.minBalance) throw this.walletTooLow(config);
-      return { checked, gas, gasFees, fee };
+      return { checked, gas, gasFees, fee, exposed: await runsForeignCode(backend, request) };
     } catch (error) {
       throw this.asRelayError(error, config, request);
     }
@@ -608,16 +589,10 @@ export class Relayer {
       } else {
         job.status = 'failed';
         job.code = 'reverted';
-        this.countFailure();
-        const until = this.now() + REVERT_COOLDOWN_MS;
-        if (job.exposure !== 'none') {
-          for (const n of job.nullifiers) {
-            const key = revertKey(job.chainId, n);
-            const earlier = this.revertedNotes.get(key)?.exposure;
-            const kept = earlier === 'payout' ? earlier : job.exposure;
-            this.revertedNotes.set(key, { exposure: kept, until });
-          }
-        }
+        // A market, a token or the recipient's own code can do this whenever it likes. That is no sign of trouble
+        // here, and three in a row would pause the relayer for everyone.
+        if (job.exposed) this.counters.failed += 1;
+        else this.countFailure();
         this.options.log.warn('reverted', { id: job.id, chainId: job.chainId, txHash: job.txHash });
       }
     } catch (error) {
@@ -632,23 +607,6 @@ export class Relayer {
         error: error instanceof Error ? error.name : 'unknown',
       });
     }
-  }
-
-  /**
-   * The account outside the pool that is sent native coin: the recipient of a withdrawal or of a refund. A swap pays
-   * nobody outside the pool (its output comes back as notes). A withdrawal with terms goes through its one-time
-   * address, which takes coin from anyone and passes all it holds to the recipient its terms name, so coin already
-   * waiting there counts too, whatever the token withdrawn.
-   */
-  private async nativePayee(
-    backend: ChainBackend,
-    { extData, swap, terms }: RelayRequest,
-  ): Promise<Address | undefined> {
-    if (swap) return undefined;
-    const pays = (extData.extAmount < 0n && BigInt(extData.token) === 0n) || extData.refund > 0n;
-    if (!terms) return pays ? extData.recipient : undefined;
-    if (BigInt(terms.recipient) === 0n) return undefined;
-    return pays || (await backend.balanceOf(extData.recipient)) > 0n ? terms.recipient : undefined;
   }
 
   private countFailure(): void {
@@ -671,10 +629,6 @@ export class Relayer {
     const cutoff = this.now() - JOB_TTL_MS;
     for (const [id, job] of this.jobs) {
       if (job.createdAt < cutoff && job.status !== 'pending') this.jobs.delete(id);
-    }
-    const now = this.now();
-    for (const [key, { until }] of this.revertedNotes) {
-      if (until <= now) this.revertedNotes.delete(key);
     }
   }
 
@@ -755,24 +709,16 @@ function feeInRoute(request: RelayRequest, config: ChainConfig): boolean {
 }
 
 /**
- * The code outside the pool a transaction runs, which can make it revert once mined after the simulation passed: a
- * market it trades in, or the token and recipient of a payout. A private send runs none.
+ * Whether code outside the pool runs in the transaction: a market, the token paid out, or the recipient's own code (a
+ * contract, or a wallet delegated under EIP-7702) when it is sent native coin. A withdrawal with terms pays the
+ * recipient its terms name, and one that names none is a private send.
  */
-type Exposure = 'none' | 'payout' | 'trade';
-
-function exposureOf(request: RelayRequest): Exposure {
-  if (trades(request)) return 'trade';
-  const { extAmount, refund } = request.extData;
-  return extAmount < 0n || refund > 0n ? 'payout' : 'none';
-}
-
-/**
- * Whether a request could revert the way an earlier one of the same notes did. A price move says nothing about a plain
- * withdrawal, so a reverted trade stops only trades. A payout that reverted had a token or a recipient that turned on
- * this relayer, which a trade runs into as well.
- */
-function repeats(reverted: Exposure, next: Exposure): boolean {
-  return next === 'trade' || (next === 'payout' && reverted === 'payout');
+async function runsForeignCode(backend: ChainBackend, request: RelayRequest): Promise<boolean> {
+  const { extData, terms } = request;
+  const withdraws = extData.extAmount < 0n;
+  if (trades(request) || (withdraws && BigInt(extData.token) !== 0n)) return true;
+  if (!withdraws && extData.refund === 0n) return false;
+  return ((await backend.code(terms?.recipient ?? extData.recipient)) ?? '0x') !== '0x';
 }
 
 /** Whether the call goes through a market, so that a price move before inclusion can revert it. */
@@ -803,10 +749,6 @@ function checkMargin(
 /** `marginBps` above `amount`, rounded up. */
 function withMargin(amount: bigint, marginBps: number): bigint {
   return (amount * (10_000n + BigInt(marginBps)) + 9_999n) / 10_000n;
-}
-
-function revertKey(chainId: number, nullifier: bigint): string {
-  return `${chainId}:${nullifier}`;
 }
 
 function min(a: bigint, b: bigint): bigint {

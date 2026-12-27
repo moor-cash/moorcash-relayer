@@ -155,18 +155,17 @@ the cost of being listed (see `RelayerRegistry.sol`).
 - **Key handling.** Prefer `RELAYER_PRIVATE_KEY_FILE` (a file readable only by the service user, or a mounted
   secret). The key is never logged and never part of an error message.
 - **What it accepts.** Only `Pool.transact` on the configured pools, only sends and withdrawals (deposits pull money
-  from the sender, so they are refused), only with `extData.relayer == 0` and a fee at or above the quote and above
-  the worst-case gas cost, only after an `eth_call` from the hot wallet at the fee per gas it will pay succeeds. A
-  native-coin withdrawal or any `refund` to an address with code (a contract, or an EIP-7702 delegated account) is
-  refused with `unsupported_transaction` / `contract_recipient`: the pool forwards native coin with a plain call, so
-  such a recipient could pass the simulation and revert once mined, at the relayer's cost, again and again. The user
-  sends those from their own wallet. A Private Swap goes through `Pool.swap`, simulated with `eth_simulateV1`; it is
-  refused when its simulated output runs less than `SWAP_MARGIN_BPS` above `minOut`, and for 24 hours after a swap
-  of the same notes reverted on chain, since a revert pays no fee and could otherwise be replayed for free. Both are
-  provisional defaults while ADR-0030 leaves the relayer's swap handling open. A withdrawal, send or swap that pays
-  its fee out of the amount (ADR-0049) goes through the `RelayRouter`, which reverts below the fee this relayer asks;
-  its recipient is the one in the terms, so the check for code is made there. One transaction at a time per chain, so nonces and the balance check do not
-  race; a request that waited more than 5 s in that queue is dropped, since the wallet has moved on.
+  from the sender, so they are refused), only with `extData.relayer == 0` and a fee at or above the quote and above the
+  worst-case gas cost, only after an `eth_call` from the hot wallet at the fee per gas it will pay succeeds. A
+  native-coin withdrawal or any `refund` to an address with code (a contract wallet, or an EIP-7702 delegated account)
+  is relayed like any other. The coin goes out with a plain call, so such a recipient can pass the simulation and
+  revert once mined, at the relayer's cost. A Private Swap goes through `Pool.swap`, simulated with `eth_simulateV1`;
+  it is refused when its simulated output runs less than `SWAP_MARGIN_BPS` above `minOut`, a provisional default while
+  ADR-0030 leaves the relayer's swap handling open. Nothing is refused because of an earlier revert: a revert pays no
+  fee and can be repeated, so what the hot wallet holds is what it can cost. A withdrawal, send or swap that pays its
+  fee out of the amount (ADR-0049) goes through the `RelayRouter`, which reverts below the fee this relayer asks. One
+  transaction at a time per chain, so nonces and the balance check do not race; a request that waited more than 5 s in
+  that queue is dropped, since the wallet has moved on.
 - **Front-running.** `extData.relayer` is zero, so the pool pays the fee to whoever submits first (ADR-0017). On a
   chain with a public mempool, anyone can copy a pending relay with a higher tip, take the fee, and leave this
   relayer's transaction to revert with `NullifierAlreadySpent`. The user loses nothing (the payment happens once); the

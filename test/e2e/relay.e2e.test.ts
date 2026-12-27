@@ -573,9 +573,8 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     await aliceScanner.sync();
     expect(aliceScanner.balance(usdcAsset)).toBe(depositedUsdc - 400n * USDC_UNIT);
 
-    // A native-coin payout to a contract is refused before any gas is spent. Here it is the refund of a USDC
-    // withdrawal, to a contract that reverts unless tx.gasprice is zero: it would pass a plain simulation and revert
-    // once mined.
+    // A native-coin payout to a contract that turns it down is refused before any gas is spent. This one reverts
+    // unless tx.gasprice is zero: it would pass a simulation that names no gas price, and revert once mined.
     const trap = '0x00000000000000000000000000000000000ba1e5';
     await client.request({
       method: 'anvil_setCode' as never,
@@ -597,7 +596,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
           alicePool.release(tx);
         },
       }),
-    ).rejects.toMatchObject({ code: 'unsupported_transaction', reason: 'contract_recipient' });
+    ).rejects.toMatchObject({ code: 'simulation_failed' });
     expect(released).toEqual([RELAYER_FEE]);
     expect(await client.getTransactionCount({ address: hotWallet })).toBe(nonceBefore);
 
@@ -641,6 +640,27 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     );
     expect(aliceScanner.swaps()).toHaveLength(1);
     console.warn(`relayed swap: gas ${swapReceipt.gasUsed}`);
+
+    // A wallet delegated under EIP-7702 to a contract that takes coin is paid like a plain account.
+    const [smartWallet, delegate] = [`0x${'5a'.repeat(20)}`, `0x${'de'.repeat(20)}`] as const;
+    for (const [address, code] of [
+      [delegate, '0x00'],
+      [smartWallet, `0xef0100${delegate.slice(2)}`],
+    ]) {
+      await client.request({ method: 'anvil_setCode' as never, params: [address, code] as never });
+    }
+    const paid = await new RelayClient({ ...onChain, relayers: real }).submit({
+      prepare: (relay) =>
+        alicePool.withdraw({
+          recipient: smartWallet,
+          token: usdc,
+          amount: 10n * USDC_UNIT,
+          relay: { ...relay, refund: parseEther('0.0005') },
+        }),
+      release: (tx) => alicePool.release(tx),
+    });
+    await client.waitForTransactionReceipt({ hash: paid.txHash });
+    expect(await client.getBalance({ address: smartWallet })).toBe(parseEther('0.0005'));
   });
 
   it('relays for a wallet with no native coin in the pool, taking the fee out of the amount', async () => {
