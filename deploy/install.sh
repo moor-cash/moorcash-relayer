@@ -4,8 +4,9 @@
 #   curl -fsSL https://raw.githubusercontent.com/moor-cash/moorcash-relayer/main/deploy/install.sh -o install.sh
 #   bash install.sh
 #
-# It asks for the limits, creates the hot wallet's key on this server, and starts the containers. It opens no port and
-# sends nothing anywhere except to Docker, GitHub, your RPC and, if you use them, Cloudflare and Telegram.
+# It asks for the limits, creates the hot wallet's key on this server, and starts the containers. It opens no port,
+# unless you choose to have this server handle https itself, and sends nothing anywhere except to Docker, GitHub, your
+# RPC and, if you use them, Cloudflare, a certificate authority and Telegram.
 set -euo pipefail
 
 REPO=https://github.com/moor-cash/moorcash-relayer.git
@@ -76,6 +77,49 @@ at_most() {
   [ ${#1} -lt ${#2} ] || { [ ${#1} -eq ${#2} ] && [[ ! $1 > $2 ]]; }
 }
 
+# in_use PORT: whether something on this server already listens there.
+in_use() { command -v ss >/dev/null && [ -n "$(ss -Hltn "sport = :$1")" ]; }
+
+# ask_way HOST: how requests get from HOST to the relayer. The answer in WAY, and in PORT the local port, if there is one.
+ask_way() {
+  WAY='' PORT=''
+  title 'How wallets reach this server'
+  say '  1  Cloudflare Tunnel. No port is opened and the address of this server stays private. The domain has to be'
+  say '     on Cloudflare.'
+  say '  2  Straight to this server, with a certificate that Caddy gets and renews. The domain points here, so the'
+  say '     address of this server is public, and ports 80 and 443 have to be open.'
+  say '  3  Through something of yours that already handles https: nginx, Traefik, Tailscale Funnel, a load balancer.'
+  while [ -z "$WAY" ]; do
+    ask 'Which one' 1
+    case $REPLY in
+      1) WAY=cloudflare ;;
+      2)
+        if in_use 80 || in_use 443; then
+          say '  Port 80 or 443 is already taken on this server. If that is your web server, choose 3.'
+          continue
+        fi
+        WAY=caddy PORT=8080
+        while in_use "$PORT"; do PORT=$((PORT + 1)); done
+        say "Point $1 at this server now, and let ports 80 and 443 through its firewall."
+        ;;
+      3)
+        while true; do
+          ask 'Port on this server the relayer should answer on' 8080
+          if ! [[ $REPLY =~ ^[1-9][0-9]{3,4}$ ]] || [ "$REPLY" -gt 65535 ]; then
+            say '  Please type a number from 1000 to 65535'
+          elif in_use "$REPLY"; then
+            say '  Something already listens there'
+          else
+            break
+          fi
+        done
+        WAY=own PORT=$REPLY
+        ;;
+      *) say '  Please type 1, 2 or 3' ;;
+    esac
+  done
+}
+
 # keep_secret FILE OWNER: writes REPLY to a file only OWNER can read.
 keep_secret() {
   as_root install -m 600 /dev/null "$1"
@@ -128,6 +172,9 @@ main() {
     say '  It is a domain name after https://, with no path and no IP address'
   done
   local url=$REPLY
+  ask_way "${url#https://}"
+
+  title 'Chain'
   ask 'RPC endpoints, best first, separated by commas' "$RPC"
   local rpcs=$REPLY
 
@@ -163,10 +210,12 @@ main() {
     keep_secret secrets/relayer.key 1000:1000
     say 'Created a new wallet key on this server.'
   fi
-  say "Cloudflare Tunnel: add the hostname ${url#https://} with the service http://localhost:8080, then copy its token."
-  ask_secret 'Tunnel token'
-  [ -n "$REPLY" ] || die 'The tunnel needs its token. Run this again once you have it.'
-  keep_secret secrets/tunnel.token 65532:65532
+  if [ $WAY = cloudflare ]; then
+    say "Cloudflare Tunnel: add the hostname ${url#https://} with the service http://localhost:8080, then copy its token."
+    ask_secret 'Tunnel token'
+    [ -n "$REPLY" ] || die 'The tunnel needs its token. Run this again once you have it.'
+    keep_secret secrets/tunnel.token 65532:65532
+  fi
 
   local telegram=no
   say 'Telegram is optional: alerts, a daily report, and commands such as /status and /pause.'
@@ -202,6 +251,11 @@ EOF
   as_root install -m 600 /dev/null .env.new
   save() { printf '%s\n' "$1" | as_root tee -a .env.new >/dev/null; }
   save "$settings"
+  case $WAY in
+    caddy) save 'COMPOSE_FILE=compose.yml:compose.local.yml:compose.caddy.yml' ;;
+    own) save 'COMPOSE_FILE=compose.yml:compose.local.yml' ;;
+  esac
+  [ -z "$PORT" ] || save "RELAYER_LOCAL_PORT=$PORT"
 
   title 'Building'
   # Compose reads .env by name.
@@ -234,6 +288,10 @@ EOF
   say "Wallet:   $address"
   say "Settings: $DIR/deploy/.env"
   say "Log:      cd $DIR/deploy && docker compose logs -f relayer"
+  if [ $WAY = own ]; then
+    say "Relayer:  http://127.0.0.1:$PORT. Send $url there, with the client's address in X-Forwarded-For and"
+    say '          without writing access logs; docs/operations.md has an example for nginx.'
+  fi
   say ''
   say 'Next:'
   say '  1. Copy secrets/relayer.key to an offline backup. If it is lost, so are the gas money and the stake.'

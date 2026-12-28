@@ -1,0 +1,33 @@
+# Added after compose.local.yml when this server handles https itself. Caddy gets the certificate for AGENT_PUBLIC_URL,
+# renews it, and passes requests on to the relayer. It needs ports 80 and 443.
+#
+#   COMPOSE_FILE=compose.yml:compose.local.yml:compose.caddy.yml
+
+services:
+  caddy:
+    image: caddy:2.11.9
+    restart: unless-stopped
+    depends_on: [relayer]
+    # On the server's own network it sees who is asking, which is what the relayer counts for its rate limit.
+    network_mode: host
+    environment:
+      AGENT_PUBLIC_URL: ${AGENT_PUBLIC_URL}
+      RELAYER_LOCAL_PORT: ${RELAYER_LOCAL_PORT:-8080}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # The certificate and its key.
+      - caddy-data:/data
+      - caddy-config:/config
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: '3'
+
+volumes:
+  caddy-data:
+  caddy-config:

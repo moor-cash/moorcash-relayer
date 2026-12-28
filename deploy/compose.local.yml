@@ -1,0 +1,16 @@
+# Added to compose.yml when something other than the tunnel brings requests in: the relayer answers on one port of this
+# server, on loopback only, and whatever handles https there passes requests on to it. install.sh writes this to .env:
+#
+#   COMPOSE_FILE=compose.yml:compose.local.yml
+
+services:
+  relayer:
+    environment:
+      # Inside the container. The port below is what this server sees of it; the stats port stays on loopback in there.
+      RELAYER_HOST: 0.0.0.0
+      RELAYER_TRUST_PROXY_HOPS: ${RELAYER_PROXY_HOPS:-1}
+    ports:
+      - 127.0.0.1:${RELAYER_LOCAL_PORT:-8080}:8080
+
+  tunnel:
+    profiles: [cloudflare]

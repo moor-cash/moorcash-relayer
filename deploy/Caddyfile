@@ -1,0 +1,13 @@
+{
+	admin off
+	# A failed request is logged with the address it came from, so those loggers are left out. Access logs are off
+	# unless a site asks for them, and this one does not.
+	log default {
+		level WARN
+		exclude http.log http.handlers.reverse_proxy http.stdlib
+	}
+}
+
+{$AGENT_PUBLIC_URL} {
+	reverse_proxy 127.0.0.1:{$RELAYER_LOCAL_PORT}
+}
