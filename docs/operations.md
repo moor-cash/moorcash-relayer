@@ -1,7 +1,8 @@
 # Running a Relayer Agent
 
-From an empty server to a listed relayer that runs unattended: one container on a small VPS, reached only through a
-Cloudflare Tunnel, looked after by the agent. Anyone can follow it, and nobody approves operators: a relayer is listed
+From an empty server to a listed relayer that runs unattended: one container on any Linux machine that stays on, looked
+after by the agent. Wallets reach it through a Cloudflare Tunnel, straight at the server, or through a proxy you already
+have. Anyone can follow it, and nobody approves operators: a relayer is listed
 once it has registered and staked.
 
 MOOR runs its own relayer from these files, on one small server (ADR-0048). Until RelayerRegistry is deployed it
@@ -15,20 +16,21 @@ curl -fsSL https://raw.githubusercontent.com/moor-cash/moorcash-relayer/main/dep
 bash install.sh
 ```
 
-The script does steps 2 to 5 below on a server prepared as in step 1, with a tunnel created as in step 3. It asks for your
-domain, RPC endpoints, the range for the fee, the gas limit, the floor of the wallet, how much MOOR may go into the stake
-in a day, the tunnel's token and, optionally, a Telegram bot. Run it again to update. Everything after step 5 applies
-either way.
+The script does steps 2 to 5 below on a server prepared as in step 1. It asks for your domain, how wallets reach the
+server (step 3), RPC endpoints, the range for the fee, the gas limit, the floor of the wallet, how much MOOR may go into
+the stake in a day and, optionally, a Telegram bot. Run it again to update. Everything after step 5 applies either way.
 
 ## What runs
 
 | Service   | What it is                                                                                              |
 | --------- | ------------------------------------------------------------------------------------------------------- |
-| `relayer` | The agent (`src/agent/main.ts`), which runs the relayer as its child. No published port.                |
+| `relayer` | The agent (`src/agent/main.ts`), which runs the relayer as its child. Always runs.                      |
 | `tunnel`  | `cloudflared`, sharing the relayer's network. It dials out to Cloudflare and forwards requests inbound. |
+| `caddy`   | Handles https on ports 80 and 443 of the server and passes requests on. Only when you choose it.        |
 
-The relayer listens on loopback inside the container. The tunnel is the only way in, so the server's own address is
-never in DNS, the registry, the app or these docs, and the server needs no open inbound port for the relayer.
+With the tunnel the relayer listens on loopback inside its container and publishes no port, so the server's own address
+is never in DNS, the registry, the app or these docs. Otherwise it answers on one port of the server's loopback, which
+only a proxy on the same server can reach.
 
 The agent never reads the key. The relayer signs, and besides relays it signs one kind of transaction: putting MOOR that
 is already in the wallet into its own stake, up to the limit you set per day. You send ETH and MOOR to the wallet; nothing
@@ -37,11 +39,12 @@ here can send them on to anyone.
 ## 1. Server
 
 1. Create a small server (2 GB of memory) at any provider, with a current Debian or Ubuntu image and SSH keys only. Any
-   country works; we recommend the EU, where the law protects personal data strictly.
+   country works; we recommend the EU, where the law protects personal data strictly. A computer at home or a 64-bit
+   Raspberry Pi works too, as long as it stays on and online.
 2. Attach the provider's firewall in front of it, one that allows no inbound traffic except SSH, and SSH only from where you work. The
-   tunnel needs outbound traffic only.
+   tunnel needs outbound traffic only. Caddy also needs ports 80 and 443 open to everyone.
 3. Install Docker Engine with the compose plugin from Docker's own packages.
-4. Do not create a DNS record for the server, and do not put its address in any config, chat or ticket.
+4. With the tunnel, do not create a DNS record for the server, and do not put its address in any config, chat or ticket.
 5. Copy this repository to the server (for example `git clone` into `/opt/moor-relayer`) and work in its `deploy/`
    folder from here on.
 
@@ -67,10 +70,24 @@ docker compose run --rm --no-deps relayer node --import tsx src/cli/address.ts
 Keep one offline copy of the key (encrypted, not on a computer that goes online). The stake is tied to this address: if
 the key is lost, so is the stake.
 
-## 3. Tunnel
+## 3. How wallets reach it
+
+A relayer needs an `https://` address that answers from anywhere, on port 443. Pick one of these:
+
+| Way                                         | Ports to open | The server's address | Domain                              |
+| ------------------------------------------- | ------------- | -------------------- | ----------------------------------- |
+| [Cloudflare Tunnel](#cloudflare-tunnel)     | none          | stays private        | on Cloudflare                       |
+| [Caddy on the server](#caddy-on-the-server) | 80 and 443    | public               | any, pointed at the server          |
+| [A proxy of your own](#a-proxy-of-your-own) | up to you     | up to you            | any, or one the proxy's maker gives |
+
+Whichever it is, nothing in front of the relayer may keep a record of requests: whoever holds one can tie an address to a
+transaction. A proxy still sees client addresses as they pass through it. Users who do not want any relayer to see theirs
+reach it through a VPN or similar (see "Privacy" in [api.md](api.md)).
+
+### Cloudflare Tunnel
 
 1. In the Cloudflare dashboard, create a tunnel under Zero Trust, Networks, Tunnels, of the `cloudflared` type.
-2. Add a public hostname `relay.<moor domain>` with service `http://localhost:8080`. Nothing else is routed: the stats
+2. Add a public hostname `relay.<your domain>` with service `http://localhost:8080`. Nothing else is routed: the stats
    port stays private.
 3. Copy the tunnel token into `secrets/tunnel.token` without echoing it to the terminal history (paste it into an
    editor), then:
@@ -81,9 +98,57 @@ the key is lost, so is the stake.
    ```
 
 4. Keep logging off for this hostname: no Logpush job, no Instant Logs, no Workers or rules that log requests.
-   Cloudflare still sees client addresses as they pass through its network, as any proxy in front of a relayer does;
-   users who do not want any relayer to see theirs reach it through a VPN or similar (see "Privacy" in
-   [api.md](api.md)).
+
+### Caddy on the server
+
+1. Point `relay.<your domain>` at the server with an A record, and an AAAA record if it has IPv6.
+2. Let ports 80 and 443 through the firewall. Caddy gets the certificate over them, and renews it.
+3. Add this to `.env` in step 4:
+
+   ```sh
+   COMPOSE_FILE=compose.yml:compose.local.yml:compose.caddy.yml
+   RELAYER_LOCAL_PORT=8080
+   ```
+
+`deploy/Caddyfile` keeps access logs off and leaves out the error logs that would name a client.
+
+### A proxy of your own
+
+For a server that already runs nginx, Traefik or another web server, for Tailscale Funnel, or behind a load balancer. Add
+this to `.env` in step 4, with any free port, and send the hostname to `http://127.0.0.1:8080`:
+
+```sh
+COMPOSE_FILE=compose.yml:compose.local.yml
+RELAYER_LOCAL_PORT=8080
+```
+
+The proxy has to do three things: serve a valid certificate, put the client's address in `X-Forwarded-For`, and write no
+access log. In nginx:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name relay.example.com;
+    ssl_certificate     /etc/letsencrypt/live/relay.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/relay.example.com/privkey.pem;
+
+    access_log off;
+    error_log /dev/null crit;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+    }
+}
+```
+
+- With Tailscale Funnel, run `sudo tailscale funnel --bg 8080` and use the `https://<machine>.<tailnet>.ts.net` address
+  it prints. It opens no port and needs no domain.
+- A proxy that itself runs in Docker cannot reach the server's loopback. Attach it to the network `moor-relayer_default`
+  and send requests to `http://relayer:8080`.
+- With two proxies in a row that each add to `X-Forwarded-For`, such as a CDN in front of nginx, set
+  `RELAYER_PROXY_HOPS=2`. Set too low, every client shares one rate limit; set too high, a client can dodge it.
 
 ## 4. Configuration
 
@@ -106,21 +171,21 @@ Fill in `.env`:
   it at 0 to do that yourself.
 - `RELAYER_4663_MAX_GAS_PRICE` and `RELAYER_4663_MIN_BALANCE`: what you are willing to lose in a bad hour, and the
   floor the hot wallet never spends below.
-- `AGENT_PUBLIC_URL=https://relay.<moor domain>` and `AGENT_RELAYER_ADDRESS` from step 2.
+- `AGENT_PUBLIC_URL=https://relay.<your domain>` and `AGENT_RELAYER_ADDRESS` from step 2.
 - `AGENT_ALERT_WEBHOOK`, optionally: a URL that accepts a JSON POST of `{level, event, detail, at}` (a chat webhook,
   a phone notification service).
 - `REGISTRY_RPC_URL` and `REGISTRY_ADDRESS` once RelayerRegistry is deployed (ADR-0048 D6). Until then leave them empty;
   the agent says the stake is not watched.
 
-`compose.yml` sets the rest and keeps it fixed: the key file, the pause file, the ports, one trusted proxy hop and
-`RELAYER_LOG_LEVEL=warn`.
+`compose.yml` sets the rest and keeps it fixed: the key file, the pause file, the ports inside the container, one trusted
+proxy hop unless you set another number, and `RELAYER_LOG_LEVEL=warn`.
 
 ## 5. Start
 
 ```sh
 docker compose up -d --build
 docker compose logs relayer | tail
-curl -fsS https://relay.<moor domain>/fees
+curl -fsS https://relay.<your domain>/fees
 ```
 
 The first log line is the agent's `agent_started`. The relayer itself logs only warnings and errors, and never client
@@ -135,7 +200,7 @@ inside the container, so the key never leaves it:
 
 ```sh
 docker compose exec relayer node --import tsx src/cli/registry.ts register \
-  --url https://relay.<moor domain> --amount <stake in base units>
+  --url https://relay.<your domain> --amount <stake in base units>
 docker compose exec relayer node --import tsx src/cli/registry.ts status
 ```
 
@@ -177,7 +242,7 @@ ids, amounts, public addresses and transaction hashes only.
 | `config_mismatch`                           | error         | yes    | The relayer signs with another address than `AGENT_RELAYER_ADDRESS`. Check `secrets/relayer.key` and `.env`; a key that changed without you changing it means the server is compromised.                      |
 | `failed_submissions`                        | error         | yes    | Transactions in a row reverted or were never mined, each costing gas. The agent tries again by itself, five times. Check the RPC, gas settings and whether someone is front-running; restart once understood. |
 | `unstake_started`                           | error         | yes    | An unstake you did not announce: the key may be in other hands. You have the registry's delay (4 days) to act: see "Unexpected unstake".                                                                      |
-| `public_url_down`                           | error         | no     | `/fees` does not answer through the tunnel. Check `docker compose ps`, the tunnel's status in the dashboard, and DNS.                                                                                         |
+| `public_url_down`                           | error         | no     | `/fees` does not answer at the public URL. Check `docker compose ps`, the tunnel or proxy in front, and DNS.                                                                                                  |
 | `public_fees_mismatch`                      | error         | no     | The public URL quotes a different fee: the hostname points elsewhere, or the relayer runs an old `.env`. Fix and restart.                                                                                     |
 | `relayer_unreachable`                       | error         | no     | The relayer process is not answering, usually while it restarts. If it lasts, read the logs.                                                                                                                  |
 | `relayer_restarting`                        | warn          | no     | The relayer exited and is being restarted with a growing delay. Several in a row: read the logs.                                                                                                              |
@@ -198,7 +263,7 @@ ids, amounts, public addresses and transaction hashes only.
 | `relayer_restarted`                         | warn          | no     | The relayer ran but did not answer for three checks, so the agent restarted it.                                                                                                                               |
 | `registered`, `stake_added`, `trying_again` | info          | no     | What the agent did by itself.                                                                                                                                                                                 |
 | `registry_unreachable`                      | warn          | no     | The registry could not be read. Check `REGISTRY_RPC_URL`.                                                                                                                                                     |
-| `pause_failed`                              | error         | -      | The agent could not write the pause file. Stop relaying by hand: `docker compose stop tunnel`.                                                                                                                |
+| `pause_failed`                              | error         | -      | The agent could not write the pause file. Stop relaying by hand: `docker compose stop relayer`.                                                                                                               |
 | `alert_webhook_failed`                      | warn          | no     | The webhook refused or timed out. Fix the webhook; alerts are still in the logs.                                                                                                                              |
 
 ## Pausing and clearing a pause

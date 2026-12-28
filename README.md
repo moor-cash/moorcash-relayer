@@ -34,9 +34,10 @@ curl -fsSL https://raw.githubusercontent.com/moor-cash/moorcash-relayer/main/dep
 bash install.sh
 ```
 
-It asks for your domain, your limits and, if you want them, Telegram alerts; it creates the wallet key on that server and
-starts the agent, which starts the relayer and looks after it (see "Agent"). [docs/operations.md](docs/operations.md)
-explains each step and how to do it by hand.
+It asks for your domain, how wallets reach the server, your limits and, if you want them, Telegram alerts; it creates the
+wallet key on that server and starts the agent, which starts the relayer and looks after it (see "Agent"). Requests can
+come in through a Cloudflare Tunnel, through Caddy on the server, or through a proxy you already have.
+[docs/operations.md](docs/operations.md) explains each step and how to do it by hand.
 
 Without the container it needs Node 24 and pnpm 11:
 

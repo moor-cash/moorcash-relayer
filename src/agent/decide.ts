@@ -149,7 +149,7 @@ function publicFeeFindings(fees: Observation['publicFees'], config: DecideConfig
   for (const chain of config.chains.values()) {
     const published = fees.fees[String(chain.chainId)]?.[NATIVE_FEE_KEY];
     if (!isWithin(published, chain.minFee, chain.maxFee)) {
-      // Usually the tunnel points at another service, or the relayer runs an older configuration.
+      // Usually the tunnel or proxy points at another service, or the relayer runs an older configuration.
       findings.push({
         key: `public_fees:${chain.chainId}`,
         level: 'error',
