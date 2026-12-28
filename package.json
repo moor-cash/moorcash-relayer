@@ -21,7 +21,7 @@
     "format:check": "prettier --check ."
   },
   "dependencies": {
-    "@moor/contracts": "github:moor-cash/moorcash-interface#1adf705d2dd81ae1e552200dfe7b675d1a32c4a6&path:packages/contracts",
+    "@moor/contracts": "github:moor-cash/moorcash-interface#5ef8fc748e1bdc58392b6940e7b7d15f03bba1e8&path:packages/contracts",
     "hpke": "1.1.10",
     "ohttp-ts": "1.0.0",
     "tsx": "4.23.15",

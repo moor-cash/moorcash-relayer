@@ -5,7 +5,6 @@
 import { clampFee, neededFee, nextFee } from '../fee';
 import type { Pause } from '../pause';
 import type { AgentConfig } from './config';
-import { STAKE_WARN_PERCENT } from './decide';
 import type { ChainReading, Finding, Observation } from './decide';
 import { eth, moor } from './format';
 import type { Trial } from './memory';
@@ -85,7 +84,7 @@ export function planStake(
       `send ${moor(target)} to ${config.relayerAddress}; it is staked from there and the relayer is listed`,
     );
   }
-  if (staked * 100n >= minStake * (100n + STAKE_WARN_PERCENT)) return null;
+  if (staked >= minStake) return null;
   const left = config.stakeDailyLimit - stats.stakedToday;
   const amount = least(target - staked, held, left > 0n ? left : 0n);
   if (amount > 0n) return { action: 'add', amount };

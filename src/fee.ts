@@ -5,8 +5,6 @@ export const GAS_HEADROOM = 120n;
  * 1.76M, and a swap over more pools somewhat more (ADR-0048 D5).
  */
 export const RELAY_GAS = 2_000_000n;
-/** viem offers this many percent of the current base fee, so gas may rise before the transaction is mined. */
-const PRICE_HEADROOM = 120n;
 /** A fee this many percent above what is needed comes down; anything closer stays, so quotes do not flicker. */
 const LOWER_ABOVE_PERCENT = 110n;
 
@@ -20,14 +18,16 @@ export interface FeeInputs {
 }
 
 /**
- * The fee that pays for any relay now: its gas plus the margin, and never less than the most that gas could cost,
- * which the relayer checks before it sends. The burn comes out of the stake, so the fee carries it as well.
+ * The least this relayer takes for any relay now: the gas limit at the current price, or the gas plus the margin where
+ * that is more. The burn comes out of the stake, so the fee carries it as well.
+ *
+ * Wallets pay every relayer one price, a fifth above this for a gas price that rises before the transaction is mined
+ * (ADR-0067). A relayer that asks for more than that price is tried last, so leaving the fifth out keeps it in the draw
+ * when its node and the wallet's read gas a little apart.
  */
 export function neededFee({ gasPrice, gasPerRelay, marginPercent, burnBps }: FeeInputs): bigint {
-  const withMargin = gasPerRelay * gasPrice * (100n + marginPercent) * 100n;
-  const worstCase = gasPerRelay * GAS_HEADROOM * gasPrice * PRICE_HEADROOM;
-  const cost = withMargin > worstCase ? withMargin : worstCase;
-  return roundUp(ceilDiv(cost, BigInt(10_000 - burnBps)));
+  const percent = 100n + marginPercent > GAS_HEADROOM ? 100n + marginPercent : GAS_HEADROOM;
+  return roundUp(ceilDiv(gasPerRelay * gasPrice * percent * 100n, BigInt(10_000 - burnBps)));
 }
 
 /** Rises at once, since a fee below cost only turns wallets away; falls only once it is clearly too high. */

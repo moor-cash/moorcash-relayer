@@ -7,7 +7,7 @@ const READ_TIMEOUT_MS = 5_000;
 
 /**
  * What gas calls for right now, on each chain whose fee may move. The agent sets the fee only on its first round, and
- * until then a relayer that opened at the floor of its range would quote less than it accepts.
+ * until then a relayer that opened at the floor of its range would quote less than it takes.
  */
 export async function openingFees(
   chains: ReadonlyMap<number, ChainRuntime>,

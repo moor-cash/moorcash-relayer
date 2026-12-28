@@ -148,14 +148,14 @@ describe('the fee a relayer opens at', () => {
 
   it('is what gas calls for now, not the floor of its range', async () => {
     // 2,000,000 gas at 2 gwei, with room for a dearer limit and a dearer block (120% each).
-    expect(await open()).toBe(5_800_000_000_000_000n);
+    expect(await open()).toBe(4_800_000_000_000_000n);
   });
 
   it('carries the burn of the router', async () => {
     const backend = new FakeChain();
     backend.burnBps = 5_000n;
     backend.feeQuote = { ...backend.feeQuote, gasPrice: GWEI };
-    expect(await open({ ...range, router: ROUTER }, backend)).toBe(5_800_000_000_000_000n);
+    expect(await open({ ...range, router: ROUTER }, backend)).toBe(4_800_000_000_000_000n);
   });
 
   it('stays inside the range', async () => {

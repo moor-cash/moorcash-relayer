@@ -2,7 +2,7 @@
 
 The relayer for the MOOR shielded pool, and the agent that runs it unattended. A wallet proves a private send or a withdrawal and posts it here; the
 relayer checks it, simulates it, and submits `Pool.transact` from its own hot wallet, so the user's 0x address never
-shows up as the sender. The pool pays the relayer its published fee in the chain's native coin from the user's fee lane.
+shows up as the sender. The pool pays the relayer its fee in the chain's native coin from the user's fee lane.
 
 MOOR runs one relayer from this repository. Until RelayerRegistry is deployed it is the only one the app uses (ADR-0065);
 after that it is listed and chosen on the same terms as every other (ADR-0048), and anyone can run one with their own hot
@@ -15,8 +15,8 @@ Experimental. Nothing here has had an independent review.
 ```
 wallet (@moor/shielded RelayClient)                  relayer (this repo)                   chain
   reads RelayerRegistry: active relayers + URLs
-  GET {url}/fees  ─────────────────────────────────▶  fee per chain, native coin
-  picks at random among fees <= 1.2x cheapest, proves with that fee
+  GET {url}/fees  ─────────────────────────────────▶  the least it takes, per chain, native coin
+  works out one price from gas, draws evenly among those that take it, proves with that price (ADR-0067)
   POST {url}/v1/relay  ────────────────────────────▶  validate, eth_call, send  ──────────▶  Pool.transact
   GET {url}/v1/status/:id  ◀───────────────────────  pending / submitted / confirmed / failed
   checks Pool.isSpent on its own RPC before believing "confirmed"
@@ -90,12 +90,13 @@ rules, with no AI model behind it and no cost per decision. Every minute it chec
 RPC, the stake and the last confirmed transaction, and then:
 
 - **Fee.** It sets the fee from the gas price, inside `FEE_MIN` and `FEE_MAX`. A higher price is followed at once, a lower
-  one when the fee is more than 10% too high. The fee covers the most the gas may cost, which the relayer checks before it
-  sends, so it usually lands about 45% above what the gas ends up costing. A fee already quoted is honoured for another 15
-  minutes.
+  one when the fee is more than 10% too high. It is the least the relayer takes. Wallets pay one price to every
+  relayer that takes it, a fifth above this fee (ADR-0067), so a lower fee brings no more work and a much higher one puts
+  this relayer last. A fee already quoted is honoured for another 15 minutes.
 - **RPC.** Endpoints that are down, stuck or on another chain move behind the others.
 - **Stake.** With `RELAYER_STAKE_DAILY_LIMIT` set, it registers the relayer once the wallet holds the minimum stake, and
-  tops the stake up to `AGENT_STAKE_TARGET_PERCENT` of the minimum when it comes within 10% of it.
+  tops the stake up to `AGENT_STAKE_TARGET_PERCENT` of the minimum once burns have taken it under the minimum. The
+  registry keeps listing it until `keepStake`, which leaves time for that.
 - **Trouble.** It restarts a relayer that exits or stops answering. After `AGENT_MAX_FAILED_SUBMISSIONS` failures in a row
   it pauses, waits 15 minutes, and tries again with twice the wait each time, five times at most.
 - **Danger.** If the relayer signs with another address than `AGENT_RELAYER_ADDRESS`, or an unstake starts that you did not
@@ -115,9 +116,9 @@ token into its own stake; there is no order that pays anyone else, takes stake o
 | `AGENT_RELAYER_ADDRESS`                             | required  | The hot wallet's address                                     |
 | `RELAYER_PAUSE_FILE`, `RELAYER_STATS_PORT`          | required  | How the agent pauses and reads the relayer                   |
 | `REGISTRY_RPC_URL`, `REGISTRY_ADDRESS`              |           | Turn on everything about the stake                           |
-| `AGENT_FEE_MARGIN_PERCENT`                          | `10`      | Least profit over the gas used                               |
+| `AGENT_FEE_MARGIN_PERCENT`                          | `10`      | Least profit over the gas used; above 44, wallets ask last   |
 | `AGENT_GAS_PER_RELAY`                               | `2000000` | Gas the fee has to cover, a swap included                    |
-| `AGENT_STAKE_TARGET_PERCENT`                        | `150`     | What a top-up brings the stake to, in percent of the minimum |
+| `AGENT_STAKE_TARGET_PERCENT`                        | `110`     | What a top-up brings the stake to, in percent of the minimum |
 | `AGENT_MAX_FAILED_SUBMISSIONS`                      | `3`       | Failures in a row before it pauses                           |
 | `AGENT_CHECK_INTERVAL_SECONDS`                      | `60`      | Time between checks                                          |
 | `AGENT_TELEGRAM_TOKEN_FILE`, `AGENT_TELEGRAM_OWNER` |           | The bot's token and your user id                             |
@@ -126,9 +127,11 @@ token into its own stake; there is no order that pays anyone else, takes stake o
 
 ## Operator staking
 
-Wallets offer only relayers that are active in RelayerRegistry: registered with a URL and staked at least the
-registry's `minStake` of its stake token. The registry is deployed once and lists relayers for every chain; register
-with the same key the relayer uses, so the listed address is the one that receives the fees on every chain.
+Wallets offer only relayers that are active in RelayerRegistry: registered with a URL and staked with the registry's
+`minStake` of its stake token. Burns may then take the stake down to `keepStake` before the listing ends; an unstake
+that leaves less than `minStake` ends it at once. Everyone listed has the same chance of being picked, whatever they
+stake. The registry is deployed once and lists relayers for every chain; register with the same key the relayer uses, so
+the listed address is the one that receives the fees on every chain.
 
 ```sh
 export REGISTRY_RPC_URL=https://...           # the registry's chain
@@ -156,16 +159,16 @@ the cost of being listed (see `RelayerRegistry.sol`).
   secret). The key is never logged and never part of an error message.
 - **What it accepts.** Only `Pool.transact` on the configured pools, only sends and withdrawals (deposits pull money
   from the sender, so they are refused), only with `extData.relayer == 0` and a fee at or above the quote and above the
-  worst-case gas cost, only after an `eth_call` from the hot wallet at the fee per gas it will pay succeeds. A
-  native-coin withdrawal or any `refund` to an address with code (a contract wallet, or an EIP-7702 delegated account)
-  is relayed like any other. The coin goes out with a plain call, so such a recipient can pass the simulation and
-  revert once mined, at the relayer's cost. A Private Swap goes through `Pool.swap`, simulated with `eth_simulateV1`;
-  it is refused when its simulated output runs less than `SWAP_MARGIN_BPS` above `minOut`, a provisional default while
-  ADR-0030 leaves the relayer's swap handling open. Nothing is refused because of an earlier revert: a revert pays no
-  fee and can be repeated, so what the hot wallet holds is what it can cost. A withdrawal, send or swap that pays its
-  fee out of the amount (ADR-0049) goes through the `RelayRouter`, which reverts below the fee this relayer asks. One
-  transaction at a time per chain, so nonces and the balance check do not race; a request that waited more than 5 s in
-  that queue is dropped, since the wallet has moved on.
+  gas limit at the current gas price, only after an `eth_call` from the hot wallet at the fee per gas it will pay
+  succeeds. A native-coin withdrawal or any `refund` to an address with code (a contract wallet, or an EIP-7702
+  delegated account) is relayed like any other. The coin goes out with a plain call, so such a recipient can pass the
+  simulation and revert once mined, at the relayer's cost. A Private Swap goes through `Pool.swap`, simulated with
+  `eth_simulateV1`; it is refused when its simulated output runs less than `SWAP_MARGIN_BPS` above `minOut`, a
+  provisional default while ADR-0030 leaves the relayer's swap handling open. Nothing is refused because of an earlier
+  revert: a revert pays no fee and can be repeated, so what the hot wallet holds is what it can cost. A withdrawal, send
+  or swap that pays its fee out of the amount (ADR-0049) goes through the `RelayRouter`, which reverts below the fee
+  this relayer asks. One transaction at a time per chain, so nonces and the balance check do not race; a request that
+  waited more than 5 s in that queue is dropped, since the wallet has moved on.
 - **Front-running.** `extData.relayer` is zero, so the pool pays the fee to whoever submits first (ADR-0017). On a
   chain with a public mempool, anyone can copy a pending relay with a higher tip, take the fee, and leave this
   relayer's transaction to revert with `NullifierAlreadySpent`. The user loses nothing (the payment happens once); the

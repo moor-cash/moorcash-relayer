@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { moorPoolAbi, moorRelayAbi } from '@moor/contracts';
 
+import { RELAY_GAS, neededFee } from '../src/fee';
 import { createLogger } from '../src/log';
 import { NATIVE_FEE_KEY, Relayer } from '../src/relayer';
 import type { ChainConfig } from '../src/config';
@@ -287,12 +288,6 @@ describe('POST /v1/relay', () => {
     expect(await errorOf(await post(relayBody()))).toMatchObject({
       status: 400,
       code: 'fee_too_low',
-    });
-    // Priced at the most the transaction may pay per gas, not at today's price.
-    chain.feeQuote = { gasPrice: 2n * GWEI, maxFeePerGas: 5n * GWEI, maxPriorityFeePerGas: GWEI };
-    expect(await errorOf(await post(relayBody()))).toMatchObject({
-      status: 400,
-      code: 'fee_too_low',
       requiredFee: (720_000n * 5n * GWEI).toString(),
     });
     chain.feeQuote = { gasPrice: 2n * GWEI, maxFeePerGas: 4n * GWEI, maxPriorityFeePerGas: GWEI };
@@ -304,6 +299,20 @@ describe('POST /v1/relay', () => {
       code: 'insufficient_relayer_balance',
     });
     expect(chain.sent).toHaveLength(0);
+  });
+
+  it('takes the least it publishes for a transaction as large as that is figured on', async () => {
+    const chain = new FakeChain();
+    chain.feeQuote = { gasPrice: 2n * GWEI, maxFeePerGas: 3n * GWEI, maxPriorityFeePerGas: GWEI };
+    const published = neededFee({
+      gasPrice: 2n * GWEI,
+      gasPerRelay: RELAY_GAS,
+      marginPercent: 10n,
+      burnBps: 0,
+    });
+    chain.gas = RELAY_GAS;
+    const { post } = await start(chain);
+    expect((await post(relayBody({ relayerFee: published.toString() }))).status).toBe(200);
   });
 
   it('caps the fee per gas it offers at its own limit', async () => {
@@ -677,11 +686,11 @@ describe('a fee paid out of the amount', () => {
   it('checks the gas against the fee the call enforces, not the one a simulation shows', async () => {
     const chain = new FakeChain();
     chain.routerFee = FEE * 100n;
-    chain.gas = 900_000n;
+    chain.gas = 1_800_000n;
     const { post } = await startRouted(chain);
     expect(await errorOf(await post(termsRelayBody()))).toMatchObject({
       code: 'fee_too_low',
-      requiredFee: (1_080_000n * 4n * GWEI).toString(),
+      requiredFee: (2_160_000n * 2n * GWEI).toString(),
     });
     const enough = termsRelayBody({ fee: (FEE * 2n).toString() });
     expect((await post(enough)).status).toBe(200);
@@ -690,8 +699,8 @@ describe('a fee paid out of the amount', () => {
 
   it('has a swap insist on the gas once that is above the quote, when its route pays enough', async () => {
     const chain = new FakeChain();
-    chain.gas = 900_000n;
-    const cost = 1_080_000n * 4n * GWEI;
+    chain.gas = 1_800_000n;
+    const cost = 2_160_000n * 2n * GWEI;
     const required = (cost * 10_010n) / 10_000n;
     const { post } = await startRouted(chain);
     const body = swapRelayBody();

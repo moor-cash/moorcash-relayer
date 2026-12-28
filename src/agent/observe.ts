@@ -52,13 +52,19 @@ export function createObserver(config: AgentConfig): () => Promise<Observation> 
     const contract = { address: config.registry.address, abi: moorRelayersAbi } as const;
     try {
       stakeToken ??= await registryClient.readContract({ ...contract, functionName: 'stakeToken' });
-      const [info, minStake, held] = await Promise.all([
+      const [info, active, minStake, keepStake, held] = await Promise.all([
         registryClient.readContract({
           ...contract,
           functionName: 'relayerInfo',
           args: [config.relayerAddress],
         }),
+        registryClient.readContract({
+          ...contract,
+          functionName: 'isActive',
+          args: [config.relayerAddress],
+        }),
         registryClient.readContract({ ...contract, functionName: 'minStake' }),
+        registryClient.readContract({ ...contract, functionName: 'keepStake' }),
         registryClient.readContract({
           address: stakeToken,
           abi: erc20Abi,
@@ -72,7 +78,9 @@ export function createObserver(config: AgentConfig): () => Promise<Observation> 
         staked: info.staked,
         pending: info.pending,
         unlockAt: BigInt(info.unlockAt),
+        active,
         minStake,
+        keepStake,
         held,
       };
       return reading;

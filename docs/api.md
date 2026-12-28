@@ -25,8 +25,10 @@ Anyone can run a relayer and list it in RelayerRegistry. MOOR runs one on the sa
 
 ## GET /fees
 
-The relayer's fee per transaction, by chain and token. It may change as gas does. The relayer fee is always paid in the native coin, under
-the key `0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee`. A fee is a fixed amount, never a percentage.
+The least the relayer takes per transaction, by chain and token. It may change as gas does. Wallets may pay more: the
+app pays one price, worked out from gas, to every relayer that takes it (ADR-0067). The relayer fee is always paid in
+the native coin, under the key `0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee`. A fee is a fixed amount, never a
+percentage.
 
 ```json
 {
@@ -168,11 +170,11 @@ this until ADR-0030's open point on the swap simulation step is ruled on:
   exactly the quote.
 
 A swap uses more gas than a send, so set a fee that covers one: the agent figures its fee on 2.0 million gas. Where the
-fee does not cover the gas, the relayer answers `fee_too_low` with `requiredFee`. The gas is held against the fee the
-call enforces, never against what the simulation happened to pay. A swap's call normally enforces the lowest quote still
-honoured; when the gas costs more than that and the route pays enough in the simulation, the relayer has the call
-enforce the gas instead. No transaction gets a gas limit above 6,000,000 (`simulation_failed`, reason `too_much_gas`).
-Operators should send swaps through a private transaction route where the chain has one, since a
+fee does not cover the gas limit at the current gas price, the relayer answers `fee_too_low` with `requiredFee`. The gas
+is held against the fee the call enforces, never against what the simulation happened to pay. A swap's call normally
+enforces the lowest quote still honoured; when the gas costs more than that and the route pays enough in the simulation,
+the relayer has the call enforce the gas instead. No transaction gets a gas limit above 6,000,000 (`simulation_failed`,
+reason `too_much_gas`). Operators should send swaps through a private transaction route where the chain has one, since a
 public mempool lets others trade against the swap up to `minOut` [unverified per chain].
 
 ### A fee paid out of the amount
@@ -219,7 +221,7 @@ the existing job if the exact same transaction is already in flight, or refuses 
 in-flight job spends; then, one transaction at a time per chain, drops the request if it waited in the queue more than
 5 s (the wallet has moved on by then), checks the deadline against the latest block, reads the gas price and checks it
 against its limit, simulates the call with `eth_call` from its hot wallet at the fee per gas it will pay, estimates
-gas, checks the fee against the worst-case gas cost (gas limit times the highest fee per gas it may pay), checks its
+gas, checks the fee against the gas limit at the current gas price, checks its
 balance, and sends.
 
 An address with code (a contract wallet, or an account delegated under EIP-7702, whose code starts with `0xef0100`) is
@@ -288,28 +290,28 @@ to keep it from reaching the next one. Every error moves the wallet to the next 
 willing to try. The wallet's own `eth_call` before the first relayer sees the transaction is what catches a
 transaction that is wrong in itself. The last column says what the code means for the wallet.
 
-| Code                           | HTTP | Meaning                                                                     | For the wallet                                             |
-| ------------------------------ | ---- | --------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `bad_request`                  | 400  | Malformed JSON or a field breaks the rules above                            | Next relayer                                               |
-| `payload_too_large`            | 413  | Body over 32 KiB                                                            | Next relayer                                               |
-| `unsupported_media_type`       | 415  | Not `application/json`                                                      | Next relayer                                               |
-| `unsupported_chain`            | 400  | This relayer does not serve the chain                                       | Next relayer                                               |
-| `unsupported_pool`             | 400  | This relayer does not serve the pool                                        | Next relayer                                               |
-| `relayer_must_be_zero`         | 400  | `extData.relayer` is not zero                                               | Next relayer                                               |
-| `unsupported_transaction`      | 400  | A deposit, or a fee paid out of the amount without the router (`reason`)    | Next relayer; if all refuse, send from the user's wallet   |
-| `fee_too_low`                  | 400  | Below the quote, or below the worst-case gas cost right now (`requiredFee`) | The same relayer once more at `requiredFee`, then the next |
-| `deadline_too_soon`            | 400  | `deadline` is less than 60 s ahead                                          | Next relayer; if all refuse, prove again                   |
-| `ciphertext_mismatch`          | 400  | A ciphertext does not hash to its `ciphertextHashes` entry                  | Next relayer                                               |
-| `simulation_failed`            | 422  | `eth_call` reverts; see `reason`                                            | Next relayer; check the pool first if it may have landed   |
-| `conflict`                     | 409  | Another in-flight transaction here spends one of these nullifiers           | Next relayer                                               |
-| `rate_limited`                 | 429  | Too many requests from this client; `retry-after` header in seconds         | Next relayer                                               |
-| `gas_price_too_high`           | 503  | Gas is above the relayer's limit                                            | Next relayer                                               |
-| `insufficient_relayer_balance` | 503  | The hot wallet cannot pay for gas                                           | Next relayer                                               |
-| `unavailable`                  | 503  | The relayer cannot reach its node, is full, or the request queued over 5 s  | Next relayer                                               |
-| `paused`                       | 503  | The operator has paused relaying; fees, health and job status still answer  | Next relayer                                               |
-| `not_found`                    | 404  | Unknown path or job                                                         |                                                            |
-| `method_not_allowed`           | 405  | Wrong method; `allow` header lists the right one                            |                                                            |
-| `internal`                     | 500  | Anything else                                                               | Next relayer                                               |
+| Code                           | HTTP | Meaning                                                                    | For the wallet                                             |
+| ------------------------------ | ---- | -------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `bad_request`                  | 400  | Malformed JSON or a field breaks the rules above                           | Next relayer                                               |
+| `payload_too_large`            | 413  | Body over 32 KiB                                                           | Next relayer                                               |
+| `unsupported_media_type`       | 415  | Not `application/json`                                                     | Next relayer                                               |
+| `unsupported_chain`            | 400  | This relayer does not serve the chain                                      | Next relayer                                               |
+| `unsupported_pool`             | 400  | This relayer does not serve the pool                                       | Next relayer                                               |
+| `relayer_must_be_zero`         | 400  | `extData.relayer` is not zero                                              | Next relayer                                               |
+| `unsupported_transaction`      | 400  | A deposit, or a fee paid out of the amount without the router (`reason`)   | Next relayer; if all refuse, send from the user's wallet   |
+| `fee_too_low`                  | 400  | Below the quote, or below what its gas costs right now (`requiredFee`)     | The same relayer once more at `requiredFee`, then the next |
+| `deadline_too_soon`            | 400  | `deadline` is less than 60 s ahead                                         | Next relayer; if all refuse, prove again                   |
+| `ciphertext_mismatch`          | 400  | A ciphertext does not hash to its `ciphertextHashes` entry                 | Next relayer                                               |
+| `simulation_failed`            | 422  | `eth_call` reverts; see `reason`                                           | Next relayer; check the pool first if it may have landed   |
+| `conflict`                     | 409  | Another in-flight transaction here spends one of these nullifiers          | Next relayer                                               |
+| `rate_limited`                 | 429  | Too many requests from this client; `retry-after` header in seconds        | Next relayer                                               |
+| `gas_price_too_high`           | 503  | Gas is above the relayer's limit                                           | Next relayer                                               |
+| `insufficient_relayer_balance` | 503  | The hot wallet cannot pay for gas                                          | Next relayer                                               |
+| `unavailable`                  | 503  | The relayer cannot reach its node, is full, or the request queued over 5 s | Next relayer                                               |
+| `paused`                       | 503  | The operator has paused relaying; fees, health and job status still answer | Next relayer                                               |
+| `not_found`                    | 404  | Unknown path or job                                                        |                                                            |
+| `method_not_allowed`           | 405  | Wrong method; `allow` header lists the right one                           |                                                            |
+| `internal`                     | 500  | Anything else                                                              | Next relayer                                               |
 
 ## Limits
 
@@ -320,16 +322,18 @@ transaction that is wrong in itself. The last column says what the code means fo
 
 ## Failover (what wallets do)
 
-A wallet sends a transaction to **one relayer at a time**, among the active relayers that quote the chain's native
-coin. Per transaction it picks one at random among those whose fee is at most 1.2 times the cheapest quote
-(`fee <= floor(cheapest * 12 / 10)` in wei), with probability proportional to the MOOR each has staked in
-RelayerRegistry; a relayer with no stake is picked only when no relayer in the band has stake. Failover tries the rest
-of that band drawn the same way, then the relayers above it from the lowest fee up (MOOR ADR-0028, ADR-0029). A fresh
-draw per transaction keeps a wallet from being pinned to one relayer, but a relayer that stakes more is picked more
-often and sees more transactions (neither effect measured). When the next relayer charges more than the fee the user accepted, the wallet shows the new fee and goes on
-only if the user confirms; an equal or lower fee goes ahead without asking. Before the first relayer sees it, the wallet runs the transaction with `eth_call` on its own RPC; a revert
-there ends the attempt. After that, it moves to the next relayer when the POST is not answered within about 8 s, is
-answered with any error, the job ends `failed`, or the transaction does not show up on chain in time.
+A wallet sends a transaction to **one relayer at a time**, among the active relayers that quote the chain's native coin.
+It works out one price for all of them from the gas price it reads and the router's burn: 2,000,000 gas with a fifth of
+headroom on the gas and a fifth on its price, plus the burn, rounded up to two digits, and at most 1.5 times the highest
+fee quoted (MOOR ADR-0067). A quote up to that price is raised to it, and per transaction the wallet draws one of those
+relayers at random, each with the same chance: neither stake nor a lower quote brings more work. Failover tries the rest
+of them in the order drawn, then the relayers that ask for more, from the lowest fee up. A wallet that cannot read the
+gas price pays each relayer its own quote and draws evenly among those within 1.2 times the cheapest. A fresh draw per
+transaction keeps a wallet from being pinned to one relayer. When the next relayer charges more than the fee the user
+accepted, the wallet shows the new fee and goes on only if the user confirms; an equal or lower fee goes ahead without
+asking. Before the first relayer sees it, the wallet runs the transaction with `eth_call` on its own RPC; a revert there
+ends the attempt. After that, it moves to the next relayer when the POST is not answered within about 8 s, is answered
+with any error, the job ends `failed`, or the transaction does not show up on chain in time.
 
 The wallet does not take a relayer's word for the outcome. `confirmed` counts only once the wallet's own RPC shows
 the transaction's nullifiers spent in the pool (`Pool.isSpent`); a relayer that claims success without it is dropped

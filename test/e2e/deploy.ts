@@ -75,8 +75,8 @@ export async function deployPool(
 export interface RegistryConfig {
   pool: Address;
   governance: Address;
+  /** A thousandth of its supply at this moment is what a relayer has to stake. */
   stakeToken: Address;
-  minStake: bigint;
   unstakeDelay: bigint;
   burnBps: number;
   swapRouter: Address;
@@ -114,7 +114,6 @@ export async function deployRegistry(
     functionName: 'initialize',
     args: [
       stakeToken,
-      config.minStake,
       config.unstakeDelay,
       {
         priceOracle,

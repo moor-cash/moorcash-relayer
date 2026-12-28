@@ -34,9 +34,9 @@ const deployer = mnemonicToAccount(MNEMONIC);
 const hotWallet = mnemonicToAccount(MNEMONIC, { addressIndex: 7 });
 const UNIT = 10n ** 18n;
 const MIN_STAKE = 100n * UNIT;
-const DAILY_LIMIT = 30n * UNIT;
+const DAILY_LIMIT = 10n * UNIT;
 const MIN_FEE = 1_000_000_000_000n;
-const mintAbi = parseAbi(['function mint(address to, uint256 amount)']);
+const stakeTokenAbi = parseAbi(['function mintSupply(address to, uint256 amount)']);
 
 let dir: string;
 let anvil: Process;
@@ -68,7 +68,7 @@ it('runs a relayer from an unlisted wallet to a listed, staked one', async () =>
   const wrappedNative = await contract('PrivateSwapMocks.sol', 'MockWETH9');
   const swapRouter = await contract('PrivateSwapMocks.sol', 'MockSwapRouter02');
   const token = await contract('MockTokens.sol', 'MockERC20');
-  const stakeToken = await contract('MockTokens.sol', 'MockERC20');
+  const stakeToken = await contract('GovernanceMocks.sol', 'MockGovernanceToken');
   const { pool, governance } = await deployPool(deploy, deployer.address, {
     verifier: await contract(
       'JoinSplitVerifier_UNSAFE_TEST_KEYS.sol',
@@ -83,11 +83,23 @@ it('runs a relayer from an unlisted wallet to a listed, staked one', async () =>
     wrappedNative,
     sanctionsOracle: zeroAddress,
   });
+  const send = async (hash: Promise<Hex>) => {
+    await client.waitForTransactionReceipt({ hash: await hash });
+  };
+  const give = (amount: bigint, to: Address = hotWallet.address) =>
+    send(
+      wallet.writeContract({
+        address: stakeToken,
+        abi: stakeTokenAbi,
+        functionName: 'mintSupply',
+        args: [to, amount],
+      }),
+    );
+  await give(1_000n * MIN_STAKE, deployer.address);
   const { registry } = await deployRegistry(deploy, {
     pool,
     governance,
     stakeToken,
-    minStake: MIN_STAKE,
     unstakeDelay: 7n * 24n * 3600n,
     burnBps: 1_000,
     swapRouter,
@@ -95,15 +107,6 @@ it('runs a relayer from an unlisted wallet to a listed, staked one', async () =>
   });
   const listing = { address: registry, abi: moorRelayersAbi } as const;
   const router = await client.readContract({ ...listing, functionName: 'router' });
-  const give = async (amount: bigint) => {
-    const hash = await wallet.writeContract({
-      address: stakeToken,
-      abi: mintAbi,
-      functionName: 'mint',
-      args: [hotWallet.address, amount],
-    });
-    await client.waitForTransactionReceipt({ hash });
-  };
   const state = () =>
     client.readContract({ ...listing, functionName: 'relayerInfo', args: [hotWallet.address] });
 
@@ -145,10 +148,22 @@ it('runs a relayer from an unlisted wallet to a listed, staked one', async () =>
   await until('the listing', async () => (await state()).registered);
   expect(await state()).toMatchObject({ url, staked: 105n * UNIT });
 
-  // 45 short of the target of 150, of which a day allows 30.
+  // Relays burn it down to 95, under the minimum and still listed: 15 short of the target of 110, and a day allows 10.
   await give(500n * UNIT);
-  await until('the top-up', async () => (await state()).staked > 105n * UNIT);
-  expect((await state()).staked).toBe(105n * UNIT + DAILY_LIMIT);
+  await client.request({ method: 'anvil_impersonateAccount', params: [router] } as never);
+  await client.request({ method: 'anvil_setBalance', params: [router, toHex(UNIT)] } as never);
+  await send(
+    wallet.writeContract({
+      ...listing,
+      account: router,
+      functionName: 'burnFor',
+      args: [hotWallet.address, 10n * UNIT],
+    }),
+  );
+  await until('the top-up', async () => (await state()).staked > 95n * UNIT);
+  expect(said('stake_burned_down')).toBe(true);
+  expect(said('stake_below_minimum')).toBe(false);
+  expect((await state()).staked).toBe(95n * UNIT + DAILY_LIMIT);
 
   const quoted = async () => {
     const { fees } = (await (await fetch(`${url}/fees`)).json()) as {

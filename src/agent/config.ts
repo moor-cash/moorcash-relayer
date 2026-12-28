@@ -32,12 +32,15 @@ export interface AgentConfig {
   chains: ReadonlyMap<number, ChainConfig>;
   /** Null until RelayerRegistry is deployed (ADR-0048 D6); stake and unstake are then not watched. */
   registry: { rpcUrls: readonly string[]; address: Address } | null;
-  /** Profit over the gas a relay uses, in percent, when the fee follows gas (a chain with FEE_MIN and FEE_MAX). */
+  /** Least profit over the gas a relay uses, in percent, when the fee follows gas (a chain with FEE_MIN and FEE_MAX). */
   feeMarginPercent: number;
   gasPerRelay: number;
   /** Zero: the stake is left to a person. The relayer keeps to this limit; the agent reads it to explain itself. */
   stakeDailyLimit: bigint;
-  /** What a first stake or a top-up brings the stake to, in percent of `minStake`. */
+  /**
+   * What a first stake or a top-up brings the stake to, in percent of `minStake`. More than the minimum brings no more
+   * work, only more to burn before the next top-up.
+   */
   stakeTargetPercent: number;
   telegram: { token: string; owner: number } | null;
   reportHourUtc: number;
@@ -58,7 +61,7 @@ type Env = Record<string, string | undefined>;
  *   AGENT_ALLOW_UNSTAKE=false                     optional
  *   AGENT_FEE_MARGIN_PERCENT=10                   optional
  *   AGENT_GAS_PER_RELAY=2000000                   optional
- *   AGENT_STAKE_TARGET_PERCENT=150                optional, percent of minStake
+ *   AGENT_STAKE_TARGET_PERCENT=110                optional, percent of minStake
  *   AGENT_TELEGRAM_TOKEN_FILE=/run/secrets/...    optional, with AGENT_TELEGRAM_OWNER
  *   AGENT_TELEGRAM_OWNER=123456789                the owner's Telegram user id
  *   AGENT_REPORT_HOUR_UTC=8                       optional
@@ -111,9 +114,9 @@ export function loadAgentConfig(env: Env = process.env): AgentConfig {
     ),
     stakeDailyLimit: wei(env.RELAYER_STAKE_DAILY_LIMIT?.trim() || '0', 'RELAYER_STAKE_DAILY_LIMIT'),
     stakeTargetPercent: integer(
-      env.AGENT_STAKE_TARGET_PERCENT ?? '150',
+      env.AGENT_STAKE_TARGET_PERCENT ?? '110',
       'AGENT_STAKE_TARGET_PERCENT',
-      115,
+      101,
       200,
     ),
     telegram: loadTelegram(env),

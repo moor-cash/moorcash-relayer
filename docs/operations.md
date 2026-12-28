@@ -97,9 +97,11 @@ Fill in `.env`:
 - `RELAYER_4663_RPC_URL`, `RELAYER_4663_POOLS`, `RELAYER_4663_ROUTER` for Robinhood Chain.
 - `RELAYER_4663_RPC_URL` takes several endpoints, best first. With only one, an outage of that endpoint is an outage of
   your relayer.
-- `RELAYER_4663_FEE_MIN` and `RELAYER_4663_FEE_MAX`: the range the agent sets the fee in. The relayer starts at what gas calls
-  for, and at `RELAYER_4663_FEE`, which lies within the range, only while no node answers. The fee covers gas and the
-  router's stake burn; it is not set to undercut anyone.
+- `RELAYER_4663_FEE_MIN` and `RELAYER_4663_FEE_MAX`: the range the agent sets the fee in. The relayer starts at what gas
+  calls for, and at `RELAYER_4663_FEE`, which lies within the range, only while no node answers. It is the least you
+  take, and it covers gas and the router's stake burn. Wallets pay every relayer the same price, about a fifth above
+  that, so asking for less brings no more work, and asking for more than that price puts you behind every relayer that
+  takes it.
 - `RELAYER_STAKE_DAILY_LIMIT`: the most MOOR, in base units, that may go from the wallet into the stake in 24 hours. Leave
   it at 0 to do that yourself.
 - `RELAYER_4663_MAX_GAS_PRICE` and `RELAYER_4663_MIN_BALANCE`: what you are willing to lose in a bad hour, and the
@@ -137,8 +139,8 @@ docker compose exec relayer node --import tsx src/cli/registry.ts register \
 docker compose exec relayer node --import tsx src/cli/registry.ts status
 ```
 
-Stake close to `minStake`: wallets pick relayers weighted by stake, and a large stake would crowd out independent
-relayers.
+Stake `minStake` and a little more. Wallets draw among all listed relayers with the same chance for each, whatever they
+have staked, so more brings no more work; it only gives the burn more to take before the next top-up.
 
 ## 7. Topping up
 
@@ -184,8 +186,8 @@ ids, amounts, public addresses and transaction hashes only.
 | `balance_low`                               | warn          | no     | Under twice `MIN_BALANCE`. Top up from the cold wallet.                                                                                                                                                       |
 | `balance_below_minimum`                     | error         | no     | At or below `MIN_BALANCE`: every job is refused. Top up now.                                                                                                                                                  |
 | `gas_above_limit`                           | warn          | no     | Gas is above `MAX_GAS_PRICE`, so jobs are refused until it falls. Raise the limit only if the fee still covers cost.                                                                                          |
-| `stake_near_minimum`                        | warn          | no     | Within 10% of `minStake`; the router's burn will take it under. The agent tops it up if it may; otherwise add stake.                                                                                          |
-| `stake_below_minimum`                       | error         | no     | Wallets no longer list the relayer. Add stake.                                                                                                                                                                |
+| `stake_burned_down`                         | warn          | no     | Burns took the stake under `minStake`. The relayer stays listed until `keepStake`. The agent tops it up if it may; otherwise add stake.                                                                       |
+| `stake_below_minimum`                       | error         | no     | Wallets no longer list the relayer. It takes the whole `minStake` to come back.                                                                                                                               |
 | `not_registered`                            | warn          | no     | The address is not in the registry. Register (step 6).                                                                                                                                                        |
 | `registry_url_mismatch`                     | warn          | no     | The registered URL differs from `AGENT_PUBLIC_URL`. Fix one of them (`registry set-url`).                                                                                                                     |
 | `rpc_unreachable`                           | warn          | no     | None of the chain's RPCs answered the agent. Add another one.                                                                                                                                                 |

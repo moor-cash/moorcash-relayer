@@ -80,6 +80,7 @@ const ANVIL_MNEMONIC = 'test test test test test test test test test test test j
 const USDC_UNIT = 1_000_000n;
 const STAKE_UNIT = 10n ** 18n;
 const MIN_STAKE = 100n * STAKE_UNIT;
+const STAKE_SUPPLY = 1_000n * MIN_STAKE;
 /** Above the minimum, so that the stake each relayed transaction burns does not delist a relayer. */
 const STAKE = 2n * MIN_STAKE;
 /** A tenth of each relayer fee, paid in stake at one stake token per native coin. */
@@ -202,7 +203,7 @@ async function relayersFromRegistry(): Promise<RelayerListing[]> {
   });
   return Promise.all(
     active.map(async (address) => {
-      const { url, staked } = await client.readContract({
+      const { url } = await client.readContract({
         address: registry,
         abi: moorRelayersAbi,
         functionName: 'relayerInfo',
@@ -219,7 +220,7 @@ async function relayersFromRegistry(): Promise<RelayerListing[]> {
           Object.fromEntries(Object.entries(fees).map(([token, fee]) => [token, BigInt(fee)])),
         ]),
       );
-      return { address, url, stake: staked, feeByChain };
+      return { address, url, feeByChain };
     }),
   );
 }
@@ -322,12 +323,19 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
       sanctionsOracle: zeroAddress,
     });
     pool = await readPoolContext(client, deployed.pool);
-    const stakeToken = await deploy(forgeBytecode('MockTokens.sol', 'MockERC20'));
+    const stakeToken = await deploy(forgeBytecode('GovernanceMocks.sol', 'MockGovernanceToken'));
+    await client.waitForTransactionReceipt({
+      hash: await wallets[0]!.writeContract({
+        address: stakeToken,
+        abi: parseAbi(['function mintSupply(address to, uint256 amount)']),
+        functionName: 'mintSupply',
+        args: [accounts[0]!, STAKE_SUPPLY],
+      }),
+    });
     const listing = await deployRegistry(deploy, {
       pool: pool.address,
       governance: deployed.governance,
       stakeToken,
-      minStake: MIN_STAKE,
       unstakeDelay: SEVEN_DAYS,
       burnBps: BURN_BPS,
       swapRouter: venue.swapRouter,
@@ -418,7 +426,6 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     // Only the real relayer this time, the way the app lists it from the registry.
     const listed = await relayersFromRegistry();
     expect(listed.map((r) => r.address)).toEqual([hotWallet, wallets[6]!.account.address]);
-    expect(listed.map((r) => r.stake)).toEqual([STAKE, STAKE]);
     const real = listed.filter((r) => r.address === hotWallet);
 
     const bobAddress = encodeAddress(newPaymentAddress(bob));
@@ -476,8 +483,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     expect(log.toLowerCase()).not.toContain(aliceWallet.account.address.slice(2).toLowerCase());
 
     // Failover 1: a relayer at the same fee answers 500; the same proof goes to the next one, without asking the user.
-    // Both are in the price band, so the stake-weighted draw is a point below their total stake;
-    // it is pinned to 0, which lands on the first listed (the broken one).
+    // The draw is between the two, whatever each has staked; it is pinned to 0, the first listed (the broken one).
     broken!.mode = 'error';
     broken!.fee = RELAYER_FEE;
     const fallback = await relayersFromRegistry();
@@ -508,7 +514,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
       release: (tx) => alicePool.release(tx),
     });
     expect(prepared).toEqual([RELAYER_FEE]);
-    expect(drawBounds).toEqual([2n * STAKE - burn]);
+    expect(drawBounds).toEqual([2n]);
     expect(asked).toEqual([]);
     expect(broken!.posts).toBe(1);
     expect(first.relayer.address).toBe(hotWallet);
@@ -518,7 +524,7 @@ describe('relayed private send on a local chain (UNSAFE test keys)', () => {
     await aliceScanner.sync();
 
     // Failover 2: the broken relayer now quotes less. The real relayer's fee is 1.5 times that, outside the 1.2x
-    // band, so the broken one is the only band member and goes first, whatever the draw and the stakes. It never answers;
+    // band, so the broken one is the only band member and goes first, whatever the draw. It never answers;
     // after the timeout the user is asked to accept the higher fee, and the transaction is proved again with it.
     broken!.mode = 'silent';
     broken!.fee = CHEAP_FEE;

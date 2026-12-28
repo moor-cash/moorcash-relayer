@@ -61,7 +61,12 @@ export interface RegistryReading {
   staked: bigint;
   pending: bigint;
   unlockAt: bigint;
+  /** The registry lists it, so wallets offer it. */
+  active: boolean;
+  /** One seat: what it takes to be listed. */
   minStake: bigint;
+  /** How far burns may take the stake before the registry stops listing it. */
+  keepStake: bigint;
   /** Stake token on the hot wallet, not staked. */
   held: bigint;
 }
@@ -86,8 +91,6 @@ export interface DecideConfig {
 
 /** Warn while the hot wallet holds less than this many times its floor. */
 export const BALANCE_WARN_FACTOR = 2n;
-/** Warn while the stake is within this many percent above `minStake`. */
-export const STAKE_WARN_PERCENT = 10n;
 
 export function evaluate(obs: Observation, config: DecideConfig): Finding[] {
   return [
@@ -116,13 +119,19 @@ export function balanceState(balance: bigint, minBalance: bigint): BalanceState 
   return 'ok';
 }
 
-export type StakeState = 'ok' | 'near_minimum' | 'below_minimum';
+export type StakeState = 'ok' | 'burned_down' | 'not_listed';
 
-/** Below `minStake` the registry stops listing the relayer, and wallets stop offering it. */
-export function stakeState(staked: bigint, minStake: bigint): StakeState {
-  if (staked < minStake) return 'below_minimum';
-  if (staked * 100n < minStake * (100n + STAKE_WARN_PERCENT)) return 'near_minimum';
-  return 'ok';
+/**
+ * Burns may take the stake of a listed relayer under `minStake`, down to `keepStake`, before the registry stops listing
+ * it. After that it takes the full `minStake` to come back, so only the registry knows who is listed.
+ */
+export function stakeState({
+  staked,
+  minStake,
+  active,
+}: Pick<RegistryReading, 'staked' | 'minStake' | 'active'>): StakeState {
+  if (!active) return 'not_listed';
+  return staked < minStake ? 'burned_down' : 'ok';
 }
 
 function publicFeeFindings(fees: Observation['publicFees'], config: DecideConfig): Finding[] {
@@ -283,20 +292,20 @@ function registryFindings(registry: Observation['registry'], config: DecideConfi
     ];
   }
   const findings: Finding[] = [];
-  const stake = stakeState(registry.staked, registry.minStake);
-  if (stake === 'below_minimum') {
+  const stake = stakeState(registry);
+  if (stake === 'not_listed') {
     findings.push({
       key: 'stake',
       level: 'error',
       event: 'stake_below_minimum',
       detail: `staked ${moor(registry.staked)}, minimum ${moor(registry.minStake)}; wallets no longer list this relayer`,
     });
-  } else if (stake === 'near_minimum') {
+  } else if (stake === 'burned_down') {
     findings.push({
       key: 'stake',
       level: 'warn',
-      event: 'stake_near_minimum',
-      detail: `staked ${moor(registry.staked)}, within ${STAKE_WARN_PERCENT}% of the minimum of ${moor(registry.minStake)}`,
+      event: 'stake_burned_down',
+      detail: `staked ${moor(registry.staked)}, under the minimum of ${moor(registry.minStake)}; wallets stop listing this relayer below ${moor(registry.keepStake)}`,
     });
   }
   if (normalizeUrl(registry.url) !== config.publicUrl) {

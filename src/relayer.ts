@@ -480,9 +480,10 @@ export class Relayer {
           reason: 'too_much_gas',
         });
       }
-      // The worst case: every unit of the gas limit at the highest price the transaction may pay, against the fee the
-      // call itself enforces.
-      const cost = gas * maxFeePerGas;
+      // Counted as the published fee is (`neededFee`), so that whatever pays that fee is taken: the whole gas limit at
+      // today's price, against the fee the call itself enforces. The limit is a fifth above what the transaction needs,
+      // and `maxFeePerGas` a fifth above today's price, so a rise to that is covered too.
+      const cost = gas * fees.gasPrice;
       let checked = call;
       if (cost > max(lowestFee, statedFee(request))) {
         // A swap names no fee, so its call insists on the lowest quote still honoured, which after a rise is the old one.
@@ -495,7 +496,7 @@ export class Relayer {
         }
         checked = await this.callFor(chain, request, cost);
       }
-      if (balance < cost + config.minBalance) throw this.walletTooLow(config);
+      if (balance < gas * maxFeePerGas + config.minBalance) throw this.walletTooLow(config);
       return { checked, gas, gasFees, fee, exposed: await runsForeignCode(backend, request) };
     } catch (error) {
       throw this.asRelayError(error, config, request);

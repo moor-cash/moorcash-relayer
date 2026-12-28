@@ -15,7 +15,7 @@ import type { Observation, StatsReading } from '../src/agent/decide';
 import { FIRST_WAIT_MS, planFees, planRpc, planStake } from '../src/agent/plan';
 import { rpcStates } from '../src/agent/observe';
 import { Telegram, ownerOf } from '../src/agent/telegram';
-import { neededFee, nextFee } from '../src/fee';
+import { RELAY_GAS, neededFee, nextFee } from '../src/fee';
 import { NATIVE_FEE_KEY } from '../src/relayer';
 import { CHAIN_ID, GWEI, RELAYER, chainConfig } from './helpers';
 
@@ -43,7 +43,9 @@ const registry = {
   staked: 2n * MIN_STAKE,
   pending: 0n,
   unlockAt: 0n,
+  active: true,
   minStake: MIN_STAKE,
+  keepStake: (MIN_STAKE * 9n) / 10n,
   held: 0n,
 };
 
@@ -81,7 +83,7 @@ const config = (dir: string): AgentConfig => ({
   registry: null,
   feeMarginPercent: 10,
   gasPerRelay: 1_030_000,
-  stakeTargetPercent: 150,
+  stakeTargetPercent: 110,
   telegram: null,
   reportHourUtc: 8,
 });
@@ -89,15 +91,25 @@ const config = (dir: string): AgentConfig => ({
 describe('the fee', () => {
   const inputs = { gasPrice: GWEI / 50n, gasPerRelay: 1_030_000n, marginPercent: 10n, burnBps: 0 };
 
-  it('covers the most the gas may cost, which the relayer checks before it sends', () => {
-    // 1.03M gas at 0.02 gwei, with 20% headroom on the gas and on its price.
-    expect(neededFee(inputs)).toBe(30_000_000_000_000n);
-    expect(neededFee(inputs)).toBeGreaterThanOrEqual((20_600_000_000_000n * 144n) / 100n);
+  it('covers the gas limit at the current price', () => {
+    // 1.03M gas at 0.02 gwei, with 20% headroom on the gas.
+    expect(neededFee(inputs)).toBe(25_000_000_000_000n);
   });
 
   it('carries the margin once that is the larger, and the stake burn on top', () => {
     expect(neededFee({ ...inputs, marginPercent: 100n })).toBe(42_000_000_000_000n);
-    expect(neededFee({ ...inputs, burnBps: 5_000 })).toBe(60_000_000_000_000n);
+    expect(neededFee({ ...inputs, burnBps: 5_000 })).toBe(50_000_000_000_000n);
+  });
+
+  it('stays under the price wallets pay while its node reads gas up to a tenth higher than theirs', () => {
+    // What a wallet pays at 0.02 gwei: 2,000,000 gas with a fifth of headroom on the gas and a fifth on its price.
+    const walletPays = 58_000_000_000_000n;
+    const asked = (gasPrice: bigint) =>
+      neededFee({ gasPrice, gasPerRelay: RELAY_GAS, marginPercent: 10n, burnBps: 0 });
+    expect(asked(GWEI / 50n)).toBe(48_000_000_000_000n);
+    expect(asked((GWEI / 50n) * 11n) / 10n).toBeLessThanOrEqual(walletPays);
+    // The fee comes down only when it is a tenth too high, and that is still under what wallets pay.
+    expect((asked(GWEI / 50n) * 11n) / 10n).toBeLessThanOrEqual(walletPays);
   });
 
   it('rises at once, falls only when clearly too high, and stays within the range', () => {
@@ -144,20 +156,20 @@ describe('the stake', () => {
   const plan = (r: Partial<typeof registry>, s: Partial<StatsReading> = {}, over = {}) =>
     planStake(quiet({ registry: r, stats: s }), { ...config('.'), ...over });
 
-  it('is left alone while it is clearly above the minimum', () => {
-    expect(plan({ staked: 1_100n * MOOR, held: 900n * MOOR })).toBeNull();
+  it('is left alone while it covers the minimum', () => {
+    expect(plan({ staked: 1_000n * MOOR, held: 900n * MOOR })).toBeNull();
   });
 
   it('is brought back to the target from what the wallet holds', () => {
-    expect(plan({ staked: 1_050n * MOOR, held: 900n * MOOR })).toEqual({
+    expect(plan({ staked: 950n * MOOR, held: 900n * MOOR })).toEqual({
       action: 'add',
-      amount: 450n * MOOR,
+      amount: 150n * MOOR,
     });
-    expect(plan({ staked: 1_050n * MOOR, held: 20n * MOOR })).toMatchObject({ amount: 20n * MOOR });
+    expect(plan({ staked: 950n * MOOR, held: 20n * MOOR })).toMatchObject({ amount: 20n * MOOR });
   });
 
   it('stops at the daily limit and asks the owner', () => {
-    const low = { staked: 1_050n * MOOR, held: 900n * MOOR };
+    const low = { staked: 950n * MOOR, held: 900n * MOOR };
     expect(plan(low, { stakedToday: 500n * MOOR })).toMatchObject({ amount: 100n * MOOR });
     expect(plan(low, { stakedToday: 600n * MOOR })).toMatchObject({
       finding: { level: 'error', event: 'stake_wanted' },
@@ -172,12 +184,12 @@ describe('the stake', () => {
     });
     expect(plan({ ...absent, held: 5_000n * MOOR })).toEqual({
       action: 'join',
-      amount: 1_500n * MOOR,
+      amount: 1_100n * MOOR,
     });
   });
 
   it('is never touched without a limit, during an unstake, or while the owner is leaving', () => {
-    const low = { staked: 1_000n * MOOR, held: 900n * MOOR };
+    const low = { staked: 950n * MOOR, held: 900n * MOOR };
     expect(plan(low, {}, { stakeDailyLimit: 0n })).toBeNull();
     expect(plan(low, {}, { allowUnstake: true })).toBeNull();
     expect(plan({ ...low, pending: 1n })).toBeNull();
@@ -233,18 +245,18 @@ describe('Agent', () => {
     };
     await start().check();
     expect(calls).toEqual([
-      ['settings', [[CHAIN_ID, 30_000_000_000_000n]], [[CHAIN_ID, [0, 1, 2]]]],
+      ['settings', [[CHAIN_ID, 25_000_000_000_000n]], [[CHAIN_ID, [0, 1, 2]]]],
     ]);
     expect(told()).toEqual([]);
     expect(alerts.map((a) => a.event)).toEqual(['fee_changed']);
   });
 
   it('adds stake and says where, or says why it could not', async () => {
-    observation = quiet({ registry: { staked: 1_050n * MOOR, held: 900n * MOOR } });
+    observation = quiet({ registry: { staked: 950n * MOOR, held: 900n * MOOR } });
     const agent = start();
     await agent.check();
-    expect(calls).toContainEqual(['stake', 'add', 450n * MOOR]);
-    expect(alerts.find((a) => a.event === 'stake_added')?.detail).toBe(`450 MOOR staked in ${TX}`);
+    expect(calls).toContainEqual(['stake', 'add', 150n * MOOR]);
+    expect(alerts.find((a) => a.event === 'stake_added')?.detail).toBe(`150 MOOR staked in ${TX}`);
 
     stake = () => Promise.reject(new Error('over the daily limit'));
     await agent.check();
@@ -253,7 +265,7 @@ describe('Agent', () => {
 
   it('adds no stake while paused', async () => {
     observation = quiet({
-      registry: { staked: 1_050n * MOOR, held: 900n * MOOR },
+      registry: { staked: 950n * MOOR, held: 900n * MOOR },
       stats: { relayer: '0x00000000000000000000000000000000000000dd' },
     });
     await start().check();

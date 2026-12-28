@@ -73,7 +73,9 @@ function healthy(): Observation {
       staked: 2n * MIN_STAKE,
       pending: 0n,
       unlockAt: 0n,
+      active: true,
       minStake: MIN_STAKE,
+      keepStake: (MIN_STAKE * 9n) / 10n,
       held: 0n,
     },
   };
@@ -93,7 +95,7 @@ const agentConfig = (dir: string): AgentConfig => ({
   registry: null,
   feeMarginPercent: 10,
   gasPerRelay: 1_030_000,
-  stakeTargetPercent: 150,
+  stakeTargetPercent: 110,
   telegram: null,
   reportHourUtc: 8,
 });
@@ -207,11 +209,14 @@ describe('thresholds', () => {
     expect(balanceState(0n, 0n)).toBe('below_minimum');
   });
 
-  it('warns within 10% above minStake and alarms below it', () => {
-    expect(stakeState(1_100n, MIN_STAKE)).toBe('ok');
-    expect(stakeState(1_099n, MIN_STAKE)).toBe('near_minimum');
-    expect(stakeState(MIN_STAKE, MIN_STAKE)).toBe('near_minimum');
-    expect(stakeState(999n, MIN_STAKE)).toBe('below_minimum');
+  it('warns once burns took the stake under the minimum, and alarms once the registry dropped it', () => {
+    const state = (staked: bigint, active = true) =>
+      stakeState({ staked, active, minStake: MIN_STAKE });
+    expect(state(MIN_STAKE)).toBe('ok');
+    expect(state(999n)).toBe('burned_down');
+    expect(state(899n, false)).toBe('not_listed');
+    // Dropped once, a relayer needs the whole minimum again.
+    expect(state(950n, false)).toBe('not_listed');
   });
 });
 
@@ -228,10 +233,12 @@ describe('evaluate', () => {
       registry: {
         registered: true,
         url: 'https://elsewhere.example',
-        staked: 1_050n,
+        staked: 950n,
         pending: 0n,
         unlockAt: 0n,
+        active: true,
         minStake: MIN_STAKE,
+        keepStake: (MIN_STAKE * 9n) / 10n,
         held: 0n,
       },
     };
@@ -240,7 +247,7 @@ describe('evaluate', () => {
       'public_fees_mismatch',
       'balance_low',
       'gas_above_limit',
-      'stake_near_minimum',
+      'stake_burned_down',
       'registry_url_mismatch',
     ]);
     expect(pauseTrigger(findings)).toBeUndefined();
@@ -304,7 +311,9 @@ describe('evaluate', () => {
         staked: 2n * MIN_STAKE,
         pending: 500n,
         unlockAt: 1_900_000_000n,
+        active: true,
         minStake: MIN_STAKE,
+        keepStake: (MIN_STAKE * 9n) / 10n,
         held: 0n,
       },
     };
@@ -317,11 +326,11 @@ describe('evaluate', () => {
     expect(pauseTrigger(expected)).toBeUndefined();
   });
 
-  it('alarms when the stake falls below minStake or the relayer is not registered', () => {
+  it('alarms when the registry stops listing the relayer or it is not registered', () => {
     const registry = healthy().registry as Exclude<Observation['registry'], string>;
-    expect(events({ ...healthy(), registry: { ...registry, staked: 999n } })).toEqual([
-      'stake_below_minimum',
-    ]);
+    expect(
+      events({ ...healthy(), registry: { ...registry, staked: 899n, active: false } }),
+    ).toEqual(['stake_below_minimum']);
     expect(events({ ...healthy(), registry: { ...registry, registered: false } })).toEqual([
       'not_registered',
     ]);
