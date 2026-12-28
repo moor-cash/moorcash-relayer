@@ -13,6 +13,7 @@ import { MAX_SEALED_BODY_BYTES, SEALED_TYPES, UnknownKeyError } from './sealing'
 import type { OpenedRequest, Sealing, SignedDocument } from './sealing';
 import { MAX_BODY_BYTES, ValidationError, parseRelayRequest } from './validate';
 import type { RelayRequest } from './validate';
+import { within } from './within';
 
 export const API_VERSION = 'v1';
 
@@ -38,6 +39,11 @@ export interface ServerOptions {
 }
 
 const HEALTH_CACHE_MS = 15_000;
+/**
+ * A chain whose node takes longer is not ready. Apps wait four seconds for the whole answer, so a node that hangs on one
+ * chain would otherwise take the relayer away on all of them.
+ */
+const HEALTH_WAIT_MS = 2_500;
 const JOB_ID = /^[0-9a-f]{32}$/;
 const FORWARD = new RegExp(`^/${API_VERSION}/forward/(0x[0-9a-fA-F]{40})$`);
 const SEALED_REQUEST = SEALED_TYPES.request;
@@ -345,7 +351,10 @@ function healthCheck(chains: ReadonlyMap<number, ChainRuntime>, relayer: Relayer
       [...chains.values()].map(async ({ config, backend }) => {
         let ready: boolean;
         try {
-          const [balance, fees] = await Promise.all([backend.balance(), backend.fees()]);
+          const [balance, fees] = await within(
+            HEALTH_WAIT_MS,
+            Promise.all([backend.balance(), backend.fees()]),
+          );
           ready = balance > config.minBalance && fees.gasPrice <= config.maxGasPrice;
         } catch {
           ready = false;

@@ -53,9 +53,13 @@ async function start(
   limits = { relay: 100, read: 100 },
   config: ChainConfig = chainConfig,
   pauseFile: string | null = null,
+  otherChains: [number, ChainRuntime][] = [],
 ) {
   const log = createLogger('debug', (line) => logs.push(line));
-  const chains = new Map<number, ChainRuntime>([[CHAIN_ID, { config, backend: chain }]]);
+  const chains = new Map<number, ChainRuntime>([
+    [CHAIN_ID, { config, backend: chain }],
+    ...otherChains,
+  ]);
   const relayer = new Relayer({ chains, minDeadlineSeconds: 60, confirmations: 1, log });
   server = createRelayServer({
     relayer,
@@ -112,6 +116,23 @@ describe('GET /fees and /health', () => {
       api: 'v1',
       relayer: RELAYER,
       chains: [{ chainId: CHAIN_ID, pools: [POOL], fee: FEE.toString(), ready: false }],
+    });
+  });
+
+  it('answers in time for every chain while the node of one does not', async () => {
+    const stuck = new FakeChain();
+    stuck.fees = () => new Promise(() => {});
+    const { base } = await start(undefined, undefined, undefined, null, [
+      [56, { config: { ...chainConfig, chainId: 56 }, backend: stuck }],
+    ]);
+    // An app waits four seconds for this answer, and without it offers the relayer on no chain at all.
+    const response = await fetch(`${base}/health`, { signal: AbortSignal.timeout(3_500) });
+    expect(await response.json()).toMatchObject({
+      status: 'degraded',
+      chains: [
+        { chainId: CHAIN_ID, ready: true },
+        { chainId: 56, ready: false },
+      ],
     });
   });
 

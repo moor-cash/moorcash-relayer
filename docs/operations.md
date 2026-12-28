@@ -307,3 +307,21 @@ docker compose up -d --build
 ```
 
 A pause stays in place across the update.
+
+## More chains
+
+One relayer can serve every chain that has a Pool, from the same wallet and at the same address:
+
+```sh
+bash /opt/moor-relayer/deploy/add-chains.sh                 # every chain whose relay router is deployed
+bash /opt/moor-relayer/deploy/add-chains.sh base arbitrum   # only these
+```
+
+It updates the relayer, adds the settings that are missing to `.env` and restarts it. A chain already there keeps its
+settings, and the settings from before stay in `.env.before`. To take a chain out, delete its number from
+`RELAYER_CHAINS` and run `docker compose up -d`.
+
+The wallet needs gas money on each chain, in that chain's own coin. Until it has some, `/health` says that chain is not
+ready and wallets send the user's transaction another way; the other chains carry on. `RELAYER_<id>_MIN_BALANCE` is the
+floor on each, and the relayer also keeps back the most one transaction could cost. A node that hangs on one chain does
+not hold up the others.

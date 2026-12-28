@@ -1,6 +1,7 @@
 import { RELAY_GAS, clampFee, neededFee } from './fee';
 import type { Logger } from './log';
 import type { ChainRuntime } from './relayer';
+import { within } from './within';
 
 /** A node that is slower than this is not waited for: the relayer opens at its configured fee. */
 const READ_TIMEOUT_MS = 5_000;
@@ -38,12 +39,4 @@ async function feeNow({ config, backend }: ChainRuntime): Promise<bigint> {
     config.router ? backend.burnShare(config.router) : 0,
   ]);
   return neededFee({ gasPrice, gasPerRelay: RELAY_GAS, marginPercent: 0n, burnBps });
-}
-
-async function within<T>(ms: number, work: Promise<T>): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error('timed out')), ms);
-  });
-  return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
