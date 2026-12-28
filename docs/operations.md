@@ -147,8 +147,9 @@ server {
   it prints. It opens no port and needs no domain.
 - A proxy that itself runs in Docker cannot reach the server's loopback. Attach it to the network `moor-relayer_default`
   and send requests to `http://relayer:8080`.
-- With two proxies in a row that each add to `X-Forwarded-For`, such as a CDN in front of nginx, set
-  `RELAYER_PROXY_HOPS=2`. Set too low, every client shares one rate limit; set too high, a client can dodge it.
+- With two proxies in a row, such as a CDN in front of nginx, both have to add to `X-Forwarded-For` (in nginx,
+  `$proxy_add_x_forwarded_for` instead of `$remote_addr`), and `.env` needs `RELAYER_PROXY_HOPS=2`. Set too low, every
+  client shares one rate limit; set too high, a client can dodge it.
 
 ## 4. Configuration
 
