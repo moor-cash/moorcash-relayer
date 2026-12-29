@@ -116,8 +116,12 @@ describe('RpcPool', () => {
     );
     const call = { to: RELAYER, data: '0x1234', pool: RELAYER } as const;
     const fees = { maxFeePerGas: 10n, maxPriorityFeePerGas: 1n };
-    for (const asked of [backend.estimateGas(call, fees), backend.simulate(call, fees, 100_000n)]) {
-      const error: unknown = await asked.catch((e: unknown) => e);
+    const asks = [
+      () => backend.estimateGas(call, fees),
+      () => backend.simulate(call, fees, 100_000n),
+    ];
+    for (const ask of asks) {
+      const error: unknown = await ask().catch((e: unknown) => e);
       expect(error).toBeInstanceOf(Error);
       expect(error).not.toBeInstanceOf(SimulationError);
     }
