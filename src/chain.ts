@@ -3,6 +3,7 @@ import {
   moorRelayFeesAbi,
   moorPoolAbi,
   moorRelayAbi,
+  moorSolanaOrdersAbi,
   moorRelayersAbi,
 } from '@moor/contracts';
 import {
@@ -164,9 +165,16 @@ export function viemBackend(
       const relays = parseEventLogs({ abi: moorRelayAbi, eventName: 'Relayed', logs }).filter(
         (log) => isAddressEqual(log.address, call.to),
       );
+      const orders = parseEventLogs({
+        abi: moorSolanaOrdersAbi,
+        eventName: ['Placed', 'Relayed'],
+        logs,
+      }).filter((log) => isAddressEqual(log.address, call.to));
+      const placed = orders.find((log) => log.eventName === 'Placed');
+      const paid = orders.find((log) => log.eventName === 'Relayed');
       return {
-        amountOut: swaps[0]?.args.amountOut,
-        relayerFee: relays[0]?.args.relayerFee,
+        amountOut: swaps[0]?.args.amountOut ?? placed?.args.give,
+        relayerFee: relays[0]?.args.relayerFee ?? paid?.args.fee,
       };
     },
     async estimateGas(call, gasFees) {

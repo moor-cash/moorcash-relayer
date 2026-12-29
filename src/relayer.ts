@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 
-import { moorPoolAbi, moorRelayAbi } from '@moor/contracts';
+import { moorPoolAbi, moorRelayAbi, moorSolanaOrdersAbi } from '@moor/contracts';
 import { encodeFunctionData, keccak256 } from 'viem';
 import type { Hex } from 'viem';
 
@@ -254,6 +254,13 @@ export class Relayer {
         { reason: 'router_required' },
       );
     }
+    if (request.solanaOrder && request.solanaOrder.contract !== config.solanaOrders) {
+      throw new RelayError(
+        'unsupported_transaction',
+        'orders for Solana are not served here through this contract',
+        { reason: 'solana_orders_required' },
+      );
+    }
     ciphertexts.forEach((ciphertext, i) => {
       if (keccak256(ciphertext) !== extData.ciphertextHashes[i]) {
         throw new RelayError('ciphertext_mismatch', `ciphertexts[${i}] does not match its hash`);
@@ -268,7 +275,11 @@ export class Relayer {
 
     // The transaction itself, without the limits this relayer adds: they follow prices and would tell a retry apart.
     const calldataHash = keccak256(
-      config.router ? routerCalldata(request, 0n, 0n) : calldata(request),
+      request.solanaOrder
+        ? solanaOrderCalldata(request, 0n)
+        : config.router
+          ? routerCalldata(request, 0n, 0n)
+          : calldata(request),
     );
     // Before anything that changes with prices or the node: a refusal tells the sender that it was never sent.
     const known = this.jobOf(calldataHash);
@@ -342,7 +353,10 @@ export class Relayer {
     request: RelayRequest,
     minFee: bigint,
   ): Promise<Call> {
-    const { pool } = request;
+    const { pool, solanaOrder } = request;
+    if (solanaOrder) {
+      return { to: solanaOrder.contract, data: solanaOrderCalldata(request, minFee), pool };
+    }
     if (!config.router) return { to: pool, data: calldata(request), pool };
     try {
       const maxBurn = (await backend.burnOf(config.router, minFee)) * BURN_ROOM;
@@ -549,6 +563,20 @@ export class Relayer {
       return stated;
     }
     const { amountOut, relayerFee } = await backend.simulateTrade(call, gasFees, simulationGas);
+    if (request.solanaOrder) {
+      const { terms } = request.solanaOrder;
+      if (amountOut === undefined || relayerFee === undefined) {
+        throw new SimulationError('Placed missing');
+      }
+      // Only where something is sold can a price move before inclusion fall short of what the terms ask for.
+      if (terms.stablePath !== '0x') {
+        checkMargin(amountOut, terms.minStable, marginBps, 'the sale', 'the least it must bring');
+      }
+      if (terms.soldForNative > 0n) {
+        checkMargin(relayerFee, stated, marginBps, 'the sale for the fee', 'the fee it must raise');
+      }
+      return relayerFee;
+    }
     if (request.swap) {
       if (amountOut === undefined) throw new SimulationError('SwapExecuted missing');
       checkMargin(amountOut, request.swap.data.minOut, marginBps, "the swap's output", 'minOut');
@@ -684,6 +712,16 @@ export function routerCalldata(request: RelayRequest, minFee: bigint, maxBurn: b
   });
 }
 
+/** The withdrawal and the order it pays for, in one call of MoorSolanaOrders. It goes around the relay router. */
+export function solanaOrderCalldata(request: RelayRequest, minFee: bigint): Hex {
+  const { txnArg, extArg, ciphertextArgs } = callArgs(request);
+  return encodeFunctionData({
+    abi: moorSolanaOrdersAbi,
+    functionName: 'relay',
+    args: [txnArg, extArg, ciphertextArgs, request.solanaOrder!.terms, minFee],
+  });
+}
+
 function callArgs(request: RelayRequest) {
   const { transaction: txn, extData: ext, ciphertexts } = request;
   type Five<T> = [T, T, T, T, T];
@@ -701,7 +739,9 @@ function callArgs(request: RelayRequest) {
 
 /** The fee the request itself names: from the fee lane, out of the amount withdrawn, or both. */
 function statedFee(request: RelayRequest): bigint {
-  return request.extData.relayerFee + (request.terms?.fee ?? 0n);
+  return (
+    request.extData.relayerFee + (request.terms?.fee ?? 0n) + (request.solanaOrder?.terms.fee ?? 0n)
+  );
 }
 
 /** A swap's route may pay the router a fee of its own, which only the simulation shows. */
@@ -724,7 +764,11 @@ async function runsForeignCode(backend: ChainBackend, request: RelayRequest): Pr
 
 /** Whether the call goes through a market, so that a price move before inclusion can revert it. */
 function trades(request: RelayRequest): boolean {
-  return request.swap !== undefined || (request.terms?.sold ?? 0n) > 0n;
+  return (
+    request.swap !== undefined ||
+    request.solanaOrder !== undefined ||
+    (request.terms?.sold ?? 0n) > 0n
+  );
 }
 
 /**

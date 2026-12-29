@@ -64,6 +64,25 @@ export interface FeeTerms {
   salt: Hex;
 }
 
+/** MoorSolanaOrders.Terms: a withdrawal that ends as a token in a Solana wallet (ADR-0058). */
+export interface SolanaOrderTerms {
+  token: Address;
+  /** The least native coin the contract pays the relayer, in wei. */
+  fee: bigint;
+  maxBridgeFee: bigint;
+  /** How much of `token` is sold for both fees; 0 for the native and the wrapped native coin. */
+  soldForNative: bigint;
+  nativePath: Hex;
+  stablePath: Hex;
+  minStable: bigint;
+  takeToken: Hex;
+  minTake: bigint;
+  receiver: Hex;
+  orderKey: Hex;
+  refundKey: Address;
+  salt: Hex;
+}
+
 /**
  * The body of POST /v1/relay once checked: the chain, the pool, and the arguments of Pool.transact, or of Pool.swap
  * when `swap` is present. `terms` comes with a transaction that pays its relayer out of the amount it withdraws.
@@ -76,6 +95,8 @@ export interface RelayRequest {
   ciphertexts: Five<Hex>;
   swap?: { data: SwapData; surplusCiphertext: Hex };
   terms?: FeeTerms;
+  /** Comes with a withdrawal that `contract` turns into an order for a token on Solana. */
+  solanaOrder?: { contract: Address; terms: SolanaOrderTerms };
 }
 
 const SWAP_DATA_TYPE = [
@@ -108,7 +129,8 @@ type Json = Record<string, unknown>;
  */
 export function parseRelayRequest(input: unknown): RelayRequest {
   const isSwap = has(input, 'swapData');
-  const hasTerms = !isSwap && has(input, 'terms');
+  const hasOrder = !isSwap && has(input, 'solanaOrder');
+  const hasTerms = !isSwap && !hasOrder && has(input, 'terms');
   const body = object(input, 'body', [
     'chainId',
     'pool',
@@ -117,6 +139,7 @@ export function parseRelayRequest(input: unknown): RelayRequest {
     'ciphertexts',
     ...(isSwap ? ['swapData', 'surplusCiphertext'] : []),
     ...(hasTerms ? ['terms'] : []),
+    ...(hasOrder ? ['solanaOrder'] : []),
   ]);
   const chainId = body.chainId;
   if (typeof chainId !== 'number' || !Number.isSafeInteger(chainId) || chainId <= 0) {
@@ -173,7 +196,8 @@ export function parseRelayRequest(input: unknown): RelayRequest {
     if (request.extData.swapDataHash !== ZERO_WORD) {
       throw new ValidationError('extData.swapDataHash must be zero without swapData');
     }
-    return hasTerms ? { ...request, terms: feeTerms(body.terms) } : request;
+    if (hasTerms) return { ...request, terms: feeTerms(body.terms) };
+    return hasOrder ? { ...request, solanaOrder: solanaOrder(body.solanaOrder) } : request;
   }
   const swap = object(body.swapData, 'swapData', [
     'tokenOut',
@@ -222,6 +246,46 @@ function feeTerms(value: unknown): FeeTerms {
     sold: uint(terms.sold, 'terms.sold'),
     path: bytes(terms.path, 'terms.path', 0, MAX_PATH_BYTES),
     salt: bytes(terms.salt, 'terms.salt', 32, 32),
+  };
+}
+
+function solanaOrder(value: unknown): NonNullable<RelayRequest['solanaOrder']> {
+  const order = object(value, 'solanaOrder', ['contract', 'terms']);
+  const at = 'solanaOrder.terms';
+  const terms = object(order.terms, at, [
+    'token',
+    'fee',
+    'maxBridgeFee',
+    'soldForNative',
+    'nativePath',
+    'stablePath',
+    'minStable',
+    'takeToken',
+    'minTake',
+    'receiver',
+    'orderKey',
+    'refundKey',
+    'salt',
+  ]);
+  const word = (key: 'takeToken' | 'receiver' | 'orderKey' | 'salt') =>
+    bytes(terms[key], `${at}.${key}`, 32, 32);
+  return {
+    contract: address(order.contract, 'solanaOrder.contract'),
+    terms: {
+      token: address(terms.token, `${at}.token`),
+      fee: uint(terms.fee, `${at}.fee`),
+      maxBridgeFee: uint(terms.maxBridgeFee, `${at}.maxBridgeFee`),
+      soldForNative: uint(terms.soldForNative, `${at}.soldForNative`),
+      nativePath: bytes(terms.nativePath, `${at}.nativePath`, 0, MAX_PATH_BYTES),
+      stablePath: bytes(terms.stablePath, `${at}.stablePath`, 0, MAX_PATH_BYTES),
+      minStable: uint(terms.minStable, `${at}.minStable`),
+      takeToken: word('takeToken'),
+      minTake: uint(terms.minTake, `${at}.minTake`),
+      receiver: word('receiver'),
+      orderKey: word('orderKey'),
+      refundKey: address(terms.refundKey, `${at}.refundKey`),
+      salt: word('salt'),
+    },
   };
 }
 

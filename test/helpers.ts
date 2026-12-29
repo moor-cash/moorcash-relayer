@@ -21,6 +21,7 @@ export const chainConfig: ChainConfig = {
   rpcUrls: ['http://127.0.0.1:1'],
   pools: [POOL],
   router: null,
+  solanaOrders: null,
   fee: FEE,
   minFee: FEE,
   maxFee: FEE,
@@ -137,6 +138,39 @@ export function termsRelayBody(
       path: `0x${TOKEN_IN.slice(2)}000bb8${TOKEN_OUT.slice(2)}`.toLowerCase(),
       salt: `0x${'5a'.repeat(32)}`,
       ...terms,
+    },
+  };
+}
+
+export const ORDERS = getAddress('0x00000000000000000000000000000000000000bc');
+
+/** A withdrawal of TOKEN_IN that becomes an order for a token on Solana, 40 of it sold for both fees. */
+export function solanaOrderBody(
+  terms: Record<string, unknown> = {},
+  nullifiers: string[] = ['71', '72', '73'],
+) {
+  const { terms: _terms, ...body } = termsRelayBody({}, {}, nullifiers);
+  const word = (byte: string) => `0x${byte.repeat(32)}`;
+  return {
+    ...body,
+    solanaOrder: {
+      contract: ORDERS,
+      terms: {
+        token: TOKEN_IN,
+        fee: FEE.toString(),
+        maxBridgeFee: '1000',
+        soldForNative: '40',
+        nativePath: `0x${TOKEN_IN.slice(2)}000bb8${TOKEN_OUT.slice(2)}`.toLowerCase(),
+        stablePath: `0x${TOKEN_IN.slice(2)}0001f4${RECIPIENT.slice(2)}`.toLowerCase(),
+        minStable: '1000',
+        takeToken: word('00'),
+        minTake: '5000',
+        receiver: word('5b'),
+        orderKey: word('5c'),
+        refundKey: RECIPIENT,
+        salt: word('5d'),
+        ...terms,
+      },
     },
   };
 }

@@ -45,6 +45,7 @@ describe('loadConfig', () => {
       rpcUrls: ['http://127.0.0.1:8545'],
       pools: [POOL],
       router: null,
+      solanaOrders: null,
       fee: 3_000_000_000_000_000n,
       minFee: 3_000_000_000_000_000n,
       maxFee: 3_000_000_000_000_000n,

@@ -17,6 +17,8 @@ export interface ChainConfig {
    * part of this relayer's stake per relayed transaction; the app offers relayers that send through it.
    */
   router: Address | null;
+  /** The chain's MoorSolanaOrders, which turns a withdrawal into an order for a token on Solana (ADR-0058). */
+  solanaOrders: Address | null;
   /**
    * Relayer fee in wei of the native coin, the same for every transaction (never a percentage). The agent moves it
    * between `minFee` and `maxFee` as gas changes; without a range all three are the same.
@@ -194,6 +196,9 @@ export function loadChains(env: Env = process.env): ReadonlyMap<number, ChainCon
     const routerText = env[`${prefix}ROUTER`];
     if (routerText && !isAddress(routerText, { strict: false }))
       throw new ConfigError(`${prefix}ROUTER is not an address`);
+    const ordersText = env[`${prefix}SOLANA_ORDERS`];
+    if (ordersText && !isAddress(ordersText, { strict: false }))
+      throw new ConfigError(`${prefix}SOLANA_ORDERS is not an address`);
     const fee = wei(required(env, `${prefix}FEE`), `${prefix}FEE`);
     const minFee = wei(env[`${prefix}FEE_MIN`]?.trim() || String(fee), `${prefix}FEE_MIN`);
     const maxFee = wei(env[`${prefix}FEE_MAX`]?.trim() || String(fee), `${prefix}FEE_MAX`);
@@ -205,6 +210,7 @@ export function loadChains(env: Env = process.env): ReadonlyMap<number, ChainCon
       rpcUrls,
       pools,
       router: routerText ? getAddress(routerText) : null,
+      solanaOrders: ordersText ? getAddress(ordersText) : null,
       fee,
       minFee,
       maxFee,

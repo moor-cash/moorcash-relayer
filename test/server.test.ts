@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { decodeFunctionData } from 'viem';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { moorPoolAbi, moorRelayAbi } from '@moor/contracts';
+import { moorPoolAbi, moorRelayAbi, moorSolanaOrdersAbi } from '@moor/contracts';
 
 import { RELAY_GAS, neededFee } from '../src/fee';
 import { createLogger } from '../src/log';
@@ -32,6 +32,8 @@ import {
   chainConfig,
   relayBody,
   swapRelayBody,
+  ORDERS,
+  solanaOrderBody,
   termsRelayBody,
   testSealing,
 } from './helpers';
@@ -594,6 +596,71 @@ describe('POST /v1/relay', () => {
     const third = await post(relayBody());
     expect(third.status).toBe(429);
     expect(Number(third.headers.get('retry-after'))).toBeGreaterThan(0);
+  });
+});
+
+describe('a withdrawal that ends on Solana', () => {
+  const serving: ChainConfig = { ...chainConfig, router: ROUTER, solanaOrders: ORDERS };
+  const startServing = () => {
+    const chain = new FakeChain();
+    chain.routerFee = (FEE * 102n) / 100n;
+    return start(chain, undefined, serving);
+  };
+
+  it('goes through the order contract with the terms as they are', async () => {
+    const { chain, post } = await startServing();
+    const body = solanaOrderBody();
+    expect((await post(body)).status).toBe(200);
+    expect(chain.sent[0]!.call.to).toBe(ORDERS);
+    const { functionName, args } = decodeFunctionData({
+      abi: moorSolanaOrdersAbi,
+      data: chain.sent[0]!.call.data,
+    });
+    if (functionName !== 'relay') throw new Error('not a relay call');
+    expect(args[1].recipient).toBe(ONE_TIME);
+    expect(args[3]).toMatchObject({ fee: FEE, minTake: 5000n, receiver: `0x${'5b'.repeat(32)}` });
+    expect(args[4]).toBe(FEE);
+    // The same request again gets the same job, not a second transaction.
+    expect((await post(body)).status).toBe(200);
+    expect(chain.sent).toHaveLength(1);
+  });
+
+  it('refuses another contract, a low fee, and sales with no room for a price move', async () => {
+    const { chain, post } = await startServing();
+    const other = solanaOrderBody();
+    other.solanaOrder.contract = ROUTER;
+    expect(await errorOf(await post(other))).toMatchObject({ reason: 'solana_orders_required' });
+    const low = solanaOrderBody({ fee: (FEE - 1n).toString() });
+    expect(await errorOf(await post(low))).toMatchObject({ code: 'fee_too_low' });
+    const tight = solanaOrderBody({ minStable: '1099' });
+    expect(await errorOf(await post(tight))).toMatchObject({ reason: 'slippage_too_tight' });
+    chain.routerFee = FEE;
+    expect(await errorOf(await post(solanaOrderBody()))).toMatchObject({
+      reason: 'slippage_too_tight',
+    });
+    expect(chain.sent).toHaveLength(0);
+    // The native coin pays the fee as it is, and the stablecoin is not sold: neither has a price that could move.
+    const plain = { soldForNative: '0', nativePath: '0x', stablePath: '0x', minStable: '1099' };
+    expect((await post(solanaOrderBody(plain))).status).toBe(200);
+  });
+
+  it('refuses malformed terms, and an order on a swap', async () => {
+    const { post } = await startServing();
+    for (const terms of [{ salt: '0x12' }, { minTake: 5 }, { extra: '1' }, { receiver: '0x' }]) {
+      expect(await errorOf(await post(solanaOrderBody(terms)))).toMatchObject({
+        code: 'bad_request',
+      });
+    }
+    const swap = { ...swapRelayBody(), solanaOrder: solanaOrderBody().solanaOrder };
+    expect(await errorOf(await post(swap))).toMatchObject({ code: 'bad_request' });
+  });
+
+  it('is not served without the contract', async () => {
+    const { post } = await start();
+    expect(await errorOf(await post(solanaOrderBody()))).toMatchObject({
+      code: 'unsupported_transaction',
+      reason: 'solana_orders_required',
+    });
   });
 });
 

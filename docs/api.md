@@ -213,6 +213,39 @@ the sale must raise the margin above `terms.fee` in the simulation.
 `minFee` is the relayer's quote or the fee the request states, whichever is higher. The router reverts when less
 arrives, burns the ADR-0043 share and pays the relayer everything that arrived.
 
+A withdrawal that ends as a token in a Solana wallet carries `solanaOrder` instead of `terms`:
+
+```json
+{
+  "solanaOrder": {
+    "contract": "0x...",
+    "terms": {
+      "token": "0x...",
+      "fee": "200000000000000",
+      "maxBridgeFee": "1000000000000000",
+      "soldForNative": "61000000",
+      "nativePath": "0x...",
+      "stablePath": "0x...",
+      "minStable": "99000000",
+      "takeToken": "0x...",
+      "minTake": "650000000",
+      "receiver": "0x...",
+      "orderKey": "0x...",
+      "refundKey": "0x...",
+      "salt": "0x..."
+    }
+  }
+}
+```
+
+These are the terms of the chain's `MoorSolanaOrders`, and `extData.recipient` is their one-time address. `takeToken`,
+`receiver` and `orderKey` are 32-byte Solana keys. `terms.fee` is native coin for the relayer and has to meet the
+`/fees` quote like any other fee. The relayer submits `MoorSolanaOrders.relay(txn, extData, ciphertexts, terms, minFee)`,
+which withdraws, sells what the terms say, places the order and pays the fee, or reverts as a whole. The contract is the
+one in `RELAYER_<chainId>_SOLANA_ORDERS`; without it, or for another `contract`, the relayer refuses with
+`unsupported_transaction`, reason `solana_orders_required`. Where a part is sold for the stablecoin or for the fees, the
+sale must raise the swap margin above `terms.minStable` or `terms.fee` in the simulation.
+
 Unknown fields are refused, at every level. The body is at most **32 KiB** (a real request is about 6 KB).
 
 What the relayer does, in order: checks the shape; checks the chain and pool; checks `extData.relayer == 0`, that the
