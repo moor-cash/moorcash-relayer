@@ -216,28 +216,28 @@ export function viemBackend(
     },
     async waitForReceipt(hash, confirmations) {
       const until = Date.now() + RECEIPT_TIMEOUT_MS;
-      const stop = outbox.follow(hash);
-      try {
+      const receiptOf = async () => {
         for (;;) {
           try {
             const timeout = Math.max(until - Date.now(), 1);
-            const receipt = await client.waitForTransactionReceipt({
-              hash,
-              confirmations,
-              timeout,
-            });
-            if (receipt.transactionHash !== hash)
-              throw new Error('replaced by another transaction');
-            const { status, blockNumber, gasUsed, effectiveGasPrice } = receipt;
-            return { status, blockNumber, gasUsed, effectiveGasPrice };
+            return await client.waitForTransactionReceipt({ hash, confirmations, timeout });
           } catch (error) {
-            // A node that does not answer says nothing about the transaction.
-            if (!isEndpointFailure(error) || Date.now() >= until) throw error;
+            // Whatever a node says instead of a receipt, only time tells that there will be none.
+            if (Date.now() >= until) throw error;
             await new Promise((resolve) => setTimeout(resolve, RECEIPT_RETRY_MS));
           }
         }
+      };
+      const { stop, givenUp } = outbox.follow(hash);
+      let mined = false;
+      try {
+        const receipt = await Promise.race([receiptOf(), givenUp]);
+        if (receipt.transactionHash !== hash) throw new Error('replaced by another transaction');
+        mined = true;
+        const { status, blockNumber, gasUsed, effectiveGasPrice } = receipt;
+        return { status, blockNumber, gasUsed, effectiveGasPrice };
       } finally {
-        stop();
+        stop(mined);
       }
     },
   };

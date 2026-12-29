@@ -1,7 +1,7 @@
 import { TransactionNotFoundError, keccak256 } from 'viem';
 import type { Hex, PublicClient, TransactionSerializableEIP1559 } from 'viem';
 import type { PrivateKeyAccount } from 'viem/accounts';
-import { isEndpointFailure, mayHaveActed } from './rpc';
+import { MaybeSentError, isEndpointFailure, isNumberTaken, mayHaveActed, wasRead } from './rpc';
 
 /** How long a node may take to count a transaction it has just taken in. */
 const COUNTED_WITHIN_MS = 10_000;
@@ -9,12 +9,16 @@ const COUNTED_WITHIN_MS = 10_000;
 const COUNT_AGAIN_MS = 2_000;
 /** A number is given to another transaction once the one that had it could not be handed in for this long. */
 const GIVEN_UP_MS = 60_000;
+/** How long a receipt outweighs the count of a node that lags behind the one that gave it. */
+const RECEIPT_COUNTS_MS = 60_000;
 /** When a transaction whose receipt is awaited is handed in again, each pause counted from the one before. */
 const HAND_IN_AGAIN_MS = [2_000, 4_000, 8_000, 16_000, 32_000];
+const HAND_IN_AGAIN_LATER_MS = 60_000;
 
 export type Unnumbered = Omit<TransactionSerializableEIP1559, 'nonce'>;
 
 interface Sent {
+  nonce: number;
   hash: Hex;
   signed: Hex;
   first: number;
@@ -22,16 +26,23 @@ interface Sent {
   at: number;
   /** False while no node has said that it has the transaction. */
   sure: boolean;
+  /** Told once its number has gone to another transaction. */
+  onGivenUp?: () => void;
 }
 
 /**
  * Numbers the transactions of one wallet and hands them to the node. A number whose transaction got lost holds up every
- * later one, so what was sent is kept until the node counts it, and is handed in again when it does not.
+ * later one, so what was sent is kept until its receipt is there, and is handed in again when the node does not count
+ * it.
  */
 export class Outbox {
   private readonly sent = new Map<number, Sent>();
   private next = 0;
   private countedAt = -Infinity;
+  /** False until the first one is out, which can fill a gap below transactions from before a restart. */
+  private started = false;
+  /** A receipt showed that every number below `below` is used. */
+  private used = { below: 0, at: -Infinity };
 
   constructor(
     private readonly client: PublicClient,
@@ -41,36 +52,47 @@ export class Outbox {
   /** Returns the hash of `tx` once it is, or may be, on its way. Callers take turns. */
   async send(tx: Unnumbered): Promise<Hex> {
     const inARow = Date.now() - this.countedAt < COUNT_AGAIN_MS;
-    const nonce = inARow ? this.next : await this.count();
+    const nonce = inARow ? this.next : await this.nextNumber();
     try {
       return await this.sendAs(nonce, tx);
     } catch (error) {
-      if (!inARow) throw error;
-      // Refused, and perhaps only for its number: the wallet can have sent something from elsewhere.
-      const counted = await this.count();
-      if (counted === nonce) throw error;
-      return this.sendAs(counted, tx);
+      // The wallet can have sent something from elsewhere. Any other failure would only be repeated.
+      if (!inARow || !isNumberTaken(error)) throw error;
+      const free = await this.nextNumber();
+      if (free === nonce) throw error;
+      return this.sendAs(free, tx);
     }
   }
 
-  /** Hands a transaction in again now and then, until the returned function is called. */
-  follow(hash: Hex): () => void {
+  /**
+   * Hands a transaction in again now and then, until `stop` is called with whether it was mined. `givenUp` fails once
+   * its number has gone to another transaction.
+   */
+  follow(hash: Hex): { stop: (mined: boolean) => void; givenUp: Promise<never> } {
     const one = [...this.sent.values()].find((s) => s.hash === hash);
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let done = !one;
+    const isKept = () => one !== undefined && this.sent.get(one.nonce) === one;
     const wait = (turn: number) => {
-      const pause = HAND_IN_AGAIN_MS[turn];
-      if (done || pause === undefined) return;
+      if (!isKept()) return;
       timer = setTimeout(() => {
+        if (!isKept()) return;
         void this.handIn(one!)
           .catch(() => undefined)
           .then(() => wait(turn + 1));
-      }, pause);
+      }, HAND_IN_AGAIN_MS[turn] ?? HAND_IN_AGAIN_LATER_MS);
     };
     wait(0);
-    return () => {
-      done = true;
-      clearTimeout(timer);
+    return {
+      givenUp: new Promise((_, reject) => {
+        if (one)
+          one.onGivenUp = () => reject(new Error('its number has gone to another transaction'));
+      }),
+      stop: (mined) => {
+        clearTimeout(timer);
+        if (!one) return;
+        if (isKept()) this.sent.delete(one.nonce);
+        if (mined) this.used = { below: Math.max(this.usedBelow(), one.nonce + 1), at: Date.now() };
+      },
     };
   }
 
@@ -81,30 +103,44 @@ export class Outbox {
     try {
       await this.client.sendRawTransaction({ serializedTransaction: signed });
     } catch (error) {
-      // A node can take a transaction in and lose the answer.
-      const known = mayHaveActed(error) ? undefined : await this.isKnown(hash);
-      if (known === false) throw error;
-      sure = known === true;
+      const arrived = await this.hasArrived(error, hash, nonce);
+      if (arrived === false) throw error;
+      sure = arrived === true;
     }
     const now = Date.now();
-    this.sent.set(nonce, { hash, signed, first: now, at: now, sure });
+    this.sent.get(nonce)?.onGivenUp?.();
+    this.sent.set(nonce, { nonce, hash, signed, first: now, at: now, sure });
     this.next = this.afterAll();
-    if (!sure) this.countedAt = -Infinity;
+    if (!sure || !this.started) this.countedAt = -Infinity;
+    this.started = true;
     return hash;
   }
 
+  /** Whether a transaction got through although handing it in failed; undefined when nobody can say. */
+  private async hasArrived(error: unknown, hash: Hex, nonce: number): Promise<boolean | undefined> {
+    if (mayHaveActed(error)) return undefined;
+    if (isEndpointFailure(error) && !wasRead(error)) return false;
+    const known = await this.isKnown(hash);
+    if (known !== false || !isEndpointFailure(error)) return known;
+    // The node broke down with it in its hands. A count past its number says that it got through.
+    const counted = await this.count().catch(() => undefined);
+    return counted !== undefined && counted <= nonce ? false : undefined;
+  }
+
   /** The number of the next transaction, by the node's count and by what it may not have counted yet. */
-  private async count(): Promise<number> {
-    const counted = await this.client.getTransactionCount({
-      address: this.account.address,
-      blockTag: 'pending',
-    });
-    for (const [nonce, { at }] of this.sent) {
-      if (nonce < counted && Date.now() - at > COUNTED_WITHIN_MS) this.sent.delete(nonce);
-    }
+  private async nextNumber(): Promise<number> {
+    const counted = Math.max(await this.count(), this.usedBelow());
     this.next = (await this.isHeldUp(counted)) ? counted : Math.max(counted, this.afterAll());
     this.countedAt = Date.now();
     return this.next;
+  }
+
+  private count(): Promise<number> {
+    return this.client.getTransactionCount({ address: this.account.address, blockTag: 'pending' });
+  }
+
+  private usedBelow(): number {
+    return Date.now() - this.used.at < RECEIPT_COUNTS_MS ? this.used.below : 0;
   }
 
   /** Whether the node will count no further than `counted` unless that number is used again. */
@@ -130,7 +166,8 @@ export class Outbox {
     try {
       await this.client.sendRawTransaction({ serializedTransaction: one.signed });
     } catch (error) {
-      if (isEndpointFailure(error)) throw error;
+      // A refusal frees the number even if another endpoint has it: of two with one number, only one is ever mined.
+      if (isEndpointFailure(error) && !(error instanceof MaybeSentError)) throw error;
       if ((await this.isKnown(one.hash)) === false) return false;
     }
     one.at = Date.now();

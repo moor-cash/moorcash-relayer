@@ -20,6 +20,20 @@ const ENDPOINT_FAILURES = new Set([
 /** Codes and words of providers for a request over their limits, besides the standard code. */
 const OVER_LIMIT = new Set([429, -32007]);
 const TOO_MANY = /rate limit|too many requests|request limit/i;
+/** A node or a gateway that stopped waiting can say so under any code. */
+const GAVE_UP = /timed? ?-?out|deadline exceeded/i;
+/** What nodes say of a transaction they already have, and of one whose number is taken. */
+const HAS_IT = /already ?known|\bknown transaction|already imported/i;
+const NUMBER_TAKEN = /nonce (is )?too low|old ?nonce|underpriced|could not replace/i;
+/** Failures to get as far as the endpoint. */
+const NOT_REACHED = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
 /** Some nodes put a call that reverted or ran out of gas under the code or the status for their own failures. */
 const REFUSED = /revert|out of gas/i;
 
@@ -33,6 +47,16 @@ interface RpcCall {
   params?: unknown;
 }
 type Request = (args: RpcCall) => Promise<unknown>;
+
+/** One endpoint failed and may have passed a transaction on before it did; another has refused it since. */
+export class MaybeSentError extends BaseError {
+  constructor(failure: Error) {
+    super('One endpoint may have taken the transaction in; another refused it.', {
+      cause: failure,
+      name: 'MaybeSentError',
+    });
+  }
+}
 
 /** One chain's RPC endpoints, asked in order until one answers. The agent moves a sick one to the back. */
 export class RpcPool {
@@ -66,7 +90,8 @@ export class RpcPool {
   }
 
   private async ask(requests: readonly Request[], args: RpcCall): Promise<unknown> {
-    let failure: unknown;
+    const sends = args.method === 'eth_sendRawTransaction';
+    let failure: BaseError | undefined;
     let asked = this.order;
     for (let round = 0; ; round++) {
       const again: number[] = [];
@@ -75,18 +100,22 @@ export class RpcPool {
           return await requests[i]!(args);
         } catch (error) {
           if (!isEndpointFailure(error)) {
-            const sent = failure === undefined ? null : await alreadySent(requests[i]!, args);
-            if (sent) return sent;
-            throw mayHaveActed(failure) ? failure : error;
+            if (!sends) throw error;
+            const hash = keccak256((args.params as [Hex])[0]);
+            if (saysItHasIt(error)) return hash;
+            if (failure && (await hasIt(requests[i]!, hash))) return hash;
+            // An endpoint that broke down with the transaction in its hands can be what took the number.
+            const unsure = mayHaveActed(failure) || (wasRead(failure) && isNumberTaken(error));
+            if (failure && unsure) throw new MaybeSentError(failure);
+            throw error;
           }
           // A lone one gets another chance whatever ails it; of several, those that only had too many questions.
           if (requests.length === 1 || isOverLimit(error)) again.push(i);
-          // One that may have carried the request out weighs more than a later one that did not.
-          if (!mayHaveActed(failure)) failure = error;
+          if (weight(error) >= weight(failure)) failure = error;
         }
       }
       const pause = PAUSES_MS[round];
-      if (!again.length || pause === undefined) throw failure;
+      if (!again.length || pause === undefined) throw failure ?? new Error('no endpoint to ask');
       // Not all at the same moment again.
       await new Promise((resolve) => setTimeout(resolve, pause * (0.75 + Math.random() / 2)));
       asked = again;
@@ -94,40 +123,55 @@ export class RpcPool {
   }
 }
 
-/**
- * An endpoint can pass a transaction on and then fail to answer. The next one refuses the same transaction as known,
- * or its nonce as used, and that is a success.
- */
-async function alreadySent(request: Request, { method, params }: RpcCall): Promise<Hex | null> {
-  if (method !== 'eth_sendRawTransaction') return null;
-  const hash = keccak256((params as [Hex])[0]);
-  const found = await request({ method: 'eth_getTransactionByHash', params: [hash] }).catch(
-    () => null,
-  );
-  return found ? hash : null;
+/** An endpoint can pass a transaction on and then fail to answer: the next one then has it. */
+const hasIt = (request: Request, hash: Hex): Promise<boolean> =>
+  request({ method: 'eth_getTransactionByHash', params: [hash] }).then(Boolean, () => false);
+
+/** Of several failures, the one that says most about whether the request was carried out is kept. */
+function weight(failure: BaseError | undefined): number {
+  if (mayHaveActed(failure)) return 2;
+  return wasRead(failure) ? 1 : 0;
 }
 
 /** Whether an endpoint may have carried out a request it did not answer. One that turns it away over a limit has not. */
 export function mayHaveActed(error: unknown): boolean {
-  if (!(error instanceof BaseError)) return false;
+  if (!(error instanceof BaseError) || !isReached(error)) return false;
   return (
     error.walk((e) => {
       if (e instanceof HttpRequestError) return e.status === undefined || e.status >= 500;
-      // A gateway that gave up on the node behind it says so in a JSON-RPC answer.
-      return UNANSWERED.has((e as Error).name) || (e as Answered).status === 504;
+      const { name, status, details } = e as Answered;
+      return UNANSWERED.has(name) || status === 504 || gaveUp(details);
     }) !== null
   );
 }
 
+/** Whether a request that failed had come as far as the node. */
+export const wasRead = (failure: unknown): boolean =>
+  failure instanceof BaseError && isReached(failure) && !isOverLimit(failure);
+
+const isReached = (failure: BaseError): boolean =>
+  failure.walk((e) => NOT_REACHED.has(String((e as { code?: unknown }).code))) === null;
+
+/** Whether a node refused a transaction because another one has its number. */
+export const isNumberTaken = (error: unknown): boolean => says(NUMBER_TAKEN, error);
+
+const saysItHasIt = (error: unknown): boolean => says(HAS_IT, error);
+
+const says = (words: RegExp, error: unknown): boolean =>
+  error instanceof BaseError &&
+  error.walk((e) => words.test((e as Answered).details ?? '')) !== null;
+
+const gaveUp = (details: string | undefined): boolean => GAVE_UP.test(details ?? '');
+
 /** What viem keeps of an endpoint's answer; `status` where it came with an HTTP error. */
 type Answered = Error & { code?: number; status?: number; data?: unknown; details?: string };
 
-export function isEndpointFailure(error: unknown): boolean {
+export function isEndpointFailure(error: unknown): error is BaseError {
   if (!(error instanceof BaseError) || refusesTheCall(error)) return false;
   return (
     error.walk((e) => {
-      const { name, status } = e as Answered;
-      if (ENDPOINT_FAILURES.has(name) || saysTooMany(e as Answered)) return true;
+      const { name, status, details } = e as Answered;
+      if (ENDPOINT_FAILURES.has(name) || saysTooMany(e as Answered) || gaveUp(details)) return true;
       // Some nodes send a refusal with status 400.
       return status !== undefined && status > 400;
     }) !== null
@@ -143,7 +187,7 @@ const saysTooMany = ({ name, code, status, details }: Answered): boolean =>
 /** Whether the endpoint turned the request away unread because it had too many. */
 function isOverLimit(error: unknown): boolean {
   if (!isEndpointFailure(error) || mayHaveActed(error)) return false;
-  return (error as BaseError).walk((e) => saysTooMany(e as Answered)) !== null;
+  return error.walk((e) => saysTooMany(e as Answered)) !== null;
 }
 
 /** Whether the endpoint ran the call and it failed, which its words or the revert data tell. */
