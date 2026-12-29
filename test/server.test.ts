@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { decodeFunctionData } from 'viem';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { moorPoolAbi, moorRelayAbi } from '@moor/contracts';
 
@@ -96,6 +96,21 @@ async function errorOf(response: Response) {
 }
 
 describe('GET /fees and /health', () => {
+  it('asks the chain once for everyone who asks at the same moment', async () => {
+    const chain = new FakeChain();
+    const balance = chain.balance.bind(chain);
+    let asked = 0;
+    chain.balance = async () => {
+      asked++;
+      await new Promise((r) => setTimeout(r, 30));
+      return balance();
+    };
+    const { base } = await start(chain);
+    const answers = await Promise.all(Array.from({ length: 10 }, () => fetch(`${base}/health`)));
+    expect(answers.every((answer) => answer.ok)).toBe(true);
+    expect(asked).toBe(1);
+  });
+
   it('serves the fee document the app reads, with CORS', async () => {
     const { base } = await start();
     const response = await fetch(`${base}/fees`);
@@ -294,6 +309,10 @@ describe('POST /v1/relay', () => {
   });
 
   it('refuses while gas is above its limit, below cost, or the hot wallet is short', async () => {
+    // A price serves for a second, so the clock moves on along with it.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onTestFinished(() => void vi.useRealTimers());
+    const later = () => vi.setSystemTime(Date.now() + 1_000);
     const chain = new FakeChain();
     const { post } = await start(chain);
     chain.feeQuote = {
@@ -306,6 +325,7 @@ describe('POST /v1/relay', () => {
       code: 'gas_price_too_high',
     });
     chain.feeQuote = { gasPrice: 5n * GWEI, maxFeePerGas: 10n * GWEI, maxPriorityFeePerGas: GWEI };
+    later();
     expect(await errorOf(await post(relayBody()))).toMatchObject({
       status: 400,
       code: 'fee_too_low',
@@ -313,6 +333,7 @@ describe('POST /v1/relay', () => {
     });
     chain.feeQuote = { gasPrice: 2n * GWEI, maxFeePerGas: 4n * GWEI, maxPriorityFeePerGas: GWEI };
     chain.wallet = 1000n;
+    later();
     // A node turns down what the wallet could not pay for, as it does a transaction that would revert.
     chain.revert = undefined;
     expect(await errorOf(await post(relayBody()))).toMatchObject({
@@ -586,6 +607,84 @@ describe('POST /v1/relay', () => {
       }
       expect(checking.most).toBeGreaterThan(4);
       expect(checking.most).toBeLessThanOrEqual(8);
+    });
+
+    it('asks for the price of gas and the balance once for all it looks at together', async () => {
+      const chain = new FakeChain();
+      const asked = { fees: 0, balance: 0, time: 0 };
+      const answering = () => new Promise((r) => setTimeout(r, 2));
+      const [fees, balance, time] = [
+        chain.fees.bind(chain),
+        chain.balance.bind(chain),
+        chain.blockTimestamp.bind(chain),
+      ];
+      chain.fees = async () => {
+        asked.fees++;
+        await answering();
+        return fees();
+      };
+      chain.balance = async () => {
+        asked.balance++;
+        await answering();
+        return balance();
+      };
+      chain.blockTimestamp = async () => {
+        asked.time++;
+        await answering();
+        return time();
+      };
+      const { checking, ask, soon } = crowd(chain);
+      const jobs = Promise.all([1, 2, 3, 4].map(ask));
+      while (checking.held.length < 4) await soon();
+      expect(asked).toEqual({ fees: 1, balance: 1, time: 1 });
+      checking.held.forEach((go) => go());
+      await jobs;
+    });
+
+    it('answers everyone it has no room for within the time a wallet waits', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      onTestFinished(() => void vi.useRealTimers());
+      const { checking, ask, soon } = crowd(new FakeChain());
+      const jobs = Promise.allSettled(Array.from({ length: 30 }, (_, i) => ask(i + 1)));
+      await soon();
+      vi.setSystemTime(Date.now() + 5_001);
+      let done = false;
+      void jobs.then(() => (done = true));
+      while (!done) {
+        checking.held.splice(0).forEach((go) => go());
+        await soon();
+      }
+      const codes = (await jobs).map((job) =>
+        job.status === 'fulfilled' ? 'sent' : (job.reason as { code: string }).code,
+      );
+      expect(codes.filter((code) => code === 'sent')).toHaveLength(5);
+      expect(codes.filter((code) => code === 'unavailable')).toHaveLength(25);
+    });
+
+    it('asks once what many equal fees burn', async () => {
+      const chain = new FakeChain();
+      const burnOf = chain.burnOf.bind(chain);
+      let asked = 0;
+      chain.burnOf = async (...of) => {
+        asked++;
+        await new Promise((r) => setTimeout(r, 2));
+        return burnOf(...of);
+      };
+      const relayer = new Relayer({
+        chains: new Map([
+          [CHAIN_ID, { config: { ...chainConfig, router: ROUTER }, backend: chain }],
+        ]),
+        minDeadlineSeconds: 60,
+        confirmations: 1,
+        log: createLogger('error', () => undefined),
+      });
+      const jobs = await Promise.all(
+        [1, 2, 3].map((n) =>
+          relayer.relay(parseRelayRequest(relayBody({}, [`${n}1`, `${n}2`, `${n}3`]))),
+        ),
+      );
+      expect(jobs).toHaveLength(3);
+      expect(asked).toBe(1);
     });
 
     it('counts what is on its way against the wallet, until it is mined', async () => {

@@ -345,8 +345,14 @@ interface HealthBody {
 
 function healthCheck(chains: ReadonlyMap<number, ChainRuntime>, relayer: Relayer) {
   let cached: { at: number; body: HealthBody } | undefined;
-  return async (): Promise<HealthBody> => {
-    if (cached && Date.now() - cached.at < HEALTH_CACHE_MS) return cached.body;
+  let asking: Promise<HealthBody> | undefined;
+  return (): Promise<HealthBody> => {
+    if (cached && Date.now() - cached.at < HEALTH_CACHE_MS) return Promise.resolve(cached.body);
+    asking ??= ask().finally(() => (asking = undefined));
+    return asking;
+  };
+
+  async function ask(): Promise<HealthBody> {
     const entries = await Promise.all(
       [...chains.values()].map(async ({ config, backend }) => {
         let ready: boolean;
@@ -375,7 +381,7 @@ function healthCheck(chains: ReadonlyMap<number, ChainRuntime>, relayer: Relayer
     };
     cached = { at: Date.now(), body };
     return body;
-  };
+  }
 }
 
 /** The body, or null when it passes `max` bytes (the rest is drained, not kept). */

@@ -9,7 +9,7 @@ import { join } from 'node:path';
 
 import { createPublicClient, keccak256, parseTransaction } from 'viem';
 import type { Hex } from 'viem';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { RelayerLink } from '../src/agent/link';
 import type { Peer } from '../src/agent/link';
@@ -74,6 +74,15 @@ describe('RpcPool', () => {
     await clientOf(pool).getBlockNumber({ cacheTime: 0 });
     expect(down.asked).toHaveLength(1);
     expect(up.asked).toHaveLength(2);
+  });
+
+  it('waits a moment and asks again when every endpoint has too many questions', async () => {
+    let turnedAway = 0;
+    const full = await rpc(() => (turnedAway++ < 2 ? 429 : { result: '0x7' }));
+    const fuller = await rpc(() => 429);
+    const client = clientOf(new RpcPool([fuller.url, full.url]));
+    expect(await client.getBlockNumber()).toBe(7n);
+    expect(full.asked).toHaveLength(3);
   });
 
   it('takes a refusal as the answer instead of shopping for another', async () => {
@@ -221,21 +230,76 @@ describe('RpcPool', () => {
       expect(raw).toHaveLength(2);
     });
 
-    it('gets the next number even when the node has yet to count the one before', async () => {
+    it('is sent once the node has room again, and only then', async () => {
       const raw: Hex[] = [];
+      let turnedAway = 0;
       const { url } = await rpc((method, params) => {
-        if (method !== 'eth_sendRawTransaction') return { result: NODE[method] };
+        if (method === 'eth_getTransactionCount') return { result: '0x5' };
+        if (turnedAway++ < 2) return 429;
+        if (method !== 'eth_sendRawTransaction') return { result: null };
         raw.push(params[0] as Hex);
         return { result: keccak256(params[0] as Hex) };
       });
       const backend = viemBackend(
-        { ...chainConfig, chainId: 31337, rpcUrls: [url] },
+        { ...chainConfig, chainId: 31337, rpcUrls: [url, url] },
         `0x${'11'.repeat(32)}`,
       );
-      const fees = { maxFeePerGas: 10n, maxPriorityFeePerGas: 1n };
-      const call = { to: RELAYER, data: '0x1234', pool: RELAYER } as const;
-      for (let i = 0; i < 3; i++) await backend.send(call, 100_000n, fees);
-      expect(raw.map((tx) => parseTransaction(tx).nonce)).toEqual([5, 6, 7]);
+      const hash = await backend.send({ to: RELAYER, data: '0x1234', pool: RELAYER }, 100_000n, {
+        maxFeePerGas: 10n,
+        maxPriorityFeePerGas: 1n,
+      });
+      expect(raw.map((tx) => keccak256(tx))).toEqual([hash]);
+    });
+
+    describe('right after another', () => {
+      /** A node that counts what it took in only after a while, unless `counted` says otherwise. */
+      async function burst(times: number, count = () => 5) {
+        const raw: Hex[] = [];
+        const { url, asked } = await rpc((method, params) => {
+          if (method === 'eth_getTransactionCount') return { result: `0x${count().toString(16)}` };
+          if (method !== 'eth_sendRawTransaction') return { result: null };
+          const { nonce } = parseTransaction(params[0] as Hex);
+          if (nonce! < count()) return { error: { code: -32000, message: 'nonce too low' } };
+          raw.push(params[0] as Hex);
+          return { result: keccak256(params[0] as Hex) };
+        });
+        const backend = viemBackend(
+          { ...chainConfig, chainId: 31337, rpcUrls: [url] },
+          `0x${'11'.repeat(32)}`,
+        );
+        const send = () =>
+          backend.send({ to: RELAYER, data: '0x1234', pool: RELAYER }, 100_000n, {
+            maxFeePerGas: 10n,
+            maxPriorityFeePerGas: 1n,
+          });
+        for (let i = 0; i < times; i++) await send();
+        const nonces = () => raw.map((tx) => parseTransaction(tx).nonce);
+        return { send, nonces, asked };
+      }
+
+      it('gets the next number, though the node has yet to count the one before', async () => {
+        const { nonces, asked } = await burst(3);
+        expect(nonces()).toEqual([5, 6, 7]);
+        expect(asked.filter((method) => method === 'eth_getTransactionCount')).toHaveLength(1);
+      });
+
+      it('is sent with the right number when the wallet sent something else in between', async () => {
+        let counted = 5;
+        const { send, nonces } = await burst(1, () => counted);
+        // Its own 5, and a stake transaction with 6.
+        counted = 7;
+        await send();
+        expect(nonces()).toEqual([5, 7]);
+      });
+
+      it('fills the gap a lost one left, once the node had its time to count it', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        onTestFinished(() => void vi.useRealTimers());
+        const { send, nonces } = await burst(1);
+        vi.setSystemTime(Date.now() + 10_000);
+        await send();
+        expect(nonces()).toEqual([5, 5]);
+      });
     });
 
     it.each([

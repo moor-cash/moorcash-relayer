@@ -23,6 +23,9 @@ const TOO_MANY = /rate limit|too many requests|request limit/i;
 /** Some nodes put a call that reverted or ran out of gas under the code or the status for their own failures. */
 const REFUSED = /revert|out of gas/i;
 
+/** How long to hold a question back each time every endpoint has had too many. */
+const PAUSES_MS = [200, 400, 800];
+
 const UNANSWERED = new Set(['TimeoutError', 'WebSocketRequestError', 'SocketClosedError']);
 
 interface RpcCall {
@@ -65,6 +68,20 @@ export class RpcPool {
   }
 
   private async ask(requests: readonly Request[], args: RpcCall): Promise<unknown> {
+    // A lone endpoint is already asked again by its own transport.
+    for (const pause of requests.length > 1 ? PAUSES_MS : []) {
+      try {
+        return await this.askEach(requests, args);
+      } catch (error) {
+        if (!isOverLimit(error)) throw error;
+        // Not all at the same moment again.
+        await new Promise((resolve) => setTimeout(resolve, pause * (0.75 + Math.random() / 2)));
+      }
+    }
+    return this.askEach(requests, args);
+  }
+
+  private async askEach(requests: readonly Request[], args: RpcCall): Promise<unknown> {
     let failure: unknown;
     for (const i of this.order) {
       try {
@@ -115,13 +132,24 @@ export function isEndpointFailure(error: unknown): boolean {
   if (!(error instanceof BaseError) || refusesTheCall(error)) return false;
   return (
     error.walk((e) => {
-      const { name, code, status, details } = e as Answered;
-      if (ENDPOINT_FAILURES.has(name) || TOO_MANY.test(details ?? '')) return true;
-      if (code !== undefined && OVER_LIMIT.has(code)) return true;
+      const { name, status } = e as Answered;
+      if (ENDPOINT_FAILURES.has(name) || saysTooMany(e as Answered)) return true;
       // Some nodes send a refusal with status 400.
       return status !== undefined && status > 400;
     }) !== null
   );
+}
+
+const saysTooMany = ({ name, code, status, details }: Answered): boolean =>
+  name === 'LimitExceededRpcError' ||
+  status === 429 ||
+  (code !== undefined && OVER_LIMIT.has(code)) ||
+  TOO_MANY.test(details ?? '');
+
+/** Whether the endpoint turned the request away unread because it had too many. */
+function isOverLimit(error: unknown): boolean {
+  if (!isEndpointFailure(error) || mayHaveActed(error)) return false;
+  return (error as BaseError).walk((e) => saysTooMany(e as Answered)) !== null;
 }
 
 /** Whether the endpoint ran the call and it failed, which its words or the revert data tell. */
