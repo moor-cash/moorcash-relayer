@@ -123,6 +123,7 @@ export class SolanaRelayer {
   private readonly envelopes = new Map<bigint, { at: number }>();
   private readonly now: () => number;
   private advancing: Promise<void> | undefined;
+  private signed = 0;
   private rents: Promise<{ spent: bigint; tokenAccount: bigint }> | undefined;
 
   constructor(private readonly options: SolanaRelayerOptions) {
@@ -292,7 +293,9 @@ export class SolanaRelayer {
       try {
         await this.send([advance(pool, HASHES_PER_ADVANCE)]);
       } catch (error) {
-        log.warn('advance failed', { error: error instanceof Error ? error.name : 'unknown' });
+        log.warn('advance failed', {
+          error: error instanceof Error ? `${error.name}: ${error.message}` : 'unknown',
+        });
         return;
       }
     }
@@ -400,7 +403,8 @@ export class SolanaRelayer {
       instructions,
       blockhash,
       limits: {
-        units: MAX_UNITS,
+        // Two transactions alike within one block count as one, and `advance` is sent several times in a row.
+        units: MAX_UNITS - (this.signed % 1_000),
         priorityFee: this.options.priorityFee,
         loadedBytes: LOADED_BYTES,
       },
@@ -414,6 +418,7 @@ export class SolanaRelayer {
   }
 
   private sign(instructions: readonly Instruction[], blockhash: Uint8Array): Uint8Array {
+    this.signed += 1;
     const message = this.message(instructions, blockhash);
     return signedTransaction(message, [ed25519.sign(message, this.options.secret)]);
   }

@@ -10,7 +10,7 @@ import {
   toBase58,
 } from '@moor/shielded/solana';
 import type { AccountInfo, SolanaAddress, SolanaRpc } from '@moor/shielded/solana';
-import { concatBytes, hexToBytes, numberToBytes, zeroAddress } from 'viem';
+import { bytesToHex, concatBytes, hexToBytes, numberToBytes, zeroAddress } from 'viem';
 import type { Hex } from 'viem';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -51,12 +51,16 @@ class FakeNode implements Partial<SolanaRpc> {
   lands = true;
   queued = 0n;
   hashed = 0n;
+  /** Notes one `advance` puts under a root; all that wait unless a test says otherwise. */
+  hashesEach: bigint | undefined;
+  /** A real node answers with the same blockhash until its next block. */
+  block: number | undefined;
 
   call = () => Promise.reject(new Error('not used'));
   slot = () => Promise.resolve(1n);
   blockhash = () =>
     Promise.resolve({
-      blockhash: new Uint8Array(32).fill(this.sent.length + 1),
+      blockhash: new Uint8Array(32).fill(this.block ?? this.sent.length + 1),
       lastValidBlockHeight: 150n,
     });
   blockHeight = () => Promise.resolve(1n);
@@ -75,8 +79,18 @@ class FakeNode implements Partial<SolanaRpc> {
     );
   send = (transaction: Uint8Array) => {
     if (this.refuse) return Promise.reject(this.refuse);
+    if (this.sent.some((seen) => bytesToHex(seen) === bytesToHex(transaction))) {
+      return Promise.reject(
+        new SolanaRpcError('Transaction simulation failed: AlreadyProcessed', -32002, {
+          err: 'AlreadyProcessed',
+        }),
+      );
+    }
     this.sent.push(transaction);
-    if (transaction.length < 400) this.hashed = this.queued;
+    if (transaction.length < 400) {
+      const next = this.hashed + (this.hashesEach ?? this.queued);
+      this.hashed = next < this.queued ? next : this.queued;
+    }
     return Promise.resolve('');
   };
 
@@ -150,7 +164,15 @@ describe('relaying', () => {
     expect(node.sent).toHaveLength(2);
   });
 
-  it('makes its own token account when it has none, and the recipient�s for a higher fee', async () => {
+  it('hashes on within one block, where two transactions alike would count as one', async () => {
+    node.queued = 5n;
+    node.hashesEach = 1n;
+    node.block = 1;
+    await relayer.finish();
+    expect(node.hashed).toBe(5n);
+  });
+
+  it('makes its own token account when it has none, and the recipient’s for a higher fee', async () => {
     const request = { payload: payloadOf('withdraw-usdc-fee-from-amount'), accounts: [] };
     const own = tokenAccountOf(relayer.address, USDC);
     const theirs = tokenAccountOf(at(samples.recipient), USDC);
