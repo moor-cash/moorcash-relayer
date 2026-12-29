@@ -1,0 +1,81 @@
+import { readFileSync } from 'node:fs';
+
+import { PoolAccounts, loadPool, solanaAddress, solanaRpc, toBase58 } from '@moor/shielded/solana';
+import type { SolanaAddress } from '@moor/shielded/solana';
+
+import { createLogger } from '../log';
+import { SolanaRelayer } from './relayer';
+import type { TokenPrice } from './relayer';
+import { createSolanaServer } from './server';
+
+const env = (name: string, fallback?: string): string => {
+  const value = process.env[name] ?? fallback;
+  if (value === undefined) throw new Error(`set ${name}`);
+  return value;
+};
+
+/** A key file as Solana's own tools write it: a JSON list of the 64 bytes, the first 32 of them secret. */
+function secretFrom(file: string): Uint8Array {
+  const bytes: unknown = JSON.parse(readFileSync(file, 'utf8'));
+  if (!Array.isArray(bytes) || bytes.length !== 64) throw new Error('the key file has 64 numbers');
+  return Uint8Array.from(bytes as number[]).slice(0, 32);
+}
+
+/** `mint=lamports:units`, separated by commas: what `units` of the token are worth. */
+function pricesFrom(text: string): Map<SolanaAddress, TokenPrice> {
+  return new Map(
+    text
+      .split(',')
+      .filter(Boolean)
+      .map((entry) => {
+        const [, mint, lamports, units] = /^(\w+)=(\d+):(\d+)$/.exec(entry.trim()) ?? [];
+        if (!mint) throw new Error(`not a price: ${entry}`);
+        return [solanaAddress(mint), { lamports: BigInt(lamports!), units: BigInt(units!) }];
+      }),
+  );
+}
+
+const ADVANCE_EVERY_MS = 5_000;
+
+async function main() {
+  const log = createLogger();
+  const rpc = solanaRpc(env('SOLANA_RPC_URL'));
+  const { ref, state } = await loadPool(
+    rpc,
+    solanaAddress(env('MOOR_SOLANA_PROGRAM')),
+    solanaAddress(env('MOOR_SOLANA_POOL')),
+  );
+  const prices = pricesFrom(env('SOLANA_TOKEN_PRICES', ''));
+  const relayer = new SolanaRelayer({
+    rpc,
+    pool: new PoolAccounts(ref),
+    secret: secretFrom(env('SOLANA_KEY_FILE')),
+    price: (mint) => Promise.resolve(prices.get(mint)),
+    marginBps: BigInt(env('SOLANA_MARGIN_BPS', '2000')),
+    priorityFee: BigInt(env('SOLANA_PRIORITY_FEE', '14000')),
+    log,
+  });
+  const server = createSolanaServer({
+    relayer,
+    pool: ref.pool,
+    chainId: Number(state.chainId),
+    tokens: [...prices.keys()],
+    relayRateLimit: Number(env('RELAY_RATE_LIMIT', '30')),
+    readRateLimit: Number(env('READ_RATE_LIMIT', '240')),
+    trustProxyHops: Number(env('TRUST_PROXY_HOPS', '0')),
+    log,
+  });
+  // Deposits come from wallets, which leave the hashing to whoever does it: this relayer looks for it.
+  const tick = async () => {
+    await relayer.finish().catch(() => undefined);
+    await relayer.closeOld().catch(() => undefined);
+    setTimeout(() => void tick(), ADVANCE_EVERY_MS).unref();
+  };
+  void tick();
+  const port = Number(env('PORT', '8790'));
+  server.listen(port, env('HOST', '127.0.0.1'), () =>
+    log.info('listening', { port, relayer: toBase58(relayer.address), pool: toBase58(ref.pool) }),
+  );
+}
+
+await main();
