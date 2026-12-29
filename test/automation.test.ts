@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createPublicClient, keccak256 } from 'viem';
+import { createPublicClient, keccak256, parseTransaction } from 'viem';
 import type { Hex } from 'viem';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -219,6 +219,23 @@ describe('RpcPool', () => {
       const { hash, raw } = await send(false, brokeDown, { result: TX });
       expect(hash).toBe(TX);
       expect(raw).toHaveLength(2);
+    });
+
+    it('gets the next number even when the node has yet to count the one before', async () => {
+      const raw: Hex[] = [];
+      const { url } = await rpc((method, params) => {
+        if (method !== 'eth_sendRawTransaction') return { result: NODE[method] };
+        raw.push(params[0] as Hex);
+        return { result: keccak256(params[0] as Hex) };
+      });
+      const backend = viemBackend(
+        { ...chainConfig, chainId: 31337, rpcUrls: [url] },
+        `0x${'11'.repeat(32)}`,
+      );
+      const fees = { maxFeePerGas: 10n, maxPriorityFeePerGas: 1n };
+      const call = { to: RELAYER, data: '0x1234', pool: RELAYER } as const;
+      for (let i = 0; i < 3; i++) await backend.send(call, 100_000n, fees);
+      expect(raw.map((tx) => parseTransaction(tx).nonce)).toEqual([5, 6, 7]);
     });
 
     it.each([

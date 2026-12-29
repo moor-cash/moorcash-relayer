@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { moorPoolAbi, moorRelayAbi } from '@moor/contracts';
 
-import { RELAY_GAS, neededFee } from '../src/fee';
+import { GAS_HEADROOM, RELAY_GAS, neededFee } from '../src/fee';
 import { createLogger } from '../src/log';
 import { NATIVE_FEE_KEY, Relayer } from '../src/relayer';
 import type { ChainConfig } from '../src/config';
@@ -507,11 +507,11 @@ describe('POST /v1/relay', () => {
     let now = 1_000_000;
     let unblock: () => void = () => undefined;
     const blocked = new Promise<void>((resolve) => (unblock = resolve));
-    const timestamp = chain.blockTimestamp.bind(chain);
+    const send = chain.send.bind(chain);
     let calls = 0;
-    chain.blockTimestamp = async () => {
+    chain.send = async (...sent) => {
       if (calls++ === 0) await blocked;
-      return timestamp();
+      return send(...sent);
     };
     const relayer = new Relayer({
       chains: new Map([[CHAIN_ID, { config: chainConfig, backend: chain }]]),
@@ -530,6 +530,97 @@ describe('POST /v1/relay', () => {
     expect(sent).toMatchObject({ status: 'fulfilled', value: { status: 'submitted' } });
     expect(dropped).toMatchObject({ status: 'rejected', reason: { code: 'unavailable' } });
     expect(chain.sent).toHaveLength(1);
+  });
+
+  describe('with many requests at once', () => {
+    /** A relayer on a chain whose simulations wait until the test lets them go. */
+    const crowd = (chain: FakeChain) => {
+      const relayer = new Relayer({
+        chains: new Map([[CHAIN_ID, { config: chainConfig, backend: chain }]]),
+        minDeadlineSeconds: 60,
+        confirmations: 1,
+        log: createLogger('error', () => undefined),
+      });
+      const checking = { now: 0, most: 0, held: [] as (() => void)[] };
+      const simulate = chain.simulate.bind(chain);
+      chain.simulate = async (...call) => {
+        checking.most = Math.max(checking.most, ++checking.now);
+        await new Promise<void>((resolve) => checking.held.push(resolve));
+        checking.now--;
+        return simulate(...call);
+      };
+      const ask = (n: number) =>
+        relayer.relay(parseRelayRequest(relayBody({}, [`${n}1`, `${n}2`, `${n}3`])));
+      const soon = () => new Promise((r) => setTimeout(r, 5));
+      return { checking, ask, soon };
+    };
+
+    it('checks them side by side and sends them one after another', async () => {
+      const chain = new FakeChain();
+      const { checking, ask, soon } = crowd(chain);
+      const sending = { now: 0, most: 0 };
+      const send = chain.send.bind(chain);
+      chain.send = async (...call) => {
+        sending.most = Math.max(sending.most, ++sending.now);
+        await soon();
+        sending.now--;
+        return send(...call);
+      };
+      const jobs = Promise.all([1, 2, 3, 4].map(ask));
+      await soon();
+      expect(checking.now).toBe(4);
+      checking.held.forEach((go) => go());
+      const hashes = (await jobs).map((job) => job.txHash);
+      expect(new Set(hashes).size).toBe(4);
+      expect(sending.most).toBe(1);
+    });
+
+    it('does not ask the node about all of them at once', async () => {
+      const { checking, ask, soon } = crowd(new FakeChain());
+      const jobs = Promise.all(Array.from({ length: 20 }, (_, i) => ask(i + 1)));
+      let done = false;
+      void jobs.then(() => (done = true));
+      while (!done) {
+        await soon();
+        checking.held.splice(0).forEach((go) => go());
+      }
+      expect(checking.most).toBeGreaterThan(4);
+      expect(checking.most).toBeLessThanOrEqual(8);
+    });
+
+    it('counts what is on its way against the wallet, until it is mined', async () => {
+      const chain = new FakeChain();
+      const { checking, ask, soon } = crowd(chain);
+      const relay = async (n: number) => {
+        const job = ask(n);
+        // Caught again below; by then it may already have failed.
+        job.catch(() => undefined);
+        await soon();
+        checking.held.splice(0).forEach((go) => go());
+        return job;
+      };
+      const each = ((chain.gas * GAS_HEADROOM) / 100n) * chain.feeQuote.maxFeePerGas;
+      const floor = RELAY_GAS * chain.feeQuote.maxFeePerGas;
+      chain.wallet = chainConfig.minBalance + (each > floor ? each : floor) + each / 2n;
+      expect((await relay(1)).status).toBe('submitted');
+      await expect(relay(2)).rejects.toMatchObject({ code: 'insufficient_relayer_balance' });
+      chain.mine();
+      await soon();
+      expect((await relay(3)).txHash).toBeDefined();
+    });
+
+    it('sends the others when one of them is refused', async () => {
+      const chain = new FakeChain();
+      const { checking, ask, soon } = crowd(chain);
+      const send = chain.send.bind(chain);
+      let calls = 0;
+      chain.send = (...call) =>
+        calls++ === 0 ? Promise.reject(new Error('nonce too low')) : send(...call);
+      const jobs = Promise.allSettled([1, 2, 3].map(ask));
+      await soon();
+      checking.held.forEach((go) => go());
+      expect((await jobs).map((job) => job.status)).toEqual(['rejected', 'fulfilled', 'fulfilled']);
+    });
   });
 
   it('marks a reverted transaction failed', async () => {

@@ -9,14 +9,13 @@ import {
   BaseError,
   TransactionNotFoundError,
   createPublicClient,
-  createWalletClient,
   decodeErrorResult,
   defineChain,
   isAddressEqual,
   keccak256,
   parseEventLogs,
 } from 'viem';
-import type { Account, Address, Hex } from 'viem';
+import type { Address, Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 import type { ChainConfig } from './config';
@@ -93,12 +92,18 @@ export interface ChainBackend {
   waitForReceipt(hash: Hex, confirmations: number): Promise<Receipt>;
 }
 
+/**
+ * How long a node may take to count a transaction it has just taken in. After that its own count is right, also when
+ * the transaction was lost.
+ */
+const COUNTED_WITHIN_MS = 10_000;
+
 export function viemBackend(
   config: ChainConfig,
   privateKey: Hex,
   rpc = new RpcPool(config.rpcUrls),
 ): ChainBackend {
-  const account: Account = privateKeyToAccount(privateKey);
+  const account = privateKeyToAccount(privateKey);
   const chain = defineChain({
     id: config.chainId,
     name: `chain-${config.chainId}`,
@@ -107,13 +112,22 @@ export function viemBackend(
   });
   const transport = rpc.transport();
   const client = createPublicClient({ chain, transport, pollingInterval: 250 });
-  const wallet = createWalletClient({ account, chain, transport });
   /** Whether the node has this transaction; one that does not say counts as a yes. */
   const isKnown = (hash: Hex) =>
     client.getTransaction({ hash }).then(
       () => true,
       (error: unknown) => !(error instanceof TransactionNotFoundError),
     );
+
+  let last = { nonce: -1, at: -Infinity };
+  /** The number of the next transaction. Callers take turns, so nothing else is sent in between. */
+  async function nextNonce(): Promise<number> {
+    const counted = await client.getTransactionCount({
+      address: account.address,
+      blockTag: 'pending',
+    });
+    return Date.now() - last.at < COUNTED_WITHIN_MS ? Math.max(counted, last.nonce + 1) : counted;
+  }
 
   return {
     chainId: config.chainId,
@@ -207,7 +221,11 @@ export function viemBackend(
       return client.readContract({ address: router, abi: moorRelayAbi, functionName: 'burnBps' });
     },
     async send(call, gas, fees) {
-      const request = await wallet.prepareTransactionRequest({
+      const nonce = await nextNonce();
+      const signed = await account.signTransaction({
+        type: 'eip1559',
+        chainId: config.chainId,
+        nonce,
         to: call.to,
         data: call.data,
         value: 0n,
@@ -215,15 +233,15 @@ export function viemBackend(
         maxFeePerGas: fees.maxFeePerGas,
         maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
       });
-      const signed = await wallet.signTransaction(request);
+      let hash = keccak256(signed);
       try {
-        return await wallet.sendRawTransaction({ serializedTransaction: signed });
+        hash = await client.sendRawTransaction({ serializedTransaction: signed });
       } catch (error) {
         // A node can take a transaction in and lose the answer. The sender is told no only when it cannot be on its way.
-        const hash = keccak256(signed);
-        if (mayHaveActed(error) || (await isKnown(hash))) return hash;
-        throw error;
+        if (!mayHaveActed(error) && !(await isKnown(hash))) throw error;
       }
+      last = { nonce, at: Date.now() };
+      return hash;
     },
     async waitForReceipt(hash, confirmations) {
       const receipt = await client.waitForTransactionReceipt({
