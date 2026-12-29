@@ -7,19 +7,18 @@ import {
 } from '@moor/contracts';
 import {
   BaseError,
-  TransactionNotFoundError,
   createPublicClient,
   decodeErrorResult,
   defineChain,
   isAddressEqual,
-  keccak256,
   parseEventLogs,
 } from 'viem';
-import type { Address, Hex, TransactionSerializableEIP1559 } from 'viem';
+import type { Address, Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 import type { ChainConfig } from './config';
-import { RpcPool, isEndpointFailure, mayHaveActed } from './rpc';
+import { Outbox } from './outbox';
+import { RpcPool, isEndpointFailure } from './rpc';
 
 export interface Call {
   to: Address;
@@ -92,15 +91,8 @@ export interface ChainBackend {
   waitForReceipt(hash: Hex, confirmations: number): Promise<Receipt>;
 }
 
-/**
- * How long a node may take to count a transaction it has just taken in. After that its own count is right, also when
- * the transaction was lost.
- */
-const COUNTED_WITHIN_MS = 10_000;
-/** A transaction this soon after another takes the next number without asking the node for it. */
-const IN_A_ROW_MS = 2_000;
-
-type Unnumbered = Omit<TransactionSerializableEIP1559, 'nonce'>;
+const RECEIPT_TIMEOUT_MS = 15 * 60_000;
+const RECEIPT_RETRY_MS = 1_000;
 
 export function viemBackend(
   config: ChainConfig,
@@ -116,36 +108,7 @@ export function viemBackend(
   });
   const transport = rpc.transport();
   const client = createPublicClient({ chain, transport, pollingInterval: 250 });
-  /** Whether the node has this transaction; one that does not say counts as a yes. */
-  const isKnown = (hash: Hex) =>
-    client.getTransaction({ hash }).then(
-      () => true,
-      (error: unknown) => !(error instanceof TransactionNotFoundError),
-    );
-
-  let last = { nonce: -1, at: -Infinity };
-  /** The number of the next transaction, by the node's count. */
-  async function nextNonce(): Promise<number> {
-    const counted = await client.getTransactionCount({
-      address: account.address,
-      blockTag: 'pending',
-    });
-    return Date.now() - last.at < COUNTED_WITHIN_MS ? Math.max(counted, last.nonce + 1) : counted;
-  }
-
-  /** Sends `tx` as number `nonce` and returns its hash, unless it cannot be on its way. */
-  async function sendAs(nonce: number, tx: Unnumbered): Promise<Hex> {
-    const signed = await account.signTransaction({ ...tx, nonce });
-    let hash = keccak256(signed);
-    try {
-      hash = await client.sendRawTransaction({ serializedTransaction: signed });
-    } catch (error) {
-      // A node can take a transaction in and lose the answer.
-      if (!mayHaveActed(error) && !(await isKnown(hash))) throw error;
-    }
-    last = { nonce, at: Date.now() };
-    return hash;
-  }
+  const outbox = new Outbox(client, account);
 
   return {
     chainId: config.chainId,
@@ -239,8 +202,8 @@ export function viemBackend(
       return client.readContract({ address: router, abi: moorRelayAbi, functionName: 'burnBps' });
     },
     /** Callers take turns: nothing else may be sent from this wallet in the meantime. */
-    async send(call, gas, { maxFeePerGas, maxPriorityFeePerGas }) {
-      const tx: Unnumbered = {
+    send(call, gas, { maxFeePerGas, maxPriorityFeePerGas }) {
+      return outbox.send({
         type: 'eip1559',
         chainId: config.chainId,
         to: call.to,
@@ -249,32 +212,33 @@ export function viemBackend(
         gas,
         maxFeePerGas,
         maxPriorityFeePerGas,
-      };
-      if (Date.now() - last.at < IN_A_ROW_MS) {
-        const next = last.nonce + 1;
-        try {
-          return await sendAs(next, tx);
-        } catch (error) {
-          // Refused, and perhaps only for its number.
-          const nonce = await nextNonce();
-          if (nonce === next) throw error;
-          return sendAs(nonce, tx);
-        }
-      }
-      return sendAs(await nextNonce(), tx);
+      });
     },
     async waitForReceipt(hash, confirmations) {
-      const receipt = await client.waitForTransactionReceipt({
-        hash,
-        confirmations,
-        timeout: 15 * 60_000,
-      });
-      return {
-        status: receipt.status,
-        blockNumber: receipt.blockNumber,
-        gasUsed: receipt.gasUsed,
-        effectiveGasPrice: receipt.effectiveGasPrice,
-      };
+      const until = Date.now() + RECEIPT_TIMEOUT_MS;
+      const stop = outbox.follow(hash);
+      try {
+        for (;;) {
+          try {
+            const timeout = Math.max(until - Date.now(), 1);
+            const receipt = await client.waitForTransactionReceipt({
+              hash,
+              confirmations,
+              timeout,
+            });
+            if (receipt.transactionHash !== hash)
+              throw new Error('replaced by another transaction');
+            const { status, blockNumber, gasUsed, effectiveGasPrice } = receipt;
+            return { status, blockNumber, gasUsed, effectiveGasPrice };
+          } catch (error) {
+            // A node that does not answer says nothing about the transaction.
+            if (!isEndpointFailure(error) || Date.now() >= until) throw error;
+            await new Promise((resolve) => setTimeout(resolve, RECEIPT_RETRY_MS));
+          }
+        }
+      } finally {
+        stop();
+      }
     },
   };
 }

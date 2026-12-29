@@ -23,7 +23,7 @@ const TOO_MANY = /rate limit|too many requests|request limit/i;
 /** Some nodes put a call that reverted or ran out of gas under the code or the status for their own failures. */
 const REFUSED = /revert|out of gas/i;
 
-/** How long to hold a question back each time every endpoint has had too many. */
+/** How long to wait before each further round of asking. */
 const PAUSES_MS = [200, 400, 800];
 
 const UNANSWERED = new Set(['TimeoutError', 'WebSocketRequestError', 'SocketClosedError']);
@@ -51,14 +51,12 @@ export class RpcPool {
   transport(): Transport {
     const single = this.urls.length === 1;
     const transports = this.urls.map((url) => {
-      const options = single
-        ? { timeout: SINGLE_TIMEOUT_MS }
-        : { timeout: TIMEOUT_MS, retryCount: 0 };
+      const options = { timeout: single ? SINGLE_TIMEOUT_MS : TIMEOUT_MS, retryCount: 0 };
       return url.startsWith('ws') ? webSocket(url, options) : http(url, options);
     });
     return (params) => {
       const requests = transports.map(
-        (transport) => transport(single ? params : { ...params, retryCount: 0 }).request as Request,
+        (transport) => transport({ ...params, retryCount: 0 }).request as Request,
       );
       return custom(
         { request: (args: RpcCall) => this.ask(requests, args) },
@@ -68,35 +66,31 @@ export class RpcPool {
   }
 
   private async ask(requests: readonly Request[], args: RpcCall): Promise<unknown> {
-    // A lone endpoint is already asked again by its own transport.
-    for (const pause of requests.length > 1 ? PAUSES_MS : []) {
-      try {
-        return await this.askEach(requests, args);
-      } catch (error) {
-        if (!isOverLimit(error)) throw error;
-        // Not all at the same moment again.
-        await new Promise((resolve) => setTimeout(resolve, pause * (0.75 + Math.random() / 2)));
-      }
-    }
-    return this.askEach(requests, args);
-  }
-
-  private async askEach(requests: readonly Request[], args: RpcCall): Promise<unknown> {
     let failure: unknown;
-    for (const i of this.order) {
-      try {
-        return await requests[i]!(args);
-      } catch (error) {
-        if (!isEndpointFailure(error)) {
-          const sent = failure === undefined ? null : await alreadySent(requests[i]!, args);
-          if (sent) return sent;
-          throw mayHaveActed(failure) ? failure : error;
+    let asked = this.order;
+    for (let round = 0; ; round++) {
+      const again: number[] = [];
+      for (const i of asked) {
+        try {
+          return await requests[i]!(args);
+        } catch (error) {
+          if (!isEndpointFailure(error)) {
+            const sent = failure === undefined ? null : await alreadySent(requests[i]!, args);
+            if (sent) return sent;
+            throw mayHaveActed(failure) ? failure : error;
+          }
+          // A lone one gets another chance whatever ails it; of several, those that only had too many questions.
+          if (requests.length === 1 || isOverLimit(error)) again.push(i);
+          // One that may have carried the request out weighs more than a later one that did not.
+          if (!mayHaveActed(failure)) failure = error;
         }
-        // One that may have carried the request out weighs more than a later one that did not.
-        if (!mayHaveActed(failure)) failure = error;
       }
+      const pause = PAUSES_MS[round];
+      if (!again.length || pause === undefined) throw failure;
+      // Not all at the same moment again.
+      await new Promise((resolve) => setTimeout(resolve, pause * (0.75 + Math.random() / 2)));
+      asked = again;
     }
-    throw failure;
   }
 }
 
