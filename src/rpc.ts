@@ -14,7 +14,14 @@ const ENDPOINT_FAILURES = new Set([
   'LimitExceededRpcError',
   'MethodNotFoundRpcError',
   'MethodNotSupportedRpcError',
+  'InternalRpcError',
+  'ResourceUnavailableRpcError',
 ]);
+/** Codes and words of providers for a request over their limits, besides the standard code. */
+const OVER_LIMIT = new Set([429, -32007]);
+const TOO_MANY = /rate limit|too many requests|request limit/i;
+/** Some nodes put a call that reverted or ran out of gas under the code or the status for their own failures. */
+const REFUSED = /revert|out of gas/i;
 
 const UNANSWERED = new Set(['TimeoutError', 'WebSocketRequestError', 'SocketClosedError']);
 
@@ -95,14 +102,37 @@ export function mayHaveActed(error: unknown): boolean {
   return (
     error.walk((e) => {
       if (e instanceof HttpRequestError) return e.status === undefined || e.status >= 500;
-      return UNANSWERED.has((e as Error).name);
+      // A gateway that gave up on the node behind it says so in a JSON-RPC answer.
+      return UNANSWERED.has((e as Error).name) || (e as Answered).status === 504;
     }) !== null
   );
 }
 
+/** What viem keeps of an endpoint's answer; `status` where it came with an HTTP error. */
+type Answered = Error & { code?: number; status?: number; data?: unknown; details?: string };
+
 export function isEndpointFailure(error: unknown): boolean {
+  if (!(error instanceof BaseError) || refusesTheCall(error)) return false;
   return (
-    error instanceof BaseError &&
-    error.walk((e) => ENDPOINT_FAILURES.has((e as Error).name)) !== null
+    error.walk((e) => {
+      const { name, code, status, details } = e as Answered;
+      if (ENDPOINT_FAILURES.has(name) || TOO_MANY.test(details ?? '')) return true;
+      if (code !== undefined && OVER_LIMIT.has(code)) return true;
+      // Some nodes send a refusal with status 400.
+      return status !== undefined && status > 400;
+    }) !== null
+  );
+}
+
+/** Whether the endpoint ran the call and it failed, which its words or the revert data tell. */
+function refusesTheCall(error: BaseError): boolean {
+  // The words of an error page are not a node's.
+  if (error.walk((e) => e instanceof HttpRequestError)) return false;
+  return (
+    error.walk((e) => {
+      const { name, data, details } = e as Answered;
+      if (name === 'ExecutionRevertedError' || REFUSED.test(details ?? '')) return true;
+      return typeof data === 'string' && data.startsWith('0x');
+    }) !== null
   );
 }

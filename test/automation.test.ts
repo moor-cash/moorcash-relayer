@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { RelayerLink } from '../src/agent/link';
 import type { Peer } from '../src/agent/link';
-import { viemBackend } from '../src/chain';
+import { SimulationError, viemBackend } from '../src/chain';
 import { carryOut } from '../src/orders';
 import type { OrderHandlers } from '../src/orders';
 import * as registry from '../src/registry';
@@ -23,7 +23,10 @@ import { StakeKeeper } from '../src/stake';
 import { RELAYER, chainConfig } from './helpers';
 
 const TX: Hex = `0x${'ab'.repeat(32)}`;
-type Answer = { result: unknown } | { error: { code: number; message: string } } | number;
+type RpcError = { code: number; message: string; data?: unknown };
+/** A number or a page is an HTTP error without a JSON-RPC answer; `status` is one that comes with it. */
+type Answer =
+  { result: unknown } | { error: RpcError; status?: number } | { page: string } | number;
 
 describe('RpcPool', () => {
   const servers: Server[] = [];
@@ -31,7 +34,7 @@ describe('RpcPool', () => {
     for (const server of servers.splice(0)) server.close();
   });
 
-  /** An RPC that answers with `answer`, a number being an HTTP error, and keeps the methods it was asked. */
+  /** An RPC that answers with `answer`, and keeps the methods it was asked. */
   async function rpc(answer: (method: string, params: unknown[]) => Answer) {
     const asked: string[] = [];
     const server = createServer((req, res) => {
@@ -45,12 +48,14 @@ describe('RpcPool', () => {
         };
         asked.push(method);
         const reply = answer(method, params ?? []);
-        res.writeHead(typeof reply === 'number' ? reply : 200, {
-          'content-type': typeof reply === 'number' ? 'text/plain' : 'application/json',
-        });
-        res.end(
-          typeof reply === 'number' ? 'no' : JSON.stringify({ jsonrpc: '2.0', id, ...reply }),
-        );
+        if (typeof reply === 'number' || 'page' in reply) {
+          const [status, page] = typeof reply === 'number' ? [reply, 'no'] : [502, reply.page];
+          res.writeHead(status, { 'content-type': 'text/html' }).end(page);
+          return;
+        }
+        const { status = 200, ...rest } = { status: undefined, ...reply };
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id, ...rest }));
       });
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -79,6 +84,69 @@ describe('RpcPool', () => {
     expect(other.asked).toEqual([]);
   });
 
+  const BROKEN: [string, Answer][] = [
+    ['is down, on a page of its own', { page: '<p>We are reverting an update.</p>' }],
+    ['breaks down', { error: { code: -32603, message: 'failed to get account' } }],
+    ['has had enough', { error: { code: -32000, message: 'rate limit exceeded' } }],
+    ['runs out of time', { error: { code: -32002, message: 'request timed out' } }],
+    ['is over its limit', { error: { code: 429, message: 'compute units exceeded' } }],
+    [
+      'is over its limit, by its status',
+      { error: { code: -32016, message: 'over rate limit' }, status: 429 },
+    ],
+    [
+      'has no node behind it',
+      { error: { code: -32011, message: 'no backends available' }, status: 503 },
+    ],
+  ];
+
+  it.each(BROKEN)('asks the next endpoint when one answers that it %s', async (_, answer) => {
+    const broken = await rpc(() => answer);
+    const up = await rpc(() => ({ result: '0x5208' }));
+    const client = clientOf(new RpcPool([broken.url, up.url]));
+    expect(await client.estimateGas({ to: RELAYER })).toBe(21_000n);
+    expect(broken.asked).toHaveLength(1);
+  });
+
+  it.each(BROKEN)('does not blame the call when every endpoint %s', async (_, answer) => {
+    const rpcUrls = [(await rpc(() => answer)).url, (await rpc(() => answer)).url];
+    const backend = viemBackend(
+      { ...chainConfig, chainId: 31337, rpcUrls },
+      `0x${'11'.repeat(32)}`,
+    );
+    const call = { to: RELAYER, data: '0x1234', pool: RELAYER } as const;
+    const fees = { maxFeePerGas: 10n, maxPriorityFeePerGas: 1n };
+    for (const asked of [backend.estimateGas(call, fees), backend.simulate(call, fees, 100_000n)]) {
+      const error: unknown = await asked.catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(SimulationError);
+    }
+  });
+
+  it.each<[string, Answer]>([
+    ['its words', { error: { code: -32603, message: 'VM Exception: reverted' } }],
+    ['its data', { error: { code: -32603, message: 'internal error', data: '0x' } }],
+    [
+      'its words and a status',
+      { error: { code: -32000, message: 'execution reverted' }, status: 500 },
+    ],
+    ['having no gas left', { error: { code: -32603, message: 'EVM error: out of gas' } }],
+  ])('takes a refusal for an answer, known by %s', async (_, answer) => {
+    const refuses = await rpc(() => answer);
+    const other = await rpc(() => ({ result: '0x5208' }));
+    const rpcUrls = [refuses.url, other.url];
+    const backend = viemBackend(
+      { ...chainConfig, chainId: 31337, rpcUrls },
+      `0x${'11'.repeat(32)}`,
+    );
+    const estimate = backend.estimateGas(
+      { to: RELAYER, data: '0x1234', pool: RELAYER },
+      { maxFeePerGas: 10n, maxPriorityFeePerGas: 1n },
+    );
+    await expect(estimate).rejects.toBeInstanceOf(SimulationError);
+    expect(other.asked).toEqual([]);
+  });
+
   it('counts a transaction as sent when the endpoint that failed had passed it on', async () => {
     const raw: Hex = '0x02f0';
     const flaky = await rpc(() => 502);
@@ -97,6 +165,8 @@ describe('RpcPool', () => {
       eth_getTransactionCount: '0x5',
     };
     const refused = { error: { code: -32000, message: 'insufficient funds for gas' } };
+    const brokeDown = { error: { code: -32603, message: 'internal error' } };
+    const gatewayTimeout = { error: { code: -32015, message: 'gateway timeout' }, status: 504 };
     /** Sends through nodes that answer the send with `sends` and know the transaction, or do not, when asked. */
     async function send(known: boolean, ...sends: Answer[]) {
       const raw: Hex[] = [];
@@ -131,6 +201,8 @@ describe('RpcPool', () => {
       ['has it already, from a try whose answer was lost', true, [refused]],
       ['loses the answer, and the next one turns it down', false, [502, refused]],
       ['loses the answer, and the next one has no room', false, [502, 429]],
+      ['has it already, from one that broke down', true, [brokeDown, refused]],
+      ['is behind a gateway that stopped waiting', false, [gatewayTimeout]],
     ] as [string, boolean, Answer[]][])(
       'is not taken for unsent when the node %s',
       async (_, known, sends) => {
@@ -139,9 +211,16 @@ describe('RpcPool', () => {
       },
     );
 
+    it('goes to the next node when one breaks down', async () => {
+      const { hash, raw } = await send(false, brokeDown, { result: TX });
+      expect(hash).toBe(TX);
+      expect(raw).toHaveLength(2);
+    });
+
     it.each([
       ['turns it down', [refused]],
       ['has no room for the request', [429]],
+      ['breaks down, and the next one turns it down', [brokeDown, refused]],
     ] as [string, Answer[]][])(
       'is unsent when the node %s and does not know it',
       async (_, sends) => {
