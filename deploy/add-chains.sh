@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Adds the other chains that have a Moor Pool to a relayer install.sh set up:
+# Adds the other chains Moor runs on to a relayer install.sh set up:
 #
-#   bash /opt/moor-relayer/deploy/add-chains.sh                 every chain whose relay router is deployed
-#   bash /opt/moor-relayer/deploy/add-chains.sh base arbitrum   only these
+#   bash /opt/moor-relayer/deploy/add-chains.sh            every chain whose relay router is deployed
+#   bash /opt/moor-relayer/deploy/add-chains.sh base bnb   only these
 #
 # A chain that is already in .env is left as it is, and so is the wallet's key. The same wallet sends on every chain and
 # needs the chain's own coin for gas on each; until it has some, the relayer answers for that chain that it is not ready.
@@ -14,8 +14,6 @@ DIR=${MOOR_RELAYER_DIR:-/opt/moor-relayer}
 CHAINS='
 ethereum 1 0x00000000B80ef2C89c470a743E8A7E9e1216DAbe 0xd9B039C10d09a325367621B3796e498e31Ff3baa https://ethereum-rpc.publicnode.com,https://eth.api.pocket.network 10000000000000 60000000000000000 20000000000 2000000000000000
 base 8453 0x00000000F1B3e335043A20F6647F4f3D51F4979D 0xc09aee350BD982677A842C0c2D6B22BFc290A17E https://base-rpc.publicnode.com,https://mainnet.base.org 5000000000000 1000000000000000 300000000 200000000000000
-optimism 10 0x000000005334E32C1e6BBCC9a8F74991e3D3020a 0xF488dc48237ABdcD28c9645b78DD8C618ec4AC42 https://optimism-rpc.publicnode.com,https://mainnet.optimism.io 10000000000000 1000000000000000 300000000 200000000000000
-arbitrum 42161 0x00000000Ec5bbb0e171467C84cE2497161392C9C 0x89a1B5Fe8B8C75A79cEf2801E82DB9b5A4243663 https://arb1.arbitrum.io/rpc,https://arbitrum-one-rpc.publicnode.com 10000000000000 1000000000000000 300000000 200000000000000
 bnb 56 0x00000000F4CdA3678E4D463cC4173965233A6073 0xD2eC375C6737FFEe2bDDC7f2654FF67ABaCC5D9b https://bsc-rpc.publicnode.com,https://bsc-dataseed.bnbchain.org 50000000000000 5000000000000000 1500000000 1000000000000000
 '
 

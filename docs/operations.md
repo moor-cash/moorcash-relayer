@@ -310,11 +310,13 @@ A pause stays in place across the update.
 
 ## More chains
 
-One relayer can serve every chain that has a Pool, from the same wallet and at the same address:
+One relayer can serve every chain Moor runs on (Robinhood Chain, Base, Ethereum and BNB Chain), from the same wallet and
+at the same address:
 
 ```sh
-bash /opt/moor-relayer/deploy/add-chains.sh                 # every chain whose relay router is deployed
-bash /opt/moor-relayer/deploy/add-chains.sh base arbitrum   # only these
+git -C /opt/moor-relayer pull --ff-only
+bash /opt/moor-relayer/deploy/add-chains.sh            # every chain whose relay router is deployed
+bash /opt/moor-relayer/deploy/add-chains.sh base bnb   # only these
 ```
 
 It updates the relayer, adds the settings that are missing to `.env` and restarts it. A chain already there keeps its

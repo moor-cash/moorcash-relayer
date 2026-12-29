@@ -9,7 +9,7 @@ const rows = /^CHAINS='\n([\s\S]*?)\n'$/m
 
 describe('the chains add-chains.sh can add', () => {
   it('has every column for each', () => {
-    expect(rows.map((row) => row[0])).toEqual(['ethereum', 'base', 'optimism', 'arbitrum', 'bnb']);
+    expect(rows.map((row) => row[0])).toEqual(['ethereum', 'base', 'bnb']);
     for (const row of rows) expect(row).toHaveLength(9);
   });
 
