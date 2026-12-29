@@ -35,8 +35,8 @@ import type {
   SolanaAddress,
   SolanaRpc,
   TreeState,
-
-  PoolAccounts} from '@moor/shielded/solana';
+  PoolAccounts,
+} from '@moor/shielded/solana';
 import { ed25519 } from '@noble/curves/ed25519';
 import { bytesToHex, zeroAddress } from 'viem';
 
@@ -66,8 +66,8 @@ export interface SolanaRelayerOptions {
 
 /** What a transaction costs the user, in the units of the token it is paid in. */
 export interface SolanaFees {
-  payment: bigint;
-  swap: bigint;
+  /** One price for a payment and a swap, so the fee does not say which it was. */
+  transaction: bigint;
   /** On top, when the recipient has no account for the token yet. */
   tokenAccount: bigint;
 }
@@ -96,8 +96,8 @@ export interface PreparedEnvelope {
 }
 
 const SIGNATURE_LAMPORTS = 5_000n;
-/** `advance` transactions a payment needs until its notes are under a root, one hash being about 190,000 units. */
-const ADVANCES = 5n;
+/** `advance` transactions a swap needs until its notes are under a root, one hash being about 190,000 units. */
+const ADVANCES = 6n;
 const HASHES_PER_ADVANCE = 6;
 const MAX_UNITS = 1_400_000;
 const LOADED_BYTES = 8 << 20;
@@ -147,16 +147,14 @@ export class SolanaRelayer {
     if (!worth) return undefined;
     const { spent, tokenAccount } = await this.rent();
     const perTransaction = SIGNATURE_LAMPORTS + priorityFee;
-    const payment = 3n * spent + perTransaction * (1n + ADVANCES);
+    const transaction = 3n * spent + perTransaction * (1n + ADVANCES);
     const inToken = (lamports: bigint) => {
       const asked = lamports * (10_000n + marginBps) * worth.units;
       const per = 10_000n * worth.lamports;
       return (asked + per - 1n) / per;
     };
     return {
-      payment: inToken(payment),
-      // A leftover note makes one more leaf, and the route's own accounts are made and closed again.
-      swap: inToken(payment + perTransaction),
+      transaction: inToken(transaction),
       tokenAccount: inToken(tokenAccount),
     };
   }
@@ -321,8 +319,7 @@ export class SolanaRelayer {
       this.fees(zeroAddress),
       payload.feeFromAmount > 0n ? this.fees(payload.mint) : undefined,
     ]);
-    const kind = payload.kind === KIND.swap ? 'swap' : 'payment';
-    const asked = (fees: SolanaFees) => fees[kind] + (makesAccount ? fees.tokenAccount : 0n);
+    const asked = (fees: SolanaFees) => fees.transaction + (makesAccount ? fees.tokenAccount : 0n);
     // Refunds go to the recipient out of what the relayer is not paid, so they do not count.
     if (payload.relayerFee >= asked(inSol!)) return;
     if (inToken && payload.feeFromAmount >= asked(inToken)) return;

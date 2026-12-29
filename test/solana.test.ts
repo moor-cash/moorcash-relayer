@@ -47,7 +47,7 @@ const little = (value: bigint | number) =>
 class FakeNode implements Partial<SolanaRpc> {
   readonly sent: Uint8Array[] = [];
   readonly present = new Set<SolanaAddress>();
-  refuse: unknown;
+  refuse: Error | undefined;
   lands = true;
   queued = 0n;
   hashed = 0n;
@@ -102,7 +102,7 @@ let relayer: SolanaRelayer;
 let clock: number;
 
 /** `lamports` for one unit of USDC decides what the fee in it is. */
-function start(lamports = 8n, marginBps = 0n) {
+function start(lamports = 9n, marginBps = 0n) {
   relayer = new SolanaRelayer({
     rpc: node as unknown as SolanaRpc,
     pool,
@@ -121,22 +121,22 @@ beforeEach(() => {
   start();
 });
 
-const landed = (id: string) =>
+const landed = (id: string): Promise<void> =>
   vi.waitFor(() => expect(relayer.job(id)?.status).toBe('landed'), { timeout: 3_000 });
 
 describe('fees', () => {
   it('covers three spent-note accounts, every transaction and the margin', async () => {
-    start(8n, 2_000n);
-    const cost = 3n * 1_000n + 6n * 5_000n;
-    expect(await relayer.fees(zeroAddress)).toMatchObject({ payment: (cost * 12n) / 10n });
+    start(9n, 2_000n);
+    const cost = 3n * 1_000n + 7n * 5_000n;
+    expect(await relayer.fees(zeroAddress)).toMatchObject({ transaction: (cost * 12n) / 10n });
   });
 
   it('is rounded up in a token, and unknown for a token without a price', async () => {
     start(7n);
     const inSol = (await relayer.fees(zeroAddress))!;
     const inUsdc = (await relayer.fees(USDC))!;
-    expect(inUsdc.payment * 7n).toBeGreaterThanOrEqual(inSol.payment);
-    expect((inUsdc.payment - 1n) * 7n).toBeLessThan(inSol.payment);
+    expect(inUsdc.transaction * 7n).toBeGreaterThanOrEqual(inSol.transaction);
+    expect((inUsdc.transaction - 1n) * 7n).toBeLessThan(inSol.transaction);
     expect(await relayer.fees(pool.ref.program)).toBeUndefined();
   });
 });
@@ -164,17 +164,17 @@ describe('relaying', () => {
     expect(await send(theirs)).toBeGreaterThan(bare);
     expect(await send(own)).toBeGreaterThan(bare);
 
-    // 5,000 units at 7 lamports pay for the transaction, and not for a new account on top.
-    start(7n);
+    // 5,000 units at 8 lamports pay for the transaction, and not for a new account on top.
+    start(8n);
     await send(own, theirs);
     await expect(send(own)).rejects.toMatchObject({ code: 'fee_too_low' });
   });
 
   it.each([
-    ['a fee below its cost', () => start(1n), 'withdraw-usdc-fee-from-amount', 'fee_too_low'],
-    ['a deposit', () => undefined, 'deposit-sol', 'unsupported_transaction'],
-  ] as const)('refuses %s', async (_what, prepare, name, code) => {
-    prepare();
+    ['a fee below its cost', 1n, 'withdraw-usdc-fee-from-amount', 'fee_too_low'],
+    ['a deposit', 8n, 'deposit-sol', 'unsupported_transaction'],
+  ] as const)('refuses %s', async (_what, lamports, name, code) => {
+    start(lamports);
     await expect(relayer.relay({ payload: payloadOf(name), accounts: [] })).rejects.toMatchObject({
       code,
     });
