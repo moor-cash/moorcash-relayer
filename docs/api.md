@@ -218,11 +218,11 @@ Unknown fields are refused, at every level. The body is at most **32 KiB** (a re
 What the relayer does, in order: checks the shape; checks the chain and pool; checks `extData.relayer == 0`, that the
 transaction is not a deposit, that the stated fee meets its quote, and that every ciphertext matches its hash; returns
 the existing job if the exact same transaction is already in flight, or refuses one that spends a nullifier another
-in-flight job spends; then, one transaction at a time per chain, drops the request if it waited in the queue more than
-5 s (the wallet has moved on by then), checks the deadline against the latest block, reads the gas price and checks it
-against its limit, simulates the call with `eth_call` from its hot wallet at the fee per gas it will pay, estimates
-gas, checks the fee against the gas limit at the current gas price, checks its
-balance, and sends.
+in-flight job spends; then, up to five requests at a time per chain, checks the deadline against the latest block, reads
+the gas price (at most a second old) and checks it against its limit, simulates the call with `eth_call` from its hot
+wallet at the fee per gas it will pay, estimates gas, checks the fee against the gas limit at the current gas price and
+checks its balance, less what the transactions already on their way may cost; and sends, one transaction at a time per
+chain. A request that waited behind others for more than 5 s in all is dropped: the wallet has moved on by then.
 
 An address with code (a contract wallet, or an account delegated under EIP-7702, whose code starts with `0xef0100`) is
 paid native coin like any other. The coin reaches it with a plain call, so its code can succeed in the simulation and
@@ -304,10 +304,10 @@ transaction that is wrong in itself. The last column says what the code means fo
 | `ciphertext_mismatch`          | 400  | A ciphertext does not hash to its `ciphertextHashes` entry                 | Next relayer                                               |
 | `simulation_failed`            | 422  | `eth_call` reverts; see `reason`                                           | Next relayer; check the pool first if it may have landed   |
 | `conflict`                     | 409  | Another in-flight transaction here spends one of these nullifiers          | Next relayer                                               |
-| `rate_limited`                 | 429  | Too many requests from this client; `retry-after` header in seconds        | Next relayer                                               |
+| `rate_limited`                 | 429  | Too many requests from this client; `retry-after` header in seconds        | Next relayer; the last one again after a pause             |
 | `gas_price_too_high`           | 503  | Gas is above the relayer's limit                                           | Next relayer                                               |
 | `insufficient_relayer_balance` | 503  | The hot wallet cannot pay for gas                                          | Next relayer                                               |
-| `unavailable`                  | 503  | The relayer cannot reach its node, is full, or the request queued over 5 s | Next relayer                                               |
+| `unavailable`                  | 503  | The relayer cannot reach its node, is full, or the request queued over 5 s | Next relayer; the last one again after a pause             |
 | `paused`                       | 503  | The operator has paused relaying; fees, health and job status still answer | Next relayer                                               |
 | `not_found`                    | 404  | Unknown path or job                                                        |                                                            |
 | `method_not_allowed`           | 405  | Wrong method; `allow` header lists the right one                           |                                                            |
