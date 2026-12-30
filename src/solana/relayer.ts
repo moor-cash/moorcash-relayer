@@ -62,6 +62,8 @@ export interface SolanaRelayerOptions {
   priorityFee: bigint;
   log: Logger;
   now?: () => number;
+  /** The pause before asking a node again that refused while notes wait for their root. */
+  retryMs?: number;
 }
 
 /** What a transaction costs the user, in the units of the token it is paid in. */
@@ -99,6 +101,7 @@ const SIGNATURE_LAMPORTS = 5_000n;
 /** `advance` transactions a swap needs until its notes are under a root, one hash being about 190,000 units. */
 const ADVANCES = 6n;
 const HASHES_PER_ADVANCE = 6;
+const ADVANCE_TRIES = 5;
 const MAX_UNITS = 1_400_000;
 const LOADED_BYTES = 8 << 20;
 /** An envelope nobody used in this time is closed, and its rent comes back. */
@@ -267,7 +270,10 @@ export class SolanaRelayer {
     return { address: pool.envelope(this.address, nonce), writer: this.address, nonce };
   }
 
-  /** Hashes until every waiting note is under a root. Safe to call at any time; calls made meanwhile share one run. */
+  /**
+   * Hashes until every waiting note is under a root. Safe to call at any time; calls made meanwhile share one run. It
+   * never fails: what a node keeps it from doing is left to the next call.
+   */
   finish(): Promise<void> {
     return (this.advancing ??= this.advanceAll().finally(() => (this.advancing = undefined)));
   }
@@ -286,17 +292,20 @@ export class SolanaRelayer {
 
   private async advanceAll(): Promise<void> {
     const { pool, log } = this.options;
+    let failures = 0;
     // Enough for a full queue; a tree that does not move on is no reason to pay for ever.
     for (let sent = 0; sent < QUEUE_LENGTH; sent++) {
-      const tree = await this.tree();
-      if (tree.rootLeaves === tree.queued) return;
       try {
+        const tree = await this.tree();
+        if (tree.rootLeaves === tree.queued) return;
         await this.send([advance(pool, HASHES_PER_ADVANCE)]);
       } catch (error) {
         log.warn('advance failed', {
           error: error instanceof Error ? `${error.name}: ${error.message}` : 'unknown',
         });
-        return;
+        // Someone is waiting for this money, so not only when the next round comes.
+        if (++failures === ADVANCE_TRIES) return;
+        await new Promise((resolve) => setTimeout(resolve, this.options.retryMs ?? 1_000));
       }
     }
   }

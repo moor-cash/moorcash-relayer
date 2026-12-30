@@ -3,6 +3,7 @@ import type { Server } from 'node:http';
 
 import {
   PoolAccounts,
+  SolanaNodeError,
   SolanaRpcError,
   TOKEN_PROGRAM,
   fromBase58,
@@ -67,8 +68,12 @@ class FakeNode implements Partial<SolanaRpc> {
   balance = () => Promise.resolve(5_000_000_000n);
   /** Far below the real rents: the samples were proved with fees of 40,000 lamports and 5,000 units of USDC. */
   rent = (bytes: number) => Promise.resolve(BigInt(1_000 + bytes * 10));
+  /** How many more times it turns away whoever asks for the tree. */
+  treeRefusals = 0;
   account = (address: SolanaAddress) =>
-    Promise.resolve(address === pool.ref.tree ? this.tree() : this.found(address));
+    address === pool.ref.tree && this.treeRefusals-- > 0
+      ? Promise.reject(new SolanaNodeError('getAccountInfo: no node answers'))
+      : Promise.resolve(address === pool.ref.tree ? this.tree() : this.found(address));
   accounts = (addresses: readonly SolanaAddress[]) =>
     Promise.resolve(addresses.map((a) => this.found(a)));
   statuses = (signatures: readonly string[]) =>
@@ -126,6 +131,7 @@ function start(lamports = 9n, marginBps = 0n) {
     priorityFee: 0n,
     log: createLogger('error', () => undefined),
     now: () => clock,
+    retryMs: 5,
   });
 }
 
@@ -170,6 +176,21 @@ describe('relaying', () => {
     node.block = 1;
     await relayer.finish();
     expect(node.hashed).toBe(5n);
+  });
+
+  it('outlives a node that refuses right after a payment, and hashes once it answers', async () => {
+    node.queued = 5n;
+    node.treeRefusals = 2;
+    const job = await relayer.relay({ payload: payloadOf('withdraw-sol-fee-lane'), accounts: [] });
+    await landed(job.id);
+    await vi.waitFor(() => expect(node.hashed).toBe(5n));
+  });
+
+  it('gives up for now, without an error, when no node answers', async () => {
+    node.queued = 5n;
+    node.treeRefusals = 1_000;
+    await expect(relayer.finish()).resolves.toBeUndefined();
+    expect(node.hashed).toBe(0n);
   });
 
   it('makes its own token account when it has none, and the recipient’s for a higher fee', async () => {
