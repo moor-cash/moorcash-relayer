@@ -16,6 +16,7 @@ import { createLogger } from '../src/log';
 import { VECTOR, vectorLogs } from './vector';
 
 const logs = vectorLogs();
+const blocks = logs.map(({ blockNumber }) => Number(blockNumber));
 const entries = entriesOf(logs, VECTOR);
 const signer = privateKeyToAccount(generatePrivateKey());
 const LATEST = VECTOR.firstBlock + 2 * VECTOR.transactions;
@@ -94,8 +95,8 @@ describe('its keeper', () => {
       const out = leavesOut({ both: wanted.length === 2, from, to });
       return Promise.resolve(
         logs.filter((log, i) => {
-          const block = Number(log.blockNumber);
-          return wanted.includes(log.address) && block >= from && block <= to && !out(i);
+          const block = blocks[i]!;
+          return block >= from && block <= to && wanted.includes(log.address) && !out(i);
         }),
       );
     },
