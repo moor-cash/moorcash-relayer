@@ -351,6 +351,22 @@ describe('a payment that keeps failing on chain', () => {
   });
 });
 
+it('keeps ten thousand jobs at most, the newest ones, for an hour', () => {
+  const inside = relayer as unknown as {
+    jobs: Map<string, unknown>;
+    keep: (this: SolanaRelayer, payment: object) => void;
+  };
+  const keep = (id: string) =>
+    inside.keep.call(relayer, { digest: id, job: { id, status: 'landed', createdAt: clock } });
+  for (let i = 0; i < 10_500; i++) keep(String(i));
+  expect(inside.jobs.size).toBe(10_000);
+  expect(relayer.job('0')).toBeUndefined();
+  expect(relayer.job('10499')).toBeDefined();
+  clock += HOUR + 1;
+  keep('late');
+  expect(inside.jobs.size).toBe(1);
+});
+
 it('nothing about a payment is in the log but its job and how it went', async () => {
   await settled((await pay(sample(WITHDRAWAL))).id);
   node.outcome = 'fails';
