@@ -11,6 +11,7 @@ import { RateLimiter } from '../rate-limit';
 import { HTTP_STATUS, RelayError } from '../relayer';
 import { clientOf } from '../server';
 import type { SolanaFees } from './fees';
+import type { History } from './history';
 import type { DepositRequest, SolanaJob, SolanaRelayRequest, SolanaRelayer } from './relayer';
 
 export interface SolanaServerOptions {
@@ -20,6 +21,8 @@ export interface SolanaServerOptions {
   chainId: number;
   /** Tokens it takes its fee in now, besides SOL. */
   tokens: () => readonly SolanaAddress[];
+  /** What wallets read to find their notes. */
+  history: Pick<History, 'page'>;
   /** Transactions and deposits per client per minute. */
   relayRateLimit: number;
   readRateLimit: number;
@@ -59,10 +62,12 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
   const paused = () => isPaused(options.pauseFile ?? null);
   let isProxyKnown = options.trustProxyHops > 0;
 
-  async function route(req: IncomingMessage, path: string, client: string): Promise<unknown> {
+  async function route(req: IncomingMessage, client: string): Promise<unknown> {
+    const { path, query } = targetOf(req);
     if (req.method === 'GET') {
       if (path === PREFIX) return terms();
       if (path === '/health') return health();
+      if (path === `${PREFIX}/history`) return options.history.page(leafOf(query.get('from')));
       const job = JOB.exec(path);
       const found = job && relayer.job(job[1]!);
       if (found) return shown(found);
@@ -123,7 +128,7 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
         retryAfter: seconds,
       });
     }
-    return await route(req, pathOf(req), client);
+    return await route(req, client);
   }
 
   const server = createServer((req, res) => {
@@ -171,17 +176,25 @@ function answer(res: ServerResponse, body: unknown) {
   );
 }
 
-/** The path that was asked for. A request line can hold anything, also what is no address at all. */
-function pathOf(req: IncomingMessage): string {
-  let path: string;
+/** What was asked for. A request line can hold anything, also what is no address at all. */
+function targetOf(req: IncomingMessage): { path: string; query: URLSearchParams } {
+  let target: URL;
   try {
-    path = new URL(req.url ?? '/', 'http://relayer').pathname;
+    target = new URL(req.url ?? '/', 'http://relayer');
   } catch {
     throw new RelayError('bad_request', 'the request line names no path');
   }
+  const { pathname: path, searchParams: query } = target;
   // Longer than any path here, and a long one is dear to clean up.
   if (path.length > MAX_PATH) throw new RelayError('not_found', 'not found');
-  return path.replace(/\/+$/, '');
+  return { path: path.replace(/\/+$/, ''), query };
+}
+
+/** A note's place in the tree, which has 2^32 of them. */
+function leafOf(text: string | null): number {
+  if (text === null) return 0;
+  if (!/^\d{1,10}$/.test(text)) throw new RelayError('bad_request', 'from is a number');
+  return Number(text);
 }
 
 async function json(req: IncomingMessage): Promise<Record<string, unknown>> {

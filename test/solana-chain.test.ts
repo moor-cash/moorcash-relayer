@@ -1,3 +1,8 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { solanaChain } from '@moor/shielded';
 import {
   KIND,
   SYSTEM_PROGRAM,
@@ -6,6 +11,7 @@ import {
   createTokenAccount,
   decodePayload,
   keyBytes,
+  solanaSource,
   swapAccounts,
   toBase58,
   tokenAccountOf,
@@ -19,6 +25,7 @@ import { bytesToHex, concatBytes, zeroAddress } from 'viem';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createLogger } from '../src/log';
+import type { History } from '../src/solana/history';
 import { SolanaRelayer } from '../src/solana/relayer';
 import type { SolanaFees } from '../src/solana/fees';
 import type { SolanaRelayRequest, SolanaRelayerOptions } from '../src/solana/relayer';
@@ -558,6 +565,55 @@ describe.skipIf(!hasLocalChain)(
       }
       await service.stop();
       expect(await balance(address)).toBe(had);
+    });
+
+    it('hands a wallet the pool’s history, which is right, and has it at once after a restart', async () => {
+      const folder = mkdtempSync(join(tmpdir(), 'moor-relayer-test-'));
+      const start = () =>
+        startRelayer({
+          SOLANA_RPC_URL: chain.url,
+          MOOR_SOLANA_PROGRAM: toBase58(chain.pool.ref.program),
+          MOOR_SOLANA_POOL: toBase58(chain.pool.ref.pool),
+          SOLANA_KEY_FILE: chain.relayerKeyFile,
+          SOLANA_HISTORY_FILE: join(folder, 'history.jsonl'),
+        });
+      const { queued } = await chain.tree();
+      const told = async (url: string) => {
+        const answer = await fetch(`${url}/v1/solana/history?from=0`);
+        return (await answer.json()) as ReturnType<History['page']>;
+      };
+      const inFull = (url: string) =>
+        vi.waitFor(
+          async () => {
+            const page = await told(url);
+            expect(page.records.at(-1)!.leaf).toBeGreaterThanOrEqual(Number(queued) - 10);
+            return page;
+          },
+          { timeout: 20_000, interval: 100 },
+        );
+      const service = await start();
+      const page = await inFull(service.url);
+      await service.stop();
+
+      const transaction = vi.fn((signature: string) => chain.rpc.transaction(signature));
+      const wallet = solanaSource({ ...chain.rpc, transaction }, chain.pool, {
+        ...{ chain: solanaChain(104), domain: chain.state.domain },
+        kept: () =>
+          Promise.resolve(
+            page.records.map((r) => ({
+              ...r,
+              data: Uint8Array.from(Buffer.from(r.data, 'base64')),
+            })),
+          ),
+      });
+      expect((await wallet.refresh()).queued).toBe(queued);
+      expect(wallet.transactions()).toHaveLength(page.records.length);
+      expect(transaction).not.toHaveBeenCalled();
+
+      const again = await start();
+      expect(await inFull(again.url)).toEqual(page);
+      await again.stop();
+      rmSync(folder, { recursive: true, force: true });
     });
   },
 );

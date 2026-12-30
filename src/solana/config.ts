@@ -29,6 +29,7 @@ export interface SolanaConfig {
   trustProxyHops: number;
   logLevel: Level;
   pauseFile: string | null;
+  historyFile: string | null;
 }
 
 type Env = Record<string, string | undefined>;
@@ -45,6 +46,7 @@ const READS_PER_MINUTE = '240';
  *   SOLANA_TOKEN_PRICES=mint=lamports:units,... optional: tokens it takes its fee in, and what so many units are worth
  *   SOLANA_TOKEN_PRICES_FILE=/data/prices       optional: the same, read again every minute
  *   SOLANA_TOKEN_PRICES_MAX_AGE=86400           seconds after which a file nobody has touched no longer counts
+ *   SOLANA_HISTORY_FILE=/data/history.jsonl     optional: what it has read of the pool, for the next start
  *   SOLANA_MARGIN_BPS=2000, SOLANA_PRIORITY_FEE=14000, SOLANA_MIN_BALANCE=20000000
  *
  * and, as for the relayer of the other chains, RELAYER_HOST, RELAYER_PORT, RELAYER_RATE_LIMIT,
@@ -92,6 +94,7 @@ export function loadSolanaConfig(env: Env = process.env): SolanaConfig {
     trustProxyHops: count('RELAYER_TRUST_PROXY_HOPS', 'TRUST_PROXY_HOPS', '0', 0, 8),
     logLevel: logLevel(env),
     pauseFile: env.RELAYER_PAUSE_FILE?.trim() || null,
+    historyFile: env.SOLANA_HISTORY_FILE?.trim() || null,
   };
 }
 

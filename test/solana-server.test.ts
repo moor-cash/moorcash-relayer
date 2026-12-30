@@ -13,6 +13,7 @@ import type { Hex } from 'viem';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createLogger } from '../src/log';
+import type { History } from '../src/solana/history';
 import { SolanaRelayer } from '../src/solana/relayer';
 import { createSolanaServer } from '../src/solana/server';
 import type { SolanaServerOptions } from '../src/solana/server';
@@ -32,6 +33,7 @@ import {
 
 /** The web interface of the Solana relayer: whatever strangers send it, who they are, and what it tells and logs. */
 
+type Page = ReturnType<History['page']>;
 const PLENTY = 1_000_000;
 const PLENTY_OF_LAMPORTS = 10_000_000n;
 const WITHDRAWAL = 'withdraw-sol-fee-lane';
@@ -41,6 +43,8 @@ let logged: string[];
 let relayer: SolanaRelayer;
 let server: Server;
 let url: string;
+
+const noHistory = () => ({ page: (_from: number) => ({ records: [], next: null }) as Page });
 
 async function listen(options: Partial<SolanaServerOptions> = {}) {
   const log = createLogger('debug', (line) => logged.push(line));
@@ -62,6 +66,7 @@ async function listen(options: Partial<SolanaServerOptions> = {}) {
     pool: samplePool().ref.pool,
     chainId: samples.chainId,
     tokens: () => [USDC],
+    history: noHistory(),
     relayRateLimit: PLENTY,
     readRateLimit: PLENTY,
     trustProxyHops: 0,
@@ -102,6 +107,34 @@ const settled = (id: string) =>
     expect(job.status).not.toBe('sending');
     return job;
   });
+
+describe('the history of the pool', () => {
+  const page = {
+    records: [{ leaf: 5, slot: 9, signature: 's', time: null, data: 'AA==' }],
+    next: 10,
+  };
+
+  it('is told from the note that is asked for', async () => {
+    const history = noHistory();
+    const asked = vi.spyOn(history, 'page').mockReturnValue(page);
+    await listen({ history });
+    const answer = await read('/v1/solana/history?from=5');
+    expect(answer.status).toBe(200);
+    expect(await answer.json()).toEqual(page);
+    await read('/v1/solana/history');
+    expect(asked.mock.calls).toEqual([[5], [0]]);
+  });
+
+  it.each(['-1', '1.5', '1e3', '', 'x', '99999999999999999999'])(
+    'is not looked for from %j',
+    async (from) => {
+      await listen();
+      const answer = await read(`/v1/solana/history?from=${from}`);
+      expect(answer.status).toBe(400);
+      expect(await codeOf(answer)).toBe('bad_request');
+    },
+  );
+});
 
 describe('what is sent to it', () => {
   it('may be JSON nested thousands deep', async () => {

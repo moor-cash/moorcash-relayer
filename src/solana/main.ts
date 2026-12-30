@@ -1,12 +1,14 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { PoolAccounts, loadPool, solanaRpc, toBase58 } from '@moor/shielded/solana';
+import { solanaChain } from '@moor/shielded';
+import { PoolAccounts, loadPool, solanaRpc, solanaSource, toBase58 } from '@moor/shielded/solana';
 
 import { ConfigError } from '../config';
 import { createLogger } from '../log';
 import type { Logger } from '../log';
 import { loadSolanaConfig } from './config';
 import type { SolanaConfig } from './config';
+import { History } from './history';
 import { Prices } from './prices';
 import { proofCheck } from './proof';
 import { nameOf } from './refusal';
@@ -17,6 +19,7 @@ const TICK_EVERY_MS = 5_000;
 /** The same while a deposit is on its way, so whoever made it does not wait. */
 const LOOK_EVERY_MS = 1_000;
 const PRICES_EVERY_MS = 60_000;
+const HISTORY_EVERY_MS = 10_000;
 
 async function main(): Promise<void> {
   let config: SolanaConfig;
@@ -40,9 +43,10 @@ async function main(): Promise<void> {
       process.exit(1);
     },
   );
+  const pool = new PoolAccounts(ref);
   const relayer = new SolanaRelayer({
     rpc,
-    pool: new PoolAccounts(ref),
+    pool,
     secret: config.secret,
     price: (mint) => Promise.resolve(prices.of(mint)),
     marginBps: config.marginBps,
@@ -53,8 +57,17 @@ async function main(): Promise<void> {
   });
   // Envelopes from before a restart are found now rather than by the first person who needs one.
   await relayer.closeOld();
+  const history = new History({
+    open: (options) => {
+      const { chainId, domain } = state;
+      return solanaSource(rpc, pool, { chain: solanaChain(chainId), domain, ...options });
+    },
+    file: config.historyFile,
+    log,
+  });
   const server = createSolanaServer({
     relayer,
+    history,
     pool: ref.pool,
     chainId: Number(state.chainId),
     tokens: () => prices.mints,
@@ -66,6 +79,7 @@ async function main(): Promise<void> {
   });
   setInterval(() => prices.refresh(), PRICES_EVERY_MS).unref();
   void lookAfter(relayer);
+  void follow(history, log);
   server.listen(config.port, config.host, () => {
     const address = server.address();
     log.info('listening', {
@@ -94,6 +108,19 @@ async function lookAfter(relayer: SolanaRelayer): Promise<never> {
       relayer.tick();
     }
     await sleep(LOOK_EVERY_MS, undefined, { ref: false });
+  }
+}
+
+/** Reads the pool as a wallet does, and again whenever it has something new. */
+async function follow(history: History, log: Logger): Promise<never> {
+  for (let failed = 0; ;) {
+    await history.refresh().then(
+      () => (failed = 0),
+      (error: unknown) => {
+        if (++failed === 1) log.warn('the history cannot be read', { error: nameOf(error) });
+      },
+    );
+    await sleep(HISTORY_EVERY_MS, undefined, { ref: false });
   }
 }
 

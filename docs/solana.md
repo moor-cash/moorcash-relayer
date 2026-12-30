@@ -124,6 +124,28 @@ most. `unavailable`,
 `rate_limited`, `insufficient_relayer_balance` and `paused` say nothing about the deposit itself: the wallet can write
 the envelope on its own.
 
+## GET /v1/solana/history?from=0
+
+What a wallet reads to find its notes, ready made: a node gives it one transaction at a time.
+
+```json
+{
+  "records": [
+    { "leaf": 0, "slot": 312345678, "signature": "5KtP...", "time": 1700000000, "data": "AQID..." }
+  ],
+  "next": 1250
+}
+```
+
+The records are the pool's own, oldest first, from the transaction whose first note has the place `from` in the tree or
+from the next one after it; `data` is one record in base64. A page has 250 of them at most, and `next` is the `from` of
+the next page or `null`. The newest are up to ten seconds old, and after a start without `SOLANA_HISTORY_FILE` the list
+is empty until all of it has been read once.
+
+It is the same for everybody. A wallet should ask from a round number, so its question does not say how far it had read,
+and it must not take the answer on trust: the records have to lead to the running hash in the pool's tree
+(`solanaSource` of `@moor/shielded` does this, and asks a node for what is missing or wrong).
+
 ## GET /health
 
 ```json
@@ -205,6 +227,7 @@ A wrong setting ends the start with exit code 2 and one line that says which.
 | `SOLANA_TOKEN_PRICES`         |                      | Tokens it takes as a fee, as `mint=lamports:units,...`: what so many units are worth in lamports |
 | `SOLANA_TOKEN_PRICES_FILE`    |                      | A file with the same, one per line or comma separated, read every minute. It wins over the above |
 | `SOLANA_TOKEN_PRICES_MAX_AGE` | `86400`              | Seconds after which a file that nobody has written to no longer counts                           |
+| `SOLANA_HISTORY_FILE`         |                      | Where to keep what it has read of the pool, so a restart does not read it from the node again    |
 | `RELAYER_HOST` / `_PORT`      | `127.0.0.1` / `8790` | Listen address                                                                                   |
 | `RELAYER_RATE_LIMIT`          | `30`                 | Payments and deposits per client per minute                                                      |
 | `RELAYER_READ_RATE_LIMIT`     | `240`                | Other requests per client per minute                                                             |
@@ -222,11 +245,12 @@ two reads takes that token out until the file is back in range or the relayer is
 
 **What to watch.** `/health` for `degraded`, and these warnings in the log:
 
-| Line                                                    | What to do                                                                      |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| `it is short of SOL and takes nothing on`               | Send it SOL                                                                     |
-| `a proxy is in front: ...`                              | Set `RELAYER_TRUST_PROXY_HOPS`                                                  |
-| `the tree does not move`                                | Its node is behind or wrong. It tries again by itself, more slowly each time    |
-| `relay failed`, many in a row                           | Somebody may be making payments fail on purpose, or the priority fee is too low |
-| `a price moved too far at once; ...`                    | Look at the file. Start the relayer again if the price is right                 |
-| `node trouble`, `advance failed`, `rents unread`, often | Add another node to `SOLANA_RPC_URL`                                            |
+| Line                                                    | What to do                                                                                   |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `it is short of SOL and takes nothing on`               | Send it SOL                                                                                  |
+| `a proxy is in front: ...`                              | Set `RELAYER_TRUST_PROXY_HOPS`                                                               |
+| `the history cannot be read`, `... cannot be saved`     | Look at its node, or at the folder of `SOLANA_HISTORY_FILE`. Wallets read the node meanwhile |
+| `the tree does not move`                                | Its node is behind or wrong. It tries again by itself, more slowly each time                 |
+| `relay failed`, many in a row                           | Somebody may be making payments fail on purpose, or the priority fee is too low              |
+| `a price moved too far at once; ...`                    | Look at the file. Start the relayer again if the price is right                              |
+| `node trouble`, `advance failed`, `rents unread`, often | Add another node to `SOLANA_RPC_URL`                                                         |

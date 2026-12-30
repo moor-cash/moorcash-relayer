@@ -48,6 +48,7 @@ describe('the settings', () => {
       trustProxyHops: 0,
       logLevel: 'info',
       pauseFile: null,
+      historyFile: null,
       pricesFile: null,
     });
     for (const name of Object.keys(settings)) {
@@ -85,8 +86,12 @@ describe('the settings', () => {
         PORT: '1',
         RELAYER_LOG_LEVEL: 'warn',
         RELAYER_PAUSE_FILE: '/data/pause',
+        SOLANA_HISTORY_FILE: ' /data/history.jsonl ',
       }),
-    ).toMatchObject({ ...wanted, logLevel: 'warn', pauseFile: '/data/pause' });
+    ).toMatchObject({
+      ...{ ...wanted, logLevel: 'warn', pauseFile: '/data/pause' },
+      historyFile: '/data/history.jsonl',
+    });
   });
 
   it.each([
