@@ -10,7 +10,7 @@ import type { Hex } from 'viem';
  *
  * It is cut into groups of 1,024 leaves of the pool's tree. A group is
  *
- *   first block 8 || last block 8 || leading leaves 1 || rows 2 || the rows
+ *   first block 8 || last block 8 || leading leaves 1 || rows 2 || contents 32 || the rows
  *
  * with numbers little-endian. The leading leaves belong to a transaction of the group before. The blocks are those of the
  * first row, or of that transaction where there is one, and of the last row. A row is a byte for its kind, plus 0x80
@@ -24,6 +24,13 @@ import type { Hex } from 'viem';
  *
  * Rows are in the order of the log, a transaction at its first output, and lie in the group that is not yet full there. A
  * group takes 4,096 payouts and leaves out any after those.
+ *
+ * The contents answer for everything the group's transactions put into the pool, so that a wallet can take them from any
+ * node: 32 zero bytes to begin with, and after each transaction the SHA-256 of
+ *
+ *   the contents before || its three nullifiers || for each output: commitment || length of the ciphertext || ciphertext
+ *
+ * where a sixth output has its value and its asset after the commitment, and each number is 32 bytes as in the log.
  *
  * The salt is the first 8 bytes, little-endian, of a transaction's first nullifier. The marks are the last 112 bytes of
  * its fifth ciphertext:
@@ -53,10 +60,15 @@ const CHECKSUM = new TextEncoder().encode('MOOR_v1_MarkSum_');
 
 export interface Transaction {
   block: bigint;
-  /** The first of its three. */
-  nullifier: Hex;
+  nullifiers: Hex[];
   firstLeaf: number;
-  ciphertexts: Buffer[];
+  outputs: Output[];
+}
+export interface Output {
+  commitment: bigint;
+  /** Of a sixth output, which the log tells the value and the asset of. */
+  known?: [value: bigint, assetId: bigint];
+  ciphertext: Buffer;
 }
 export interface Payout {
   block: bigint;
@@ -64,14 +76,19 @@ export interface Payout {
 }
 export type Entry = Transaction | Payout;
 
-function rowOf({ nullifier, ciphertexts }: Transaction): Buffer {
-  const outputs = ciphertexts
+const wordOf = (n: bigint | number | Hex) =>
+  Buffer.from((typeof n === 'string' ? n.slice(2) : n.toString(16)).padStart(64, '0'), 'hex');
+
+function rowOf({ nullifiers, outputs: all }: Transaction): Buffer {
+  const outputs = all
     .slice(0, 5)
-    .map((c) => (c.length === CIPHERTEXT_BYTES ? c : Buffer.alloc(CIPHERTEXT_BYTES)));
-  const sixth = ciphertexts.length > 5 ? SIXTH_OUTPUT : 0;
+    .map(({ ciphertext: c }) =>
+      c.length === CIPHERTEXT_BYTES ? c : Buffer.alloc(CIPHERTEXT_BYTES),
+    );
+  const sixth = all.length > 5 ? SIXTH_OUTPUT : 0;
   const key = (i: number) => outputs[i]!.subarray(0, KEY_BYTES);
   const last = outputs[4]!;
-  const spent = Buffer.from(nullifier.slice(2).padStart(64, '0'), 'hex').reverse();
+  const spent = wordOf(nullifiers[0]!).reverse();
   const checksum = blake2b(Buffer.concat([spent, key(0), last.subarray(OWN_AT)]), {
     dkLen: 8,
     personalization: CHECKSUM,
@@ -99,6 +116,7 @@ interface Open {
   leading: number;
   leaves: number;
   payouts: number;
+  contents: string;
   rows: string[];
 }
 
@@ -123,7 +141,8 @@ const sha256 = (parts: readonly Buffer[]) => {
 };
 const fromHex = (text: string) => Buffer.from(text, 'hex');
 const emptyGroup = (leaves = 0, block = '0'): Open => ({
-  ...{ first: block, last: block, leading: leaves, leaves, payouts: 0, rows: [] },
+  ...{ first: block, last: block, leading: leaves, leaves, payouts: 0 },
+  ...{ contents: '00'.repeat(32), rows: [] },
 });
 
 export class ShortList {
@@ -167,7 +186,15 @@ export class ShortList {
     if (entry.firstLeaf !== this.leaves)
       throw new Error(`leaf ${this.leaves} is missing, the log goes on at ${entry.firstLeaf}`);
     this.#put(rowOf(entry), entry);
-    open.leaves += entry.ciphertexts.length;
+    open.contents = sha256([
+      fromHex(open.contents),
+      ...entry.nullifiers.map(wordOf),
+      ...entry.outputs.flatMap(({ commitment, known = [], ciphertext }) => [
+        ...[commitment, ...known, ciphertext.length].map(wordOf),
+        ciphertext,
+      ]),
+    ]).toString('hex');
+    open.leaves += entry.outputs.length;
     if (open.leaves < GROUP_LEAVES) return;
     const over = open.leaves - GROUP_LEAVES;
     this.#kept.groups.push(groupOf(open).toString('hex'));
@@ -197,11 +224,11 @@ export class ShortList {
   }
 }
 
-function groupOf({ first, last, leading, rows }: Open): Buffer {
+function groupOf({ first, last, leading, contents, rows }: Open): Buffer {
   const header = Buffer.alloc(19);
   header.writeBigUInt64LE(BigInt(first), 0);
   header.writeBigUInt64LE(BigInt(last), 8);
   header.writeUInt8(leading, 16);
   header.writeUInt16LE(rows.length, 17);
-  return Buffer.concat([header, ...rows.map(fromHex)]);
+  return Buffer.concat([header, fromHex(contents), ...rows.map(fromHex)]);
 }

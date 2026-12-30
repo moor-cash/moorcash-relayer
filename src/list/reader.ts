@@ -30,7 +30,7 @@ export function entriesOf(logs: readonly PoolLog[], { pool, forwarder }: Source)
   let nullifiers: Hex[] = [];
   let open: Transaction | undefined;
   const close = () => {
-    if (open && open.ciphertexts.length < 5) throw new Error('a transaction lacks outputs');
+    if (open && open.outputs.length < 5) throw new Error('a transaction lacks outputs');
     open = undefined;
   };
   for (const log of parseEventLogs({ abi: EVENTS, logs: logs as unknown as Log[] })) {
@@ -45,15 +45,20 @@ export function entriesOf(logs: readonly PoolLog[], { pool, forwarder }: Source)
       close();
       nullifiers.push(numberToHex(log.args.nullifier, { size: 32 }));
     } else if (log.eventName === 'NoteCommitted' || log.eventName === 'SurplusNoteCommitted') {
-      const ciphertext = Buffer.from(log.args.ciphertext.slice(2), 'hex');
       if (open === undefined) {
         if (nullifiers.length !== 3) throw new Error('a transaction lacks nullifiers');
         const firstLeaf = Number(log.args.leafIndex);
-        open = { block, nullifier: nullifiers[0]!, firstLeaf, ciphertexts: [] };
+        open = { block, nullifiers, firstLeaf, outputs: [] };
         entries.push(open);
         nullifiers = [];
       }
-      open.ciphertexts.push(ciphertext);
+      const { commitment } = log.args;
+      const ciphertext = Buffer.from(log.args.ciphertext.slice(2), 'hex');
+      open.outputs.push(
+        log.eventName === 'NoteCommitted'
+          ? { commitment, ciphertext }
+          : { commitment, known: [log.args.value, log.args.assetId], ciphertext },
+      );
     }
   }
   close();

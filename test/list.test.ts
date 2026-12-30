@@ -57,7 +57,7 @@ describe('the short list', () => {
     const list = new ShortList();
     list.add(entries.slice(0, 20));
     const before = list.kept();
-    const cut = entries.findIndex((e, i) => i > 40 && 'nullifier' in e);
+    const cut = entries.findIndex((e, i) => i > 40 && 'nullifiers' in e);
     expect(() => list.add([...entries.slice(20, cut), ...entries.slice(cut + 1)])).toThrow(
       'missing',
     );

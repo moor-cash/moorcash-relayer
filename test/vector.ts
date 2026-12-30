@@ -21,7 +21,7 @@ export const VECTOR = {
   firstBlock: 1_000,
   transactions: 3_500,
   groups: 17,
-  digest: '0x4358516c84eb90860c781552a340ed2508924c98a4e2b42ffaa6fe22b334eaee',
+  digest: '0xcf1aab11d965ea76c594e1995f9bc1732f0f5b0ba3fe75fcbbdae1c65718c4bf',
 } as const;
 
 export interface VectorLog {
