@@ -380,6 +380,7 @@ transaction that is wrong in itself. The last column says what the code means fo
 
 - Body: 32 KiB. Proof: 512 bytes. Each ciphertext: 1 to 1,024 bytes.
 - Rate limit per client per minute: relay requests (default 30) and everything else (default 120), configurable.
+  An IPv6 client is its whole /64, so one connection has one allowance.
 - Headers must arrive within 10 s and the whole request within 60 s. A body that passes 32 KiB is answered with 413
   at once and the connection closed; the rest is not read.
 

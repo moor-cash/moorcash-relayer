@@ -182,6 +182,33 @@ describe('RateLimiter', () => {
     expect(limiter.take('a')).toBe(0);
     expect(limiter.size).toBe(1);
   });
+
+  it('gives one IPv6 network one allowance, however its addresses are written', () => {
+    const limiter = new RateLimiter(3);
+    const network = ['2001:db8:1:2::1', '2001:DB8:1:2:0:0:0:2', '2001:0db8:0001:0002::3'];
+    expect(network.map((client) => limiter.take(client))).toEqual([0, 0, 0]);
+    expect(limiter.take('2001:db8:1:2:ffff::4')).toBeGreaterThan(0);
+    expect(limiter.take('2001:db8:1:3::1')).toBe(0);
+    expect(limiter.size).toBe(2);
+  });
+
+  it('tells IPv4 clients apart also where they are written as IPv6', () => {
+    const limiter = new RateLimiter(1);
+    expect(limiter.take('::ffff:198.51.100.7')).toBe(0);
+    expect(limiter.take('::ffff:198.51.100.8')).toBe(0);
+    expect(limiter.take('198.51.100.7')).toBeGreaterThan(0);
+    expect(limiter.take('fe80::1%eth0')).toBe(0);
+    expect(limiter.take('fe80::2%eth1')).toBeGreaterThan(0);
+  });
+
+  it('still takes a client it has not seen when a flood has filled its table', () => {
+    const limiter = new RateLimiter(30);
+    for (let i = 0; i < 100_000; i++) limiter.take(`10.${i >> 16}.${(i >> 8) & 255}.${i & 255}`);
+    expect(limiter.take('198.51.100.7')).toBe(0);
+    // Those beyond share counters, so the table stays bounded.
+    for (let i = 0; i < 20_000; i++) limiter.take(`11.${i >> 16}.${(i >> 8) & 255}.${i & 255}`);
+    expect(limiter.size).toBeLessThan(105_000);
+  });
 });
 
 describe('the fee a relayer opens at', () => {
