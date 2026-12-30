@@ -79,7 +79,8 @@ async function main(): Promise<void> {
   const lists = new Map<number, ListKeeper>();
   for (const [chainId, { list }] of config.chains) {
     if (!list) continue;
-    const client = createPublicClient({ transport: rpcs.get(chainId)!.transport() });
+    const rpc = list.nodes ? new RpcPool(list.nodes) : rpcs.get(chainId)!;
+    const client = createPublicClient({ transport: rpc.transport() });
     const file = config.pauseFile && join(dirname(config.pauseFile), `list-${chainId}.json`);
     lists.set(chainId, new ListKeeper({ ...list, chainId, client, signer, file, log }));
   }

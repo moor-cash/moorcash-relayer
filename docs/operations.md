@@ -175,7 +175,9 @@ Fill in `.env`:
 - `RELAYER_4663_LIST`, optionally: `off` when your relayer should not make the pool's short list
   ([docs/api.md](api.md#get-v1listchainid)). It asks the endpoint about 140 times when it first reads the pool and three
   times a minute after that. What it has is in `/var/lib/moor-relayer/list-4663.json`; remove that file and restart to
-  have it read the pool from the start.
+  have it read the pool from the start. The same goes for `RELAYER_1_LIST`, `RELAYER_8453_LIST` and `RELAYER_56_LIST`;
+  the RPC endpoints of those chains often do not search old logs, so the list is read from two public nodes that do
+  (`src/list/pools.ts`), or from your own endpoints when you name the pool's payout contract and blocks yourself.
 - `AGENT_PUBLIC_URL=https://relay.<your domain>` and `AGENT_RELAYER_ADDRESS` from step 2.
 - `AGENT_ALERT_WEBHOOK`, optionally: a URL that accepts a JSON POST of `{level, event, detail, at}` (a chat webhook,
   a phone notification service).

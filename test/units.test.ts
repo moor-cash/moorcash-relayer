@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import { SimulationError, simulationFailure } from '../src/chain';
 import { ConfigError, loadConfig } from '../src/config';
+import { LISTED_POOLS } from '../src/list/pools';
 import { createLogger } from '../src/log';
 import { openingFees } from '../src/opening';
 import { RateLimiter } from '../src/rate-limit';
@@ -35,6 +36,25 @@ describe('loadConfig', () => {
       '0x00000000000000000000000000000000000000bb',
     );
     expect(() => loadConfig({ ...baseEnv(), RELAYER_31337_ROUTER: 'nope' })).toThrow(/ROUTER/);
+  });
+
+  it('builds the lists of the pools on the other chains from nodes that search old logs', () => {
+    for (const [chainId, known] of LISTED_POOLS) {
+      const env = Object.fromEntries(
+        Object.entries(baseEnv()).map(([name, value]) => [
+          name.replace('31337', String(chainId)),
+          value,
+        ]),
+      );
+      const { chains } = loadConfig({
+        ...env,
+        RELAYER_CHAINS: String(chainId),
+        [`RELAYER_${chainId}_POOLS`]: known.pool.toLowerCase(),
+      });
+      expect(chains.get(chainId)!.list).toEqual(known);
+      for (const node of known.nodes ?? []) expect(new URL(node).protocol).toBe('https:');
+    }
+    expect([...LISTED_POOLS.keys()].sort((a, b) => a - b)).toEqual([1, 56, 4_663, 8_453]);
   });
 
   it('knows whose short list to build, and is told otherwise by one line', () => {

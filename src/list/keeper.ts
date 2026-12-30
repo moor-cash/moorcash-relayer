@@ -16,6 +16,8 @@ export interface ListKeeperOptions {
   firstBlock: number;
   /** Newer blocks than this many are left for later, since they can still change. */
   behind: number;
+  /** The most blocks to ask for at once (default 100,000). */
+  mostBlocks?: number;
   client: PublicClient;
   signer: { signMessage(args: { message: string }): Promise<Hex> };
   /** Where the list is written down. Null: it is read from the chain again after each start. */
@@ -35,6 +37,8 @@ const POLL_MS = 60_000;
 /** Most blocks asked for at once, and the least before a node that fails is taken at its word. */
 const MOST_BLOCKS = 100_000;
 const LEAST_BLOCKS = 1_000;
+/** After so many blocks without a payment it is written down how far the reading is. */
+const SAVE_BLOCKS = 20_000;
 
 /** Follows a pool, keeps its short list (format.ts) and signs for it. */
 export class ListKeeper {
@@ -42,14 +46,22 @@ export class ListKeeper {
   /** The last log that is in it. */
   private last: Place | null = null;
   private next: number;
-  private span = MOST_BLOCKS;
+  /** The same as the file has it. */
+  private saved: number;
+  private span: number;
   private timer: NodeJS.Timeout | undefined;
   private stopped = false;
   private said = '';
 
   constructor(private readonly options: ListKeeperOptions) {
     this.next = options.firstBlock;
+    this.span = this.most;
     this.load();
+    this.saved = this.next;
+  }
+
+  private get most(): number {
+    return this.options.mostBlocks ?? MOST_BLOCKS;
   }
 
   start(): void {
@@ -105,15 +117,16 @@ export class ListKeeper {
         this.span = Math.floor(this.span / 2);
         continue;
       }
-      this.take(logs.filter((log) => this.isNew(log)));
+      const isLonger = this.take(logs.filter((log) => this.isNew(log)));
       this.next = to + 1;
-      this.span = Math.min(MOST_BLOCKS, 2 * this.span);
+      if (isLonger || this.next - this.saved >= SAVE_BLOCKS) this.save();
+      this.span = Math.min(this.most, 2 * this.span);
     }
   }
 
-  private take(logs: PoolLog[]) {
+  private take(logs: PoolLog[]): boolean {
     const last = logs.at(-1);
-    if (last === undefined) return;
+    if (last === undefined) return false;
     try {
       this.list.add(entriesOf(logs, this.options));
     } catch (error) {
@@ -122,7 +135,7 @@ export class ListKeeper {
       throw error;
     }
     this.last = { block: Number(last.blockNumber), log: Number(last.logIndex) };
-    this.save();
+    return true;
   }
 
   private isNew({ blockNumber, logIndex }: PoolLog): boolean {
@@ -140,13 +153,14 @@ export class ListKeeper {
       const kept = JSON.parse(readFileSync(file, 'utf8')) as {
         version: number;
         pool: string;
-        last: Place;
+        last: Place | null;
+        next?: number;
         list: KeptList;
       };
       if (kept.version !== VERSION || kept.pool !== pool) return;
       this.list = ShortList.from(kept.list);
       this.last = kept.last;
-      this.next = kept.last.block;
+      this.next = kept.next ?? kept.last?.block ?? this.next;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
         log.warn('list_unreadable', { chain: chainId });
@@ -156,8 +170,10 @@ export class ListKeeper {
   private save() {
     const { file, pool } = this.options;
     if (file === null) return;
-    const kept = { version: VERSION, pool, last: this.last, list: this.list.kept() };
+    const { last, next, list } = this;
+    const kept = { version: VERSION, pool, last, next, list: list.kept() };
     writeFileSync(`${file}.new`, JSON.stringify(kept), { mode: 0o600 });
     renameSync(`${file}.new`, file);
+    this.saved = next;
   }
 }

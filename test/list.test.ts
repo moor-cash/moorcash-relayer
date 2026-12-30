@@ -150,6 +150,35 @@ describe('its keeper', () => {
     expect((await again.statement(17))?.digest).toBe(VECTOR.digest);
   });
 
+  it('asks for no more blocks at once than the nodes take', async () => {
+    const widest: number[] = [];
+    leavesOut = ({ from, to }) => {
+      widest.push(to - from + 1);
+      return () => false;
+    };
+    const own = keeper({ mostBlocks: 500 });
+    await own.read();
+    expect(Math.max(...widest)).toBe(500);
+    expect((await own.statement(17))?.digest).toBe(VECTOR.digest);
+  });
+
+  it('does not read the blocks of a quiet year again after a restart', async () => {
+    const quiet = { firstBlock: LATEST + 1 };
+    latest = LATEST + 400_000;
+    await keeper(quiet).read();
+    questions = 0;
+    await keeper(quiet).read();
+    expect(questions).toBeLessThan(30);
+
+    rmSync(file);
+    await keeper().read();
+    questions = 0;
+    const again = keeper();
+    await again.read();
+    expect(questions).toBeLessThan(30);
+    expect((await again.statement(17))?.digest).toBe(VECTOR.digest);
+  });
+
   it('starts over when its file is of another pool, or cannot be read', async () => {
     await keeper().read();
     const other = keeper({ pool: getAddress(VECTOR.forwarder) });
