@@ -1,8 +1,8 @@
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 
-import { SolanaRpcError, fromBase58, tokenAccountOf, toBase58 } from '@moor/shielded/solana';
-import type { SolanaAddress, SolanaRpc } from '@moor/shielded/solana';
+import { SolanaRpcError, tokenAccountOf, toBase58 } from '@moor/shielded/solana';
+import type { SolanaRpc } from '@moor/shielded/solana';
 import { zeroAddress } from 'viem';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -21,7 +21,6 @@ import {
   sampleSwap,
 } from './solana-node';
 
-const at = (address: string) => fromBase58(address);
 const pool = samplePool();
 const swap = sampleSwap();
 
@@ -114,25 +113,16 @@ describe('relaying', () => {
     expect(node.hashed).toBe(0n);
   });
 
-  it('makes its own token account when it has none, and the recipient’s for a higher fee', async () => {
+  it('makes its own token account when it has none', async () => {
     // Notes of its own each time, or it would be the same payment.
-    const request = () => ({ payload: another('withdraw-usdc-fee-from-amount'), accounts: [] });
-    const own = tokenAccountOf(relayer.address, USDC);
-    const theirs = tokenAccountOf(at(samples.recipient), USDC);
-    const send = async (...present: SolanaAddress[]): Promise<number> => {
-      node.present.clear();
-      present.forEach((a) => node.hold(a));
-      await landed((await relayer.relay(request())).id);
-      return node.sent.at(-1)!.length;
+    const send = async () => {
+      const request = { payload: another('withdraw-usdc-fee-from-amount'), accounts: [] };
+      await landed((await relayer.relay(request)).id);
+      return node.payments.at(-1)!.length;
     };
-    const bare = await send(own, theirs);
-    expect(await send(theirs)).toBeGreaterThan(bare);
-    expect(await send(own)).toBeGreaterThan(bare);
-
-    // 5,000 units at 8 lamports pay for the transaction, and not for a new account on top.
-    start(8n);
-    await send(own, theirs);
-    await expect(send(own)).rejects.toMatchObject({ code: 'fee_too_low' });
+    const making = await send();
+    node.holdTokens(tokenAccountOf(relayer.address, USDC), relayer.address);
+    expect(await send()).toBeLessThan(making);
   });
 
   it.each([

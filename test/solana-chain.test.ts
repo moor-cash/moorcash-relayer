@@ -1,23 +1,26 @@
 import {
   KIND,
   SYSTEM_PROGRAM,
+  TOKEN_PROGRAM,
   accountKeys,
   createTokenAccount,
   decodePayload,
+  keyBytes,
   swapAccounts,
   toBase58,
+  tokenAccountOf,
   transact,
   transactAccounts,
   transactEnvelope,
   transferSol,
 } from '@moor/shielded/solana';
 import type { SignatureStatus, SolanaAddress, SolanaRpc } from '@moor/shielded/solana';
-import { bytesToHex, zeroAddress } from 'viem';
+import { bytesToHex, concatBytes, zeroAddress } from 'viem';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createLogger } from '../src/log';
 import { SolanaRelayer } from '../src/solana/relayer';
-import type { SolanaRelayRequest, SolanaRelayerOptions } from '../src/solana/relayer';
+import type { SolanaFees, SolanaRelayRequest, SolanaRelayerOptions } from '../src/solana/relayer';
 import { LocalChain, SOL, hasLocalChain } from './solana-chain';
 import { keyOf, signatureOf, startRelayer } from './solana-node';
 import type { Key } from './solana-node';
@@ -264,6 +267,129 @@ describe.skipIf(!hasLocalChain)(
           { timeout: 10_000 },
         );
       });
+    });
+
+    describe('what it earns', () => {
+      const withdrawal = async (terms: object) => ({
+        payload: await chain.payload({
+          kind: KIND.withdraw,
+          recipient: keyOf(`payee ${people++}`).address,
+          ...terms,
+        }),
+        accounts: [],
+      });
+      const tokens = () => ({ mint: chain.usdc, amount: 5_000_000n });
+      const cases: [
+        string,
+        (inSol: SolanaFees, inUsdc: SolanaFees) => Promise<SolanaRelayRequest>,
+      ][] = [
+        [
+          'a send',
+          async ({ transaction }) => ({
+            payload: await chain.payload({ kind: KIND.send, relayerFee: transaction }),
+            accounts: [],
+          }),
+        ],
+        [
+          'a withdrawal of SOL',
+          ({ transaction }) => withdrawal({ amount: SOL, relayerFee: transaction }),
+        ],
+        [
+          'one that pays out of the amount',
+          ({ transaction }) => withdrawal({ amount: SOL, feeFromAmount: transaction }),
+        ],
+        [
+          'a withdrawal of a token to a wallet that has no account for it',
+          ({ transaction, tokenAccount }) =>
+            withdrawal({ ...tokens(), relayerFee: transaction + tokenAccount }),
+        ],
+        [
+          'the same, paid in the token',
+          (_, { transaction, tokenAccount }) =>
+            withdrawal({ ...tokens(), feeFromAmount: transaction + tokenAccount }),
+        ],
+        [
+          'a withdrawal of a token to a wallet that has one',
+          ({ transaction }) =>
+            withdrawal({ ...tokens(), recipient: depositor.address, relayerFee: transaction }),
+        ],
+        [
+          'a swap',
+          ({ transaction }) => chain.swapPayload(SOL, 60_000_000n, { relayerFee: transaction }),
+        ],
+        [
+          'a swap with a route so long that it needs an envelope',
+          ({ transaction }) =>
+            chain.swapPayload(SOL, 60_000_000n, { relayerFee: transaction, extra: 14 }),
+        ],
+      ];
+      let people = 0;
+
+      beforeAll(async () => {
+        // Its own account for the token it takes fees in is made once.
+        const key = keyOf('honest relayer');
+        await chain.send([createTokenAccount(key.address, key.address, chain.usdc)], key);
+      });
+
+      it.each(cases)('is more than %s costs it', async (_, make) => {
+        const held = async () => {
+          const usdc = await chain.tokens(relayer.address);
+          return (await balance(relayer.address)) + (usdc * USDC_PRICE.lamports) / USDC_PRICE.units;
+        };
+        const before = await held();
+        const request = await make(
+          (await relayer.fees(zeroAddress))!,
+          (await relayer.fees(chain.usdc))!,
+        );
+        expect(await through(relayer, request)).toMatchObject({ status: 'landed' });
+        expect((await held()) - before).toBeGreaterThan(0n);
+      });
+
+      it('is nothing at all from a token it does not take', async () => {
+        const mint = await chain.newToken('worthless token', 1_000_000n);
+        const { transaction, tokenAccount } = await inSol(relayer);
+        const terms = { mint, amount: 1_000n, relayerFee: transaction + tokenAccount };
+        const before = await balance(relayer.address);
+        await expect(
+          relayer.relay(await withdrawal({ ...terms, feeFromAmount: 1n })),
+        ).rejects.toMatchObject({ details: { reason: 'fee_token' } });
+        expect(await balance(relayer.address)).toBe(before);
+        await through(relayer, await withdrawal(terms));
+        expect(await balance(relayer.address)).toBeGreaterThan(before);
+      });
+    });
+
+    it('does not pay tokens into an account that was given away', async () => {
+      const victim = await chain.newKey('victim', SOL);
+      const thief = keyOf('thief of accounts').address;
+      const theirs = tokenAccountOf(victim.address, chain.usdc);
+      await chain.send(
+        [
+          createTokenAccount(victim.address, victim.address, chain.usdc),
+          {
+            // `SetAuthority`: who owns the account, from now on somebody else.
+            program: TOKEN_PROGRAM,
+            accounts: [
+              { address: theirs, writable: true },
+              { address: victim.address, signer: true },
+            ],
+            data: concatBytes([Uint8Array.of(6, 2, 1), keyBytes(thief)]),
+          },
+        ],
+        victim,
+      );
+      const payload = await chain.payload({
+        kind: KIND.withdraw,
+        mint: chain.usdc,
+        amount: 5_000_000n,
+        recipient: victim.address,
+        relayerFee: (await inSol(relayer)).transaction,
+      });
+      await expect(relayer.relay({ payload, accounts: [] })).rejects.toMatchObject({
+        code: 'simulation_failed',
+        details: { reason: 'token_account' },
+      });
+      expect(await chain.tokens(victim.address)).toBe(0n);
     });
 
     describe('payments', () => {

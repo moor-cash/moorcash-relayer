@@ -35,9 +35,13 @@ export function lacksMoney(error: unknown, instruction: number): boolean {
 export function refusalOf(error: unknown, instruction: number): RelayError {
   const failed = failedAt(error);
   if (failed && failed.index !== instruction) {
-    return new RelayError('simulation_failed', 'the token account it needs cannot be made', {
-      reason: 'token_account',
-    });
+    return new RelayError(
+      'simulation_failed',
+      'the token account it needs cannot be made, or was given away',
+      {
+        reason: 'token_account',
+      },
+    );
   }
   if (failed) {
     return new RelayError('simulation_failed', 'the pool refuses this transaction', {

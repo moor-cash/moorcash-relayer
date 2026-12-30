@@ -3,6 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import {
   KIND,
+  PoolAccounts,
   QUEUE_LENGTH,
   RECENT_ROOTS,
   SolanaNodeError,
@@ -30,7 +31,6 @@ import type {
   SolanaAddress,
   SolanaRpc,
   TreeState,
-  PoolAccounts,
 } from '@moor/shielded/solana';
 import { numberToBytes, zeroAddress } from 'viem';
 
@@ -167,6 +167,8 @@ export class SolanaRelayer {
   /** Payments whose end no node could tell, with what to say if they turn out to have failed. */
   private readonly unsettled = new Map<Payment, RelayError>();
   private readonly spending = new Set<string>();
+  /** Tokens of payments that landed, so they are real ones. */
+  private readonly tokens = new Set<SolanaAddress>([zeroAddress]);
   private readonly failures: Failures;
   private readonly sender: Sender;
   private readonly envelopes: Envelopes;
@@ -312,13 +314,12 @@ export class SolanaRelayer {
     payload: DecodedPayload,
     client: string,
   ): Promise<Prepared> {
-    const { pool } = this.options;
+    const pool = this.poolFor(payload);
     this.checkDeadline(payload);
     const { tokenProgram = TOKEN_PROGRAM, tokenProgramOut = TOKEN_PROGRAM } = request;
-    const missing = await this.missingAccounts(payload, tokenProgram);
-    await this.checkFee(payload, missing.recipient);
-    const accounts = this.accountsOf(request, payload, tokenProgram, tokenProgramOut);
-    const before = missing.instructions;
+    const { before, paidByUser } = await this.tokenAccounts(payload, tokenProgram);
+    await this.checkFee(payload, paidByUser);
+    const accounts = this.accountsOf(pool, request, payload, tokenProgram, tokenProgramOut);
     const position = before.length;
     const isSwap = payload.swap !== undefined;
     const whole = transact(pool, accounts, request.payload, isSwap);
@@ -352,6 +353,8 @@ export class SolanaRelayer {
     try {
       const { slot } = await landing;
       if (envelope) this.envelopes.used(envelope);
+      const { mint, swap } = payment.payload;
+      this.tokens.add(mint).add(swap?.mintOut ?? mint);
       this.landed(payment.job, { slot });
     } catch (error) {
       if (envelope) this.envelopes.giveUp(envelope);
@@ -448,7 +451,7 @@ export class SolanaRelayer {
     payload: DecodedPayload,
     { depositor, tokenProgram }: DepositRequest,
   ): Promise<void> {
-    const { pool } = this.options;
+    const pool = this.poolFor(payload);
     const payer = depositor ?? this.address;
     // The relayer stands in for a depositor nobody has named, and may never have had this token.
     const before =
@@ -615,51 +618,71 @@ export class SolanaRelayer {
     }
   }
 
+  /**
+   * The library keeps the addresses of every token it is asked about. Anybody can make up tokens, so one that no payment
+   * has landed in gets accounts that are thrown away.
+   */
+  private poolFor({ mint, swap }: DecodedPayload): PoolAccounts {
+    const { pool } = this.options;
+    const known = this.tokens.has(mint) && (!swap || this.tokens.has(swap.mintOut));
+    return known ? pool : new PoolAccounts(pool.ref);
+  }
+
   /** The fee has to cover the cost, wherever the transaction takes it from. */
-  private async checkFee(payload: DecodedPayload, makesAccount: boolean): Promise<void> {
+  private async checkFee(payload: DecodedPayload, withAccount: boolean): Promise<void> {
     const [inSol, inToken] = await Promise.all([
       this.fees(zeroAddress),
       payload.feeFromAmount > 0n ? this.fees(payload.mint) : undefined,
     ]);
-    const asked = (fees: SolanaFees) => fees.transaction + (makesAccount ? fees.tokenAccount : 0n);
+    const asked = (fees: SolanaFees) => fees.transaction + (withAccount ? fees.tokenAccount : 0n);
+    if (payload.feeFromAmount > 0n && !inToken) {
+      // Taking even one unit of it would need an account of its own, which no fee pays for.
+      throw new RelayError('unsupported_transaction', 'this relayer takes no fee in this token', {
+        reason: 'fee_token',
+      });
+    }
     // Refunds go to the recipient out of what the relayer is not paid, so they do not count.
     if (payload.relayerFee >= asked(inSol!)) return;
     if (inToken && payload.feeFromAmount >= asked(inToken)) return;
     throw new RelayError('fee_too_low', 'the fee does not cover what this costs', {
-      requiredFee: payload.feeFromAmount > 0n && inToken ? asked(inToken) : asked(inSol!),
+      requiredFee: asked(inToken ?? inSol!),
     });
   }
 
-  /** Token accounts that have to be made first: the recipient's, and the relayer's own for its fee. */
-  private async missingAccounts(payload: DecodedPayload, tokenProgram: SolanaAddress) {
+  /**
+   * Token accounts that have to be there first: the recipient's, and the relayer's own for its fee.
+   *
+   * The recipient's is asked for in front of every withdrawal, also when it is there. The pool pays an address and does
+   * not see whose account that is, and people have been tricked into giving theirs away: this instruction then fails, and
+   * the withdrawal with it. The user pays for a new account only when it was missing. Whoever closes theirs in between
+   * has the relayer pay for it, and has paid more than that in fees by then.
+   */
+  private async tokenAccounts(payload: DecodedPayload, tokenProgram: SolanaAddress) {
     const { mint, recipient } = payload;
-    if (mint === zeroAddress) return { recipient: false, instructions: [] };
-    const owners = [
-      ...(payload.kind === KIND.withdraw && recipient !== zeroAddress ? [recipient] : []),
-      ...(payload.feeFromAmount > 0n ? [this.address] : []),
-    ];
-    if (owners[0] === recipient && !isOnCurve(recipient)) {
+    const paysOut = payload.kind === KIND.withdraw && recipient !== zeroAddress;
+    const takesFee = payload.feeFromAmount > 0n;
+    if (mint === zeroAddress || !(paysOut || takesFee)) return { before: [], paidByUser: false };
+    if (paysOut && !isOnCurve(recipient)) {
       throw new RelayError('unsupported_transaction', 'the recipient is no wallet');
     }
-    const found = await this.options.rpc.accounts(
-      owners.map((owner) => tokenAccountOf(owner, mint, tokenProgram)),
-    );
-    const missing = owners.filter((_, i) => !found[i]);
+    const [theirs, own] = await ownedBy(this.options.rpc, tokenProgram, [
+      tokenAccountOf(recipient, mint, tokenProgram),
+      tokenAccountOf(this.address, mint, tokenProgram),
+    ]);
+    const owners = [...(paysOut ? [recipient] : []), ...(takesFee && !own ? [this.address] : [])];
     return {
-      recipient: missing.includes(recipient),
-      instructions: missing.map((owner) =>
-        createTokenAccount(this.address, owner, mint, tokenProgram),
-      ),
+      before: owners.map((owner) => createTokenAccount(this.address, owner, mint, tokenProgram)),
+      paidByUser: paysOut && !theirs,
     };
   }
 
   private accountsOf(
+    pool: PoolAccounts,
     { accounts }: SolanaRelayRequest,
     payload: DecodedPayload,
     tokenProgram: SolanaAddress,
     tokenProgramOut: SolanaAddress,
   ): AccountMeta[] {
-    const { pool } = this.options;
     const { swap } = payload;
     if (!swap) return transactAccounts(pool, this.address, payload, tokenProgram);
     const { program, flags } = swap.route;

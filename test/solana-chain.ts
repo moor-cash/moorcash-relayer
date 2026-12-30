@@ -6,16 +6,21 @@ import { join, resolve } from 'node:path';
 
 import {
   KIND,
+  MINT_BYTES,
   PoolAccounts,
   TOKEN_PROGRAM,
   TREE_HEAD_BYTES,
   WRAPPED_SOL,
   accountKeys,
+  createAccount,
+  createTokenAccount,
   decodePayload,
   encodePayload,
+  keyBytes,
   largeMessage,
   loadPool,
   newestRootOffset,
+  openVault,
   programAddress,
   readTokenAmount,
   readTree,
@@ -28,6 +33,7 @@ import {
   transactAccounts,
 } from '@moor/shielded/solana';
 import type {
+  AccountMeta,
   Instruction,
   Payload,
   PoolState,
@@ -246,6 +252,38 @@ export class LocalChain {
     const payload = await this.payload({ kind: KIND.deposit, amount, mint });
     const accounts = transactAccounts(this.pool, from.address, decodePayload(payload));
     return this.send([transact(this.pool, accounts, payload)], from);
+  }
+
+  /** A token anybody could make, with a vault of its own and all of it deposited. */
+  async newToken(name: string, amount: bigint): Promise<SolanaAddress> {
+    const maker = await this.newKey('maker of tokens', 10n * SOL);
+    const mint = keyOf(name);
+    const token = (accounts: AccountMeta[], ...data: Uint8Array[]) => ({
+      program: TOKEN_PROGRAM,
+      accounts,
+      data: concatBytes(data),
+    });
+    const itself = { address: mint.address, writable: true };
+    const held = { address: tokenAccountOf(maker.address, mint.address), writable: true };
+    const rent = await this.rpc.rent(MINT_BYTES);
+    await this.send(
+      [
+        createAccount(maker.address, mint.address, rent, MINT_BYTES, TOKEN_PROGRAM),
+        // `InitializeMint2` without decimals or somebody who can freeze it, and then `MintTo`.
+        token([itself], Uint8Array.of(20, 0), keyBytes(maker.address), Uint8Array.of(0)),
+        createTokenAccount(maker.address, maker.address, mint.address),
+        token(
+          [itself, held, { address: maker.address, signer: true }],
+          Uint8Array.of(7),
+          littleU64(amount),
+        ),
+        openVault(this.pool, maker.address, mint.address),
+      ],
+      maker,
+      mint,
+    );
+    await this.deposit(amount, mint.address, maker);
+    return mint.address;
   }
 
   /** A transaction with a real proof, in the order they were made for this pool. */
