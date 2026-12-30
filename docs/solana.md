@@ -63,8 +63,9 @@ The answer is a job, usually within two seconds and with the payment already on 
 relayer tries every payment on its node before it sends it, so an error costs nobody anything. Before it refuses one it
 looks for its notes on chain: a payload names no relayer, so somebody else may have sent the same payment, or this
 relayer before it was started again. Then the answer is a job that has `landed`, with the signature of whoever was
-faster. Only `unavailable` and `insufficient_relayer_balance` can come without that look, when no node answers it either:
-a wallet that got a job for the same payment before looks for its notes itself.
+faster. Answers about the relayer rather than the payment can come without that look: `paused`, `conflict`, `rate_limited`
+without a `reason`, and `unavailable` or `insufficient_relayer_balance` while no node answers. A wallet that already got
+a job for the same payment, or no answer at all, then looks for its notes itself.
 
 The same request has one job for an hour, however often it is posted, also while it is being sent. So a wallet that lost
 the answer can post the same body again without a risk. A payment that failed for good can be posted again too, and is

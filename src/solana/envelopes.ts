@@ -36,6 +36,16 @@ interface Entry extends PreparedEnvelope {
   ready: Promise<PreparedEnvelope>;
 }
 
+/**
+ * Writing was tried and seems to have failed. What the network said about it is about the relayer's own transaction, not
+ * the one in the envelope, and the envelope may be on chain all the same.
+ */
+export class NotWrittenError extends RelayError {
+  constructor() {
+    super('unavailable', 'the transaction could not be prepared; try again');
+  }
+}
+
 /** The nonces it writes at. As many as one call to a node can look up, so after a restart nothing is out of sight. */
 const RING = 100;
 /** How many may be open at once. Swaps have places of their own: a wallet can write its deposit itself, but no swap. */
@@ -287,7 +297,8 @@ export class Envelopes {
     } catch (error) {
       // It takes no place, and is still looked for: a node that reports a failure can be wrong.
       Object.assign(entry, { writtenAt: now(), closeAt: 0 });
-      throw error;
+      this.options.log.warn('envelope not written', { error: nameOf(error) });
+      throw new NotWrittenError();
     }
   }
 }

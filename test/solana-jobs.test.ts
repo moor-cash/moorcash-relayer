@@ -336,6 +336,24 @@ describe('a payment that keeps failing on chain', () => {
     expect(await settled((await pay(payload)).id)).toMatchObject({ status: 'landed' });
   });
 
+  it('is a job when writing it down was reported to have failed, since it may be there', async () => {
+    node.roots.push(5n);
+    const { send } = node;
+    node.send = async (transaction) => {
+      await send(transaction);
+      throw new SolanaRpcError('Transaction simulation failed', -32002, { err: customError(83) });
+    };
+    const job = await relayer.relay(longSwap({ root: 5n }));
+    expect(job).toMatchObject({ status: 'failed', error: { code: 'unavailable' } });
+    expect(job).not.toHaveProperty('signature');
+    expect(relayer.job(job.id)).toBe(job);
+    // One that was refused before anything was written is a plain refusal.
+    node.send = send;
+    await expect(relayer.relay(longSwap({ root: 6n }))).rejects.toMatchObject({
+      details: { reason: '55' },
+    });
+  });
+
   it('is counted when it is a long swap that costs an envelope', async () => {
     node.roots.push(5n);
     node.trial = () => customError(98);

@@ -4,17 +4,12 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import {
   KIND,
   PoolAccounts,
-  QUEUE_LENGTH,
-  RECENT_ROOTS,
   SolanaNodeError,
   TOKEN_PROGRAM,
-  TREE_HEAD_BYTES,
   TransactionFailedError,
-  advance,
   createTokenAccount,
   decodePayload,
   isOnCurve,
-  readTree,
   swapAccounts,
   toBase58,
   tokenAccountOf,
@@ -29,14 +24,13 @@ import type {
   RouteAccount,
   SolanaAddress,
   SolanaRpc,
-  TreeState,
 } from '@moor/shielded/solana';
-import { numberToBytes, zeroAddress } from 'viem';
+import { zeroAddress } from 'viem';
 
 import type { Logger } from '../log';
 import { RelayError } from '../relayer';
 import type { ErrorCode } from '../relayer';
-import { ENVELOPE_HEADER, Envelopes, ownedBy } from './envelopes';
+import { ENVELOPE_HEADER, Envelopes, NotWrittenError, ownedBy } from './envelopes';
 import type { EnvelopeRequest, PreparedEnvelope } from './envelopes';
 import { Failures } from './failures';
 import { Fees, totalOf } from './fees';
@@ -46,6 +40,7 @@ import type { ProofCheck } from './proof';
 import { lacksMoney, nameOf, refusalOf, transactionError } from './refusal';
 import { Sender } from './sender';
 import type { Blockhash } from './sender';
+import { Tree } from './tree';
 
 export interface SolanaRelayerOptions {
   rpc: SolanaRpc;
@@ -122,12 +117,6 @@ export interface DepositRequest {
   tokenProgram?: SolanaAddress;
 }
 
-const HASHES_PER_ADVANCE = 6;
-const ADVANCE_TRIES = 5;
-/** A new root alone takes six of them, during which nothing else about the tree changes. */
-const ADVANCES_IN_VAIN = 8;
-const REST_MS = 30_000;
-const LONGEST_REST_MS = 10 * 60_000;
 const HEALTH_FOR_MS = 15_000;
 /** How often it looks at its own balance when nobody asks. */
 const BALANCE_EVERY_MS = 60_000;
@@ -140,7 +129,6 @@ const ANSWER_MS = 1_500;
 const SETTLED_AT_ONCE = 20;
 const MAX_JOBS = 10_000;
 const LEAST_DEADLINE_SECONDS = 15;
-const ROOT_BYTES = 32;
 /** What the pool answers to these, for a swap that has to be right before it is written down. */
 const UNKNOWN_ROOT = '55';
 const INVALID_PROOF = '66';
@@ -174,11 +162,9 @@ export class SolanaRelayer {
   private readonly sender: Sender;
   private readonly envelopes: Envelopes;
   private readonly now: () => number;
-  private advancing: Promise<void> | undefined;
-  private settling: Promise<void> | undefined;
   private readonly prices: Fees;
-  /** Where the tree stood when hashing for it stopped helping. */
-  private stuck: { tree: string; rest: number; until: number } | undefined;
+  private readonly tree: Tree;
+  private settling: Promise<void> | undefined;
   private lastHealth: { at: number; health: SolanaHealth } | undefined;
   private askingHealth: Promise<SolanaHealth> | undefined;
   private wasReady = true;
@@ -190,7 +176,9 @@ export class SolanaRelayer {
     this.sender = new Sender(rpc, options.secret, options.priorityFee);
     this.address = this.sender.address;
     this.prices = new Fees({ ...options, sending: this.sender.cost, now: this.now });
-    this.envelopes = new Envelopes({ rpc, pool, log, sender: this.sender, now: this.now });
+    const shared = { rpc, pool, log, sender: this.sender, now: this.now };
+    this.envelopes = new Envelopes(shared);
+    this.tree = new Tree({ ...shared, retryMs: options.retryMs ?? 1_000 });
   }
 
   /** What it asks now in `mint`, or undefined when it takes no fee in it. */
@@ -253,10 +241,10 @@ export class SolanaRelayer {
       await Promise.race([over, sleep(ANSWER_MS, undefined, { ref: false })]);
     } catch (error) {
       const refusal = this.refusal(error, 0);
-      if (envelope) {
+      if (envelope || error instanceof NotWrittenError) {
         // Whoever saw what was written down can still run it, so this is no plain refusal.
         this.keep(payment);
-        this.envelopes.giveUp(envelope);
+        if (envelope) this.envelopes.giveUp(envelope);
         this.failures.add(notes);
         await this.settle(payment, refusal);
         return job;
@@ -456,7 +444,7 @@ export class SolanaRelayer {
     const { checkProof } = this.options;
     return this.writeDown({ kind: 'swap', bytes, client }, async () => {
       const [knowsRoot, spent, holds] = await Promise.all([
-        this.knowsRoot(payload.root),
+        this.tree.knows(payload.root),
         this.spentOf(payload),
         checkProof(payload, accounts),
       ]);
@@ -491,19 +479,6 @@ export class SolanaRelayer {
     }
   }
 
-  private async knowsRoot(root: bigint): Promise<boolean> {
-    const { rpc, pool } = this.options;
-    const ring = { offset: TREE_HEAD_BYTES, length: RECENT_ROOTS * ROOT_BYTES };
-    const account = await rpc.account(pool.ref.tree, ring);
-    if (!account || root === 0n) return false;
-    const roots = Buffer.from(account.data);
-    const wanted = numberToBytes(root, { size: ROOT_BYTES });
-    for (let at = roots.indexOf(wanted); at >= 0; at = roots.indexOf(wanted, at + 1)) {
-      if (at % ROOT_BYTES === 0) return true;
-    }
-    return false;
-  }
-
   private spentOf({ nullifiers }: DecodedPayload): Promise<boolean[]> {
     const { rpc, pool } = this.options;
     return ownedBy(
@@ -535,12 +510,9 @@ export class SolanaRelayer {
     }
   }
 
-  /**
-   * Hashes until every waiting note is under a root. Safe to call at any time; calls made meanwhile share one run. It
-   * never fails: what a node keeps it from doing is left to the next call.
-   */
+  /** Hashes until every waiting note is under a root. Safe to call at any time, and it never fails. */
   finish(): Promise<void> {
-    return (this.advancing ??= this.advanceAll().finally(() => (this.advancing = undefined)));
+    return this.tree.finish();
   }
 
   /** Whether a wallet is about to send a deposit, whose notes someone then waits for. */
@@ -551,47 +523,6 @@ export class SolanaRelayer {
   /** Envelopes that were never used are closed, and their rent comes back. */
   closeOld(): Promise<void> {
     return this.envelopes.closeOld();
-  }
-
-  private async advanceAll(): Promise<void> {
-    const { pool, log } = this.options;
-    let failures = 0;
-    let inVain = 0;
-    let last = '';
-    // Enough for a full queue.
-    for (let sent = 0; sent < QUEUE_LENGTH; sent++) {
-      try {
-        const tree = await this.tree();
-        if (tree.rootLeaves === tree.queued) return;
-        const stand = standOf(tree);
-        if (stand === this.stuck?.tree && this.now() < this.stuck.until) return;
-        inVain = stand === last ? inVain + 1 : 0;
-        last = stand;
-        if (inVain === ADVANCES_IN_VAIN) return this.rest(stand);
-        await this.sender.send([advance(pool, HASHES_PER_ADVANCE)]);
-      } catch (error) {
-        log.warn('advance failed', { error: nameOf(error) });
-        // Someone is waiting for this money, so not only when the next round comes.
-        if (++failures === ADVANCE_TRIES) return;
-        // Longer each time: a node that is asked again at once keeps refusing.
-        await sleep((this.options.retryMs ?? 1_000) * 2 ** (failures - 1));
-      }
-    }
-  }
-
-  /** A node that is behind, or lies, would have it pay for ever for a tree that seems to stand still. */
-  private rest(tree: string): void {
-    const before = this.stuck?.tree === tree ? this.stuck.rest : REST_MS / 2;
-    const rest = Math.min(before * 2, LONGEST_REST_MS);
-    this.stuck = { tree, rest, until: this.now() + rest };
-    this.options.log.warn('the tree does not move', { restMs: rest });
-  }
-
-  private async tree(): Promise<TreeState> {
-    const { rpc, pool } = this.options;
-    const account = await rpc.account(pool.ref.tree, { offset: 0, length: TREE_HEAD_BYTES });
-    if (!account) throw new RelayError('unavailable', 'the pool is not on this chain');
-    return readTree(account.data);
   }
 
   private read(bytes: Uint8Array): DecodedPayload {
@@ -725,7 +656,7 @@ export class SolanaRelayer {
     try {
       const [lamports, tree, cost] = await Promise.all([
         rpc.balance(this.address),
-        this.tree(),
+        this.tree.read(),
         this.prices.cost(),
       ]);
       const ready = lamports - cost >= minBalance;
@@ -755,10 +686,6 @@ export class SolanaRelayer {
     void this.health(BALANCE_EVERY_MS);
   }
 }
-
-/** Everything about the tree that hashing changes. Notes that join the queue meanwhile do not count. */
-const standOf = ({ inserted, rootLeaves, rootCount }: TreeState): string =>
-  [inserted, rootLeaves, rootCount].join();
 
 const shownError = ({ code, message, details: { reason } }: RelayError) => ({
   code,
