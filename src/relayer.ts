@@ -537,7 +537,8 @@ export class Relayer {
       }
       // Counted as the published fee is (`neededFee`), so that whatever pays that fee is taken: the whole gas limit at
       // today's price, against the fee the call itself enforces. The limit is a fifth above what the transaction needs,
-      // and `maxFeePerGas` a fifth above today's price, so a rise to that is covered too.
+      // so a price up to a fifth higher is covered too. Beyond that the wallet pays the rest itself, up to `maxFeePerGas`:
+      // a transaction left waiting would hold up everyone behind it.
       const cost = gas * fees.gasPrice;
       let checked = call;
       if (cost > max(lowestFee, statedFee(request))) {

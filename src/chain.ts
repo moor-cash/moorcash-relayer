@@ -94,6 +94,13 @@ export interface ChainBackend {
 const RECEIPT_TIMEOUT_MS = 15 * 60_000;
 const RECEIPT_RETRY_MS = 1_000;
 
+/**
+ * How far the base fee may rise before a transaction is mined. One that offers less than the block asks waits, and holds
+ * up all that the wallet sends after it. On Ethereum the fee can rise by an eighth with every block; what is paid is the
+ * block's price, never this ceiling.
+ */
+const BASE_FEE_ROOM = 2;
+
 export function viemBackend(
   config: ChainConfig,
   privateKey: Hex,
@@ -105,6 +112,7 @@ export function viemBackend(
     name: `chain-${config.chainId}`,
     nativeCurrency: { name: 'native', symbol: 'NATIVE', decimals: 18 },
     rpcUrls: { default: { http: [config.rpcUrls[0]!] } },
+    fees: { baseFeeMultiplier: BASE_FEE_ROOM },
   });
   const transport = rpc.transport();
   const client = createPublicClient({ chain, transport, pollingInterval: 250 });

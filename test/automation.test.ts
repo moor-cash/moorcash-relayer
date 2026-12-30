@@ -95,6 +95,26 @@ describe('RpcPool', () => {
     expect(other.asked).toEqual([]);
   });
 
+  it('offers up to twice the base fee, so that a jump in the price leaves nothing waiting', async () => {
+    const answers: Record<string, Answer> = {
+      eth_gasPrice: { result: '0xb' },
+      eth_maxPriorityFeePerGas: { result: '0x1' },
+      eth_getBlockByNumber: {
+        result: { number: '0x1', baseFeePerGas: '0xa', transactions: [], timestamp: '0x1' },
+      },
+    };
+    const node = await rpc((method) => answers[method] ?? 503);
+    const backend = viemBackend(
+      { ...chainConfig, chainId: 31337, rpcUrls: [node.url] },
+      `0x${'11'.repeat(32)}`,
+    );
+    expect(await backend.fees()).toEqual({
+      gasPrice: 11n,
+      maxFeePerGas: 21n,
+      maxPriorityFeePerGas: 1n,
+    });
+  });
+
   const BROKEN: [string, Answer][] = [
     ['is down, on a page of its own', { page: '<p>We are reverting an update.</p>' }],
     ['breaks down', { error: { code: -32603, message: 'failed to get account' } }],
