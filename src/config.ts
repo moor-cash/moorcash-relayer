@@ -117,10 +117,7 @@ type Env = Record<string, string | undefined>;
  */
 export function loadConfig(env: Env = process.env): Config {
   const chains = loadChains(env);
-  const level = env.RELAYER_LOG_LEVEL ?? 'info';
-  if (!['debug', 'info', 'warn', 'error'].includes(level)) {
-    throw new ConfigError('RELAYER_LOG_LEVEL must be debug, info, warn or error');
-  }
+  const level = logLevel(env);
   const pauseFile = env.RELAYER_PAUSE_FILE?.trim();
   const statsPort = env.RELAYER_STATS_PORT?.trim();
   const registry = loadRegistry(env);
@@ -174,7 +171,7 @@ export function loadConfig(env: Env = process.env): Config {
       86_400,
     ),
     confirmations: integer(env.RELAYER_CONFIRMATIONS ?? '1', 'RELAYER_CONFIRMATIONS', 1, 100),
-    logLevel: level as Level,
+    logLevel: level,
     pauseFile: pauseFile || null,
     stakeDailyLimit,
     stakeFile: pauseFile ? join(dirname(pauseFile), 'stake-topups.json') : null,
@@ -318,7 +315,15 @@ export function flag(value: string | undefined, name: string): boolean {
   throw new ConfigError(`${name} must be true or false`);
 }
 
-function urls(value: string, name: string): readonly string[] {
+export function logLevel(env: Env): Level {
+  const level = env.RELAYER_LOG_LEVEL ?? 'info';
+  if (!['debug', 'info', 'warn', 'error'].includes(level)) {
+    throw new ConfigError('RELAYER_LOG_LEVEL must be debug, info, warn or error');
+  }
+  return level as Level;
+}
+
+export function urls(value: string, name: string): readonly string[] {
   const found = list(value);
   if (found.length === 0 || !found.every((url) => /^(https?|wss?):\/\//.test(url))) {
     throw new ConfigError(`${name} is not a URL`);

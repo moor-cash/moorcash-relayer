@@ -295,7 +295,8 @@ describe('what it keeps of its SOL', () => {
     await expect(relayer.prepareDeposit(another('deposit-sol'))).rejects.toMatchObject(refused);
     const payload = sample('withdraw-sol-fee-lane');
     await expect(relayer.relay({ payload, accounts: [] })).rejects.toMatchObject(refused);
-    await expect(relayer.relay(longSwap())).rejects.toMatchObject(refused);
+    node.roots.push(5n);
+    await expect(relayer.relay(longSwap({ root: 5n }))).rejects.toMatchObject(refused);
     expect(node.sent).toHaveLength(0);
     node.queued = 5n;
     await relayer.finish();

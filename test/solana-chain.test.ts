@@ -20,7 +20,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createLogger } from '../src/log';
 import { SolanaRelayer } from '../src/solana/relayer';
-import type { SolanaFees, SolanaRelayRequest, SolanaRelayerOptions } from '../src/solana/relayer';
+import type { SolanaFees } from '../src/solana/fees';
+import type { SolanaRelayRequest, SolanaRelayerOptions } from '../src/solana/relayer';
 import { LocalChain, SOL, hasLocalChain } from './solana-chain';
 import { keyOf, signatureOf, startRelayer } from './solana-node';
 import type { Key } from './solana-node';

@@ -1,8 +1,11 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { request as httpRequest } from 'node:http';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { askRaw, pause, relayerSettings, startRelayer } from './solana-node';
+import samples from './fixtures/solana.json';
+import { TSX, askRaw, pause, relayerSettings, startRelayer } from './solana-node';
 
 /** The Solana relayer as a process: what a stranger sends it must not stop it. */
 describe('the process', { timeout: 30_000 }, () => {
@@ -57,5 +60,18 @@ describe('the process', { timeout: 30_000 }, () => {
     await pause(200);
     expect(service.running).toBe(true);
     expect(await answers()).toBe(200);
+  });
+
+  it('does not start with a wrong setting, and says which', async () => {
+    const wrong = { ...settings.env, SOLANA_TOKEN_PRICES: `${samples.usdc}=0:1` };
+    const child = spawn(process.execPath, ['--import', TSX, 'src/solana/main.ts'], {
+      env: { ...process.env, ...wrong },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let said = '';
+    child.stderr.on('data', (part: Buffer) => (said += part.toString()));
+    const [code] = (await once(child, 'close')) as [number];
+    expect(code).toBe(2);
+    expect(said).toMatch(/^configuration: SOLANA_TOKEN_PRICES: .*\n$/);
   });
 });

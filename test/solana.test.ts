@@ -216,7 +216,7 @@ describe('the web interface', () => {
       relayer,
       pool: pool.ref.pool,
       chainId: samples.chainId,
-      tokens: [USDC],
+      tokens: () => [USDC],
       relayRateLimit,
       readRateLimit: 100,
       trustProxyHops: 0,

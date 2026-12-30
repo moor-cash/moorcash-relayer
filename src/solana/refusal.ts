@@ -1,4 +1,4 @@
-import { SolanaRpcError, TransactionFailedError } from '@moor/shielded/solana';
+import { SolanaNodeError, SolanaRpcError, TransactionFailedError } from '@moor/shielded/solana';
 
 import { RelayError } from '../relayer';
 
@@ -67,6 +67,12 @@ export const transactionError = (thrown: unknown): unknown =>
       ? (thrown.data as { err?: unknown } | null | undefined)?.err
       : undefined;
 
-/** For the log: what went wrong with a node, in its own words. */
-export const nameOf = (thrown: unknown): string =>
-  thrown instanceof Error ? `${thrown.name}: ${thrown.message}` : 'unknown';
+/**
+ * For the log: what went wrong with a node, without what the node itself says about it, which may name an account or
+ * the node's own address.
+ */
+export function nameOf(thrown: unknown): string {
+  if (thrown instanceof SolanaRpcError) return `${thrown.name} ${thrown.code ?? ''}`.trim();
+  if (thrown instanceof SolanaNodeError) return thrown.message;
+  return thrown instanceof Error ? thrown.name : 'unknown';
+}

@@ -7,7 +7,6 @@ import {
   QUEUE_LENGTH,
   RECENT_ROOTS,
   SolanaNodeError,
-  TOKEN_ACCOUNT_BYTES,
   TOKEN_PROGRAM,
   TREE_HEAD_BYTES,
   TransactionFailedError,
@@ -40,17 +39,13 @@ import type { ErrorCode } from '../relayer';
 import { ENVELOPE_HEADER, Envelopes, ownedBy } from './envelopes';
 import type { EnvelopeRequest, PreparedEnvelope } from './envelopes';
 import { Failures } from './failures';
+import { Fees, totalOf } from './fees';
+import type { SolanaFees, TokenPrice } from './fees';
 import { outcomeOf } from './outcome';
 import type { ProofCheck } from './proof';
 import { lacksMoney, nameOf, refusalOf, transactionError } from './refusal';
 import { Sender } from './sender';
 import type { Blockhash } from './sender';
-
-/** What one token is worth in lamports, for fees taken in that token: `lamports` for `units` of it. */
-export interface TokenPrice {
-  lamports: bigint;
-  units: bigint;
-}
 
 export interface SolanaRelayerOptions {
   rpc: SolanaRpc;
@@ -71,14 +66,6 @@ export interface SolanaRelayerOptions {
   now?: () => number;
   /** The pause before asking a node again that refused while notes wait for their root. */
   retryMs?: number;
-}
-
-/** What a transaction costs the user, in the units of the token it is paid in. */
-export interface SolanaFees {
-  /** One price for a payment and a swap, so the fee does not say which it was. */
-  transaction: bigint;
-  /** On top, when the recipient has no account for the token yet. */
-  tokenAccount: bigint;
 }
 
 export interface SolanaRelayRequest {
@@ -103,6 +90,16 @@ export interface SolanaJob {
   createdAt: number;
 }
 
+/** Without the numbers while no node answers. */
+export interface SolanaHealth {
+  /** Whether it could pay for another payment now. */
+  ready: boolean;
+  address: string;
+  lamports?: bigint;
+  /** Notes that are not under a root yet. */
+  waiting?: bigint;
+}
+
 /** One request, with what the relayer tells about it. */
 interface Payment {
   job: SolanaJob;
@@ -125,10 +122,15 @@ export interface DepositRequest {
   tokenProgram?: SolanaAddress;
 }
 
-/** `advance` transactions a swap needs until its notes are under a root, one hash being about 190,000 units. */
-const ADVANCES = 6n;
 const HASHES_PER_ADVANCE = 6;
 const ADVANCE_TRIES = 5;
+/** A new root alone takes six of them, during which nothing else about the tree changes. */
+const ADVANCES_IN_VAIN = 8;
+const REST_MS = 30_000;
+const LONGEST_REST_MS = 10 * 60_000;
+const HEALTH_FOR_MS = 15_000;
+/** How often it looks at its own balance when nobody asks. */
+const BALANCE_EVERY_MS = 60_000;
 /** Deposits nobody has finished yet hold one part in so many of its SOL at most. */
 const DEPOSITS_SHARE = 5n;
 const JOB_TTL_MS = 60 * 60_000;
@@ -138,7 +140,6 @@ const ANSWER_MS = 1_500;
 const SETTLED_AT_ONCE = 20;
 const MAX_JOBS = 10_000;
 const LEAST_DEADLINE_SECONDS = 15;
-const SPENT_BYTES = 0;
 const ROOT_BYTES = 32;
 /** What the pool answers to these, for a swap that has to be right before it is written down. */
 const UNKNOWN_ROOT = '55';
@@ -175,7 +176,12 @@ export class SolanaRelayer {
   private readonly now: () => number;
   private advancing: Promise<void> | undefined;
   private settling: Promise<void> | undefined;
-  private rents: Promise<{ spent: bigint; tokenAccount: bigint }> | undefined;
+  private readonly prices: Fees;
+  /** Where the tree stood when hashing for it stopped helping. */
+  private stuck: { tree: string; rest: number; until: number } | undefined;
+  private lastHealth: { at: number; health: SolanaHealth } | undefined;
+  private askingHealth: Promise<SolanaHealth> | undefined;
+  private wasReady = true;
 
   constructor(private readonly options: SolanaRelayerOptions) {
     const { rpc, pool, log } = options;
@@ -183,41 +189,13 @@ export class SolanaRelayer {
     this.failures = new Failures(this.now);
     this.sender = new Sender(rpc, options.secret, options.priorityFee);
     this.address = this.sender.address;
+    this.prices = new Fees({ ...options, sending: this.sender.cost, now: this.now });
     this.envelopes = new Envelopes({ rpc, pool, log, sender: this.sender, now: this.now });
   }
 
-  /** The rents never change while the relayer runs; a failed read is not kept. */
-  private rent() {
-    const { rpc } = this.options;
-    this.rents ??= Promise.all([rpc.rent(SPENT_BYTES), rpc.rent(TOKEN_ACCOUNT_BYTES)]).then(
-      ([spent, tokenAccount]) => ({ spent, tokenAccount }),
-    );
-    this.rents.catch(() => (this.rents = undefined));
-    return this.rents;
-  }
-
   /** What it asks now in `mint`, or undefined when it takes no fee in it. */
-  async fees(mint: SolanaAddress): Promise<SolanaFees | undefined> {
-    const { marginBps, price } = this.options;
-    const worth = mint === zeroAddress ? { lamports: 1n, units: 1n } : await price(mint);
-    if (!worth) return undefined;
-    const { tokenAccount } = await this.rent();
-    const transaction = await this.cost();
-    const inToken = (lamports: bigint) => {
-      const asked = lamports * (10_000n + marginBps) * worth.units;
-      const per = 10_000n * worth.lamports;
-      return (asked + per - 1n) / per;
-    };
-    return {
-      transaction: inToken(transaction),
-      tokenAccount: inToken(tokenAccount),
-    };
-  }
-
-  /** What one payment costs it: three records of spent notes, sending it, and the tree's work after it. */
-  private async cost(): Promise<bigint> {
-    const { spent } = await this.rent();
-    return 3n * spent + this.sender.cost * (1n + ADVANCES);
+  fees(mint: SolanaAddress): Promise<SolanaFees | undefined> {
+    return this.prices.in(mint);
   }
 
   job(id: string): SolanaJob | undefined {
@@ -338,7 +316,7 @@ export class SolanaRelayer {
     const [blockhash, error] = await Promise.all([
       this.options.rpc.blockhash(),
       this.sender.trial(instructions),
-      this.requireFunds(await this.cost()),
+      this.requireFunds(await this.prices.cost()),
     ]);
     if (error !== null) throw refusalOf(error, position);
     return blockhash;
@@ -545,9 +523,7 @@ export class SolanaRelayer {
   }
 
   private async requireRent({ kind, bytes }: EnvelopeRequest): Promise<void> {
-    const { spent, tokenAccount } = await this.rent();
-    const perByte = (tokenAccount - spent) / BigInt(TOKEN_ACCOUNT_BYTES);
-    const rent = spent + perByte * BigInt(ENVELOPE_HEADER + bytes.length);
+    const rent = await this.prices.rentOf(ENVELOPE_HEADER + bytes.length);
     // Those being written have yet to leave the balance, this one included.
     const leaving = rent * BigInt(this.envelopes.unwritten) + this.sender.cost;
     const balance = await this.requireFunds(leaving);
@@ -580,21 +556,35 @@ export class SolanaRelayer {
   private async advanceAll(): Promise<void> {
     const { pool, log } = this.options;
     let failures = 0;
-    // Enough for a full queue; a tree that does not move on is no reason to pay for ever.
+    let inVain = 0;
+    let last = '';
+    // Enough for a full queue.
     for (let sent = 0; sent < QUEUE_LENGTH; sent++) {
       try {
         const tree = await this.tree();
         if (tree.rootLeaves === tree.queued) return;
+        const stand = standOf(tree);
+        if (stand === this.stuck?.tree && this.now() < this.stuck.until) return;
+        inVain = stand === last ? inVain + 1 : 0;
+        last = stand;
+        if (inVain === ADVANCES_IN_VAIN) return this.rest(stand);
         await this.sender.send([advance(pool, HASHES_PER_ADVANCE)]);
       } catch (error) {
         log.warn('advance failed', { error: nameOf(error) });
         // Someone is waiting for this money, so not only when the next round comes.
         if (++failures === ADVANCE_TRIES) return;
         // Longer each time: a node that is asked again at once keeps refusing.
-        const pause = (this.options.retryMs ?? 1_000) * 2 ** (failures - 1);
-        await new Promise((resolve) => setTimeout(resolve, pause));
+        await sleep((this.options.retryMs ?? 1_000) * 2 ** (failures - 1));
       }
     }
+  }
+
+  /** A node that is behind, or lies, would have it pay for ever for a tree that seems to stand still. */
+  private rest(tree: string): void {
+    const before = this.stuck?.tree === tree ? this.stuck.rest : REST_MS / 2;
+    const rest = Math.min(before * 2, LONGEST_REST_MS);
+    this.stuck = { tree, rest, until: this.now() + rest };
+    this.options.log.warn('the tree does not move', { restMs: rest });
   }
 
   private async tree(): Promise<TreeState> {
@@ -634,7 +624,6 @@ export class SolanaRelayer {
       this.fees(zeroAddress),
       payload.feeFromAmount > 0n ? this.fees(payload.mint) : undefined,
     ]);
-    const asked = (fees: SolanaFees) => fees.transaction + (withAccount ? fees.tokenAccount : 0n);
     if (payload.feeFromAmount > 0n && !inToken) {
       // Taking even one unit of it would need an account of its own, which no fee pays for.
       throw new RelayError('unsupported_transaction', 'this relayer takes no fee in this token', {
@@ -642,10 +631,10 @@ export class SolanaRelayer {
       });
     }
     // Refunds go to the recipient out of what the relayer is not paid, so they do not count.
-    if (payload.relayerFee >= asked(inSol!)) return;
-    if (inToken && payload.feeFromAmount >= asked(inToken)) return;
+    if (payload.relayerFee >= this.prices.least(zeroAddress, withAccount)) return;
+    if (inToken && payload.feeFromAmount >= this.prices.least(payload.mint, withAccount)) return;
     throw new RelayError('fee_too_low', 'the fee does not cover what this costs', {
-      requiredFee: asked(inToken ?? inSol!),
+      requiredFee: totalOf((inToken ?? inSol)!, withAccount),
     });
   }
 
@@ -721,15 +710,55 @@ export class SolanaRelayer {
     this.jobs.set(payment.job.id, payment);
   }
 
-  /** Its own balance, in base58 for a log or a health page. */
-  async status(): Promise<{ address: string; lamports: bigint; waiting: bigint }> {
-    const [lamports, tree] = await Promise.all([
-      this.options.rpc.balance(this.address),
-      this.tree(),
-    ]);
-    return { address: toBase58(this.address), lamports, waiting: tree.queued - tree.rootLeaves };
+  /** For the operator. The numbers are up to `maxAgeMs` old. */
+  health(maxAgeMs = HEALTH_FOR_MS): Promise<SolanaHealth> {
+    if (this.lastHealth && this.now() - this.lastHealth.at < maxAgeMs) {
+      return Promise.resolve(this.lastHealth.health);
+    }
+    return (this.askingHealth ??= this.askHealth().finally(() => (this.askingHealth = undefined)));
+  }
+
+  private async askHealth(): Promise<SolanaHealth> {
+    const { rpc, minBalance, log } = this.options;
+    const address = toBase58(this.address);
+    let health: SolanaHealth;
+    try {
+      const [lamports, tree, cost] = await Promise.all([
+        rpc.balance(this.address),
+        this.tree(),
+        this.prices.cost(),
+      ]);
+      const ready = lamports - cost >= minBalance;
+      if (ready !== this.wasReady) {
+        if (ready) log.info('it has enough SOL again');
+        else log.warn('it is short of SOL and takes nothing on');
+        this.wasReady = ready;
+      }
+      health = { ready, address, lamports, waiting: tree.queued - tree.rootLeaves };
+    } catch (error) {
+      log.warn('node trouble', { error: nameOf(error) });
+      health = { ready: false, address };
+    }
+    this.lastHealth = { at: this.now(), health };
+    return health;
+  }
+
+  /**
+   * What has to be done whether anybody asks for it or not. Call it often: each part shares one run with whoever else
+   * wants it, none waits for another, and none ever fails.
+   */
+  tick(): void {
+    void this.finish();
+    void this.closeOld();
+    void this.settleUnknown();
+    void this.prices.refresh();
+    void this.health(BALANCE_EVERY_MS);
   }
 }
+
+/** Everything about the tree that hashing changes. Notes that join the queue meanwhile do not count. */
+const standOf = ({ inserted, rootLeaves, rootCount }: TreeState): string =>
+  [inserted, rootLeaves, rootCount].join();
 
 const shownError = ({ code, message, details: { reason } }: RelayError) => ({
   code,

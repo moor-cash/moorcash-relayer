@@ -1,33 +1,32 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 
-import { solanaAddress, toBase58 } from '@moor/shielded/solana';
+import { SolanaNodeError, SolanaRpcError, solanaAddress, toBase58 } from '@moor/shielded/solana';
 import type { SolanaAddress } from '@moor/shielded/solana';
 import { hexToBytes, zeroAddress } from 'viem';
 
 import type { Logger } from '../log';
+import { isPaused } from '../pause';
 import { RateLimiter } from '../rate-limit';
 import { HTTP_STATUS, RelayError } from '../relayer';
-import type {
-  DepositRequest,
-  SolanaFees,
-  SolanaJob,
-  SolanaRelayRequest,
-  SolanaRelayer,
-} from './relayer';
+import { clientOf } from '../server';
+import type { SolanaFees } from './fees';
+import type { DepositRequest, SolanaJob, SolanaRelayRequest, SolanaRelayer } from './relayer';
 
 export interface SolanaServerOptions {
   relayer: SolanaRelayer;
   /** Named in every answer, so an app that talks to the wrong relayer finds out. */
   pool: SolanaAddress;
   chainId: number;
-  /** Tokens it takes its fee in, besides SOL. */
-  tokens: readonly SolanaAddress[];
+  /** Tokens it takes its fee in now, besides SOL. */
+  tokens: () => readonly SolanaAddress[];
   /** Transactions and deposits per client per minute. */
   relayRateLimit: number;
   readRateLimit: number;
   /** Reverse proxies in front, each of which adds one address to X-Forwarded-For. */
   trustProxyHops: number;
+  /** While this file exists, payments and deposits are refused with `paused`. */
+  pauseFile?: string | null;
   log: Logger;
 }
 
@@ -57,11 +56,13 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
   const { relayer, log } = options;
   const relayLimit = new RateLimiter(options.relayRateLimit);
   const readLimit = new RateLimiter(options.readRateLimit);
+  const paused = () => isPaused(options.pauseFile ?? null);
+  let isProxyKnown = options.trustProxyHops > 0;
 
   async function route(req: IncomingMessage, path: string, client: string): Promise<unknown> {
     if (req.method === 'GET') {
       if (path === PREFIX) return terms();
-      if (path === '/health') return { status: 'ok', ...(await relayer.status()) };
+      if (path === '/health') return health();
       const job = JOB.exec(path);
       const found = job && relayer.job(job[1]!);
       if (found) return shown(found);
@@ -71,6 +72,7 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
       );
     }
     if (req.method !== 'POST') throw new RelayError('method_not_allowed', 'use GET or POST');
+    if (paused()) throw new RelayError('paused', 'this relayer is paused; try another');
     if (path === `${PREFIX}/relay`)
       return shown(await relayer.relay(relayRequest(await json(req)), client));
     if (path === `${PREFIX}/deposit`) {
@@ -85,9 +87,15 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
     throw new RelayError('not_found', 'not found');
   }
 
+  async function health() {
+    const { ready, ...numbers } = await relayer.health();
+    const status = ready && !paused() ? 'ok' : 'degraded';
+    return { status, ready, ...(paused() && { paused: true }), ...numbers };
+  }
+
   async function terms() {
     const fees: Record<string, SolanaFees> = {};
-    for (const mint of [zeroAddress, ...options.tokens]) {
+    for (const mint of [zeroAddress, ...options.tokens()]) {
       const asked = await relayer.fees(mint);
       if (asked) fees[toBase58(mint)] = asked;
     }
@@ -100,10 +108,15 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
     };
   }
 
-  /** Everything a request can go wrong with happens in here, so that it ends as an answer and never as an exception. */
-  // Async, so that whatever is thrown in here becomes an answer.
+  /** Everything a request can go wrong with is thrown in here. It is async, so all of that becomes an answer. */
   async function handle(req: IncomingMessage): Promise<unknown> {
     const client = clientOf(req, options.trustProxyHops);
+    if (!isProxyKnown && req.headers['x-forwarded-for'] !== undefined) {
+      isProxyKnown = true;
+      log.warn(
+        'a proxy is in front: until RELAYER_TRUST_PROXY_HOPS counts it, all share one limit',
+      );
+    }
     const seconds = (req.method === 'POST' ? relayLimit : readLimit).take(client);
     if (seconds > 0) {
       throw new RelayError('rate_limited', 'too many requests; try again later', {
@@ -122,6 +135,9 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
     handle(req)
       .catch((error: unknown) => {
         if (error instanceof RelayError) return error;
+        if (error instanceof SolanaNodeError || error instanceof SolanaRpcError) {
+          return new RelayError('unavailable', 'no node of the network answers; try again');
+        }
         log.error('unhandled', { error: error instanceof Error ? error.name : 'unknown' });
         return new RelayError('internal', 'internal error');
       })
@@ -166,15 +182,6 @@ function pathOf(req: IncomingMessage): string {
   // Longer than any path here, and a long one is dear to clean up.
   if (path.length > MAX_PATH) throw new RelayError('not_found', 'not found');
   return path.replace(/\/+$/, '');
-}
-
-/** The client's address, for the rate limit and its share of the envelopes: the last one a trusted proxy added. */
-function clientOf(req: IncomingMessage, hops: number): string {
-  const forwarded = String(req.headers['x-forwarded-for'] ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return (hops > 0 ? forwarded.at(-hops) : undefined) ?? req.socket.remoteAddress ?? 'unknown';
 }
 
 async function json(req: IncomingMessage): Promise<Record<string, unknown>> {

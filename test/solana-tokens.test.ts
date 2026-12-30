@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 
 import { createLogger } from '../src/log';
 import { SolanaRelayer } from '../src/solana/relayer';
-import type { TokenPrice } from '../src/solana/relayer';
+import type { TokenPrice } from '../src/solana/fees';
 import {
   FakeNode,
   NOW,
