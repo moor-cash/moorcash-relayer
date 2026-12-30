@@ -27,6 +27,7 @@ export interface SolanaServerOptions {
 
 /** A payload with the longest route is under 5,000 bytes, twice that in hex, and its accounts come on top. */
 const MAX_BODY_BYTES = 32_768;
+const MAX_PATH = 200;
 const PREFIX = '/v1/solana';
 const JOB = new RegExp(`^${PREFIX}/jobs/([0-9a-f]{32})$`);
 
@@ -37,6 +38,12 @@ const HEADERS = {
   'referrer-policy': 'no-referrer',
   // Any page may call a relayer; no cookies or credentials are ever accepted, so a wildcard is safe.
   'access-control-allow-origin': '*',
+};
+const PREFLIGHT_HEADERS = {
+  ...HEADERS,
+  'access-control-allow-methods': 'GET, POST, OPTIONS',
+  'access-control-allow-headers': 'content-type',
+  'access-control-max-age': '86400',
 };
 
 /** The HTTP API of the Solana relayer. Like the other one it logs no address, header or body. */
@@ -82,38 +89,32 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
     };
   }
 
-  const server = createServer((req, res) => {
-    const path = new URL(req.url ?? '/', 'http://relayer').pathname.replace(/\/+$/, '');
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204, {
-        ...HEADERS,
-        'access-control-allow-methods': 'GET, POST, OPTIONS',
-        'access-control-allow-headers': 'content-type',
-        'access-control-max-age': '86400',
-      });
-      res.end();
-      return;
-    }
+  /** Everything a request can go wrong with happens in here, so that it ends as an answer and never as an exception. */
+  async function handle(req: IncomingMessage, res: ServerResponse): Promise<unknown> {
     const seconds = (req.method === 'POST' ? relayLimit : readLimit).take(
       clientOf(req, options.trustProxyHops),
     );
     if (seconds > 0) {
       res.setHeader('retry-after', String(seconds));
-      answer(res, new RelayError('rate_limited', 'too many requests; try again later'));
+      throw new RelayError('rate_limited', 'too many requests; try again later');
+    }
+    return route(req, pathOf(req));
+  }
+
+  const server = createServer((req, res) => {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, PREFLIGHT_HEADERS);
+      res.end();
       return;
     }
-    route(req, path).then(
-      (body) => answer(res, body),
-      (error: unknown) => {
-        if (!(error instanceof RelayError)) {
-          log.error('unhandled', { error: error instanceof Error ? error.name : 'unknown' });
-        }
-        answer(
-          res,
-          error instanceof RelayError ? error : new RelayError('internal', 'internal error'),
-        );
-      },
-    );
+    handle(req, res)
+      .catch((error: unknown) => {
+        if (error instanceof RelayError) return error;
+        log.error('unhandled', { error: error instanceof Error ? error.name : 'unknown' });
+        return new RelayError('internal', 'internal error');
+      })
+      .then((body) => answer(res, body))
+      .catch(() => res.destroy());
   });
   server.headersTimeout = 10_000;
   server.requestTimeout = 60_000;
@@ -137,6 +138,19 @@ function answer(res: ServerResponse, body: unknown) {
       typeof value === 'bigint' ? value.toString() : value,
     ),
   );
+}
+
+/** The path that was asked for. A request line can hold anything, also what is no address at all. */
+function pathOf(req: IncomingMessage): string {
+  let path: string;
+  try {
+    path = new URL(req.url ?? '/', 'http://relayer').pathname;
+  } catch {
+    throw new RelayError('bad_request', 'the request line names no path');
+  }
+  // Longer than any path here, and a long one is dear to clean up.
+  if (path.length > MAX_PATH) throw new RelayError('not_found', 'not found');
+  return path.replace(/\/+$/, '');
 }
 
 /** The client's address, for the rate limit only: the last one a trusted proxy added. */
