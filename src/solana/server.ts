@@ -110,6 +110,9 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
       pool: toBase58(options.pool),
       relayer: toBase58(relayer.address),
       fees,
+      middles: Object.fromEntries(
+        [...relayer.middles].map(([mint, addresses]) => [toBase58(mint), addresses.map(toBase58)]),
+      ),
     };
   }
 

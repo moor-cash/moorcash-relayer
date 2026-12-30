@@ -10,6 +10,7 @@ import {
   createTokenAccount,
   decodePayload,
   isOnCurve,
+  openVault,
   swapAccounts,
   toBase58,
   tokenAccountOf,
@@ -34,6 +35,8 @@ import { ENVELOPE_HEADER, Envelopes, NotWrittenError, ownedBy } from './envelope
 import type { EnvelopeRequest, PreparedEnvelope } from './envelopes';
 import { Failures } from './failures';
 import { Fees, totalOf } from './fees';
+import type { Extras } from './fees';
+import { Middles } from './middles';
 import type { SolanaFees, TokenPrice } from './fees';
 import { outcomeOf } from './outcome';
 import type { ProofCheck } from './proof';
@@ -57,6 +60,8 @@ export interface SolanaRelayerOptions {
   minBalance: bigint;
   /** For a swap that has to be written down before the network can try it. */
   checkProof: ProofCheck;
+  /** Tokens it keeps an account for, so that swaps can go through them. */
+  middles?: readonly SolanaAddress[];
   log: Logger;
   now?: () => number;
   /** The pause before asking a node again that refused while notes wait for their root. */
@@ -122,6 +127,8 @@ const HEALTH_FOR_MS = 15_000;
 const BALANCE_EVERY_MS = 60_000;
 /** Deposits nobody has finished yet hold one part in so many of its SOL at most. */
 const DEPOSITS_SHARE = 5n;
+/** How often it looks whether the accounts between two pools are still fit. */
+const BETWEEN_EVERY_MS = 60_000;
 const JOB_TTL_MS = 60 * 60_000;
 /** The answer waits this long for the payment to land, so most callers never have to ask again. */
 const ANSWER_MS = 1_500;
@@ -164,6 +171,8 @@ export class SolanaRelayer {
   private readonly now: () => number;
   private readonly prices: Fees;
   private readonly tree: Tree;
+  private readonly between: Middles;
+  private lookedBetween = 0;
   private settling: Promise<void> | undefined;
   private lastHealth: { at: number; health: SolanaHealth } | undefined;
   private askingHealth: Promise<SolanaHealth> | undefined;
@@ -179,11 +188,21 @@ export class SolanaRelayer {
     const shared = { rpc, pool, log, sender: this.sender, now: this.now };
     this.envelopes = new Envelopes(shared);
     this.tree = new Tree({ ...shared, retryMs: options.retryMs ?? 1_000 });
+    this.between = new Middles({
+      ...shared,
+      authority: pool.scratch,
+      mints: options.middles ?? [],
+    });
   }
 
   /** What it asks now in `mint`, or undefined when it takes no fee in it. */
   fees(mint: SolanaAddress): Promise<SolanaFees | undefined> {
     return this.prices.in(mint);
+  }
+
+  /** By token, the accounts a swap can go through it with. */
+  get middles(): ReadonlyMap<SolanaAddress, readonly SolanaAddress[]> {
+    return this.between.usable;
   }
 
   job(id: string): SolanaJob | undefined {
@@ -283,8 +302,15 @@ export class SolanaRelayer {
     const pool = this.poolFor(payload);
     this.checkDeadline(payload);
     const { tokenProgram = TOKEN_PROGRAM, tokenProgramOut = TOKEN_PROGRAM } = request;
-    const { before, paidByUser } = await this.tokenAccounts(payload, tokenProgram);
-    await this.checkFee(payload, paidByUser);
+    const [accountsBefore, vault] = await Promise.all([
+      this.tokenAccounts(payload, tokenProgram),
+      payload.swap && this.missingVault(pool, payload.swap.mintOut, tokenProgramOut),
+    ]);
+    const before = [...accountsBefore.before, ...(vault ?? [])];
+    await this.checkFee(payload, {
+      tokenAccount: accountsBefore.paidByUser,
+      vault: !!vault?.length,
+    });
     const accounts = this.accountsOf(pool, request, payload, tokenProgram, tokenProgramOut);
     const position = before.length;
     const isSwap = payload.swap !== undefined;
@@ -420,10 +446,12 @@ export class SolanaRelayer {
     const pool = this.poolFor(payload);
     const payer = depositor ?? this.address;
     // The relayer stands in for a depositor nobody has named, and may never have had this token.
-    const before =
+    const itself =
       depositor || payload.mint === zeroAddress
         ? []
         : [createTokenAccount(payer, payer, payload.mint, tokenProgram)];
+    const vault = await this.missingVault(pool, payload.mint, tokenProgram, payer);
+    const before = [...itself, ...vault];
     const accounts = transactAccounts(pool, payer, payload, tokenProgram);
     const error = await this.sender.trial([...before, transact(pool, accounts, bytes)], payer);
     if (error === null) return;
@@ -550,7 +578,7 @@ export class SolanaRelayer {
   }
 
   /** The fee has to cover the cost, wherever the transaction takes it from. */
-  private async checkFee(payload: DecodedPayload, withAccount: boolean): Promise<void> {
+  private async checkFee(payload: DecodedPayload, extras: Extras): Promise<void> {
     const [inSol, inToken] = await Promise.all([
       this.fees(zeroAddress),
       payload.feeFromAmount > 0n ? this.fees(payload.mint) : undefined,
@@ -562,10 +590,10 @@ export class SolanaRelayer {
       });
     }
     // Refunds go to the recipient out of what the relayer is not paid, so they do not count.
-    if (payload.relayerFee >= this.prices.least(zeroAddress, withAccount)) return;
-    if (inToken && payload.feeFromAmount >= this.prices.least(payload.mint, withAccount)) return;
+    if (payload.relayerFee >= this.prices.least(zeroAddress, extras)) return;
+    if (inToken && payload.feeFromAmount >= this.prices.least(payload.mint, extras)) return;
     throw new RelayError('fee_too_low', 'the fee does not cover what this costs', {
-      requiredFee: totalOf((inToken ?? inSol)!, withAccount),
+      requiredFee: totalOf((inToken ?? inSol)!, extras),
     });
   }
 
@@ -594,6 +622,18 @@ export class SolanaRelayer {
       before: owners.map((owner) => createTokenAccount(this.address, owner, mint, tokenProgram)),
       paidByUser: paysOut && !theirs,
     };
+  }
+
+  /** What makes the vault of a token the pool has never had. Nothing once a payment in the token has landed. */
+  private async missingVault(
+    pool: PoolAccounts,
+    mint: SolanaAddress,
+    tokenProgram?: SolanaAddress,
+    payer = this.address,
+  ): Promise<Instruction[]> {
+    if (this.tokens.has(mint)) return [];
+    const [isThere] = await ownedBy(this.options.rpc, pool.ref.program, [pool.vault(mint).vault]);
+    return isThere ? [] : [openVault(pool, payer, mint, tokenProgram)];
   }
 
   private accountsOf(
@@ -684,6 +724,13 @@ export class SolanaRelayer {
     void this.settleUnknown();
     void this.prices.refresh();
     void this.health(BALANCE_EVERY_MS);
+    this.lookBetween();
+  }
+
+  private lookBetween(): void {
+    if (this.now() - this.lookedBetween < BETWEEN_EVERY_MS) return;
+    this.lookedBetween = this.now();
+    void this.between.refresh();
   }
 }
 

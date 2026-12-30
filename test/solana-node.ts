@@ -136,7 +136,9 @@ export const customError = (code: number, instruction = 0) => ({
 export class FakeNode implements Partial<SolanaRpc> {
   readonly sent: Uint8Array[] = [];
   /** Accounts that exist, besides the tree. */
-  readonly present = new Map<SolanaAddress, AccountInfo>();
+  readonly present = new Map<SolanaAddress, AccountInfo>([
+    [samplePool().vault(USDC).vault, { lamports: 1n, owner: PROGRAM, data: new Uint8Array(152) }],
+  ]);
   funds = 5_000_000_000n;
   /** Far below the real rents: the samples were proved with fees of 40,000 lamports and 5,000 units of USDC. */
   emptyRent = 1_000n;

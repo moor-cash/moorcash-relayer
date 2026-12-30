@@ -1,4 +1,10 @@
-import { PoolAccounts, SYSTEM_PROGRAM, tokenAccountOf } from '@moor/shielded/solana';
+import {
+  PoolAccounts,
+  SYSTEM_PROGRAM,
+  decodePayload,
+  encodePayload,
+  tokenAccountOf,
+} from '@moor/shielded/solana';
 import type { SolanaRpc } from '@moor/shielded/solana';
 import { zeroAddress } from 'viem';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -11,6 +17,7 @@ import {
   NOW,
   USDC,
   another,
+  fieldElement,
   isPayment,
   keyOf,
   samplePool,
@@ -123,5 +130,55 @@ describe('a token the relayer takes no fee in', () => {
     node.trial = () => 'InvalidAccountForFee';
     await expect(relayer.relay(sampleSwap())).rejects.toBeDefined();
     expect(vaults.size).toBe(0);
+  });
+});
+
+describe('a token the pool has not had before', () => {
+  const vault = samplePool().vault(USDC);
+  const swap = (terms = {}) => {
+    const { payload, accounts } = sampleSwap();
+    const { swap: sides, ...rest } = decodePayload(payload);
+    const { route } = sides!;
+    const whole = {
+      ...{ ...route },
+      accounts: accounts.map(({ address }, i) => ({ address, ...route.flags[i]! })),
+    };
+    const changed = encodePayload({
+      ...{ ...rest, nullifiers: Array.from({ length: 3 }, fieldElement), ...terms },
+      swap: { ...sides!, route: whole },
+    });
+    return relayer.relay({ payload: changed, accounts });
+  };
+
+  it('gets its vault in front of the first swap that buys it, and that swap pays for it', async () => {
+    await swap();
+    const usual = node.payments.at(-1)!.length;
+    node.present.delete(vault.vault);
+    start();
+    const { transaction, vault: extra } = (await relayer.fees(zeroAddress))!;
+    expect(extra).toBe((await node.rent(152)) + (await node.rent(165)));
+    await expect(
+      swap({ relayerFee: transaction + extra - 1n, feeFromAmount: 0n }),
+    ).rejects.toMatchObject({
+      code: 'fee_too_low',
+      details: { requiredFee: transaction + extra },
+    });
+    expect(node.payments).toHaveLength(1);
+    await swap({ relayerFee: transaction + extra, feeFromAmount: 0n });
+    // One more instruction, whose accounts but one are in the swap anyway.
+    const more = node.payments.at(-1)!.length - usual;
+    expect(more).toBeGreaterThan(8);
+    expect(more).toBeLessThan(80);
+  });
+
+  it('gets it from the first deposit too, which the wallet pays for', async () => {
+    const tried: number[] = [];
+    node.trial = (transaction) => (tried.push(transaction.length), null);
+    const deposit = () => another('deposit-sol', { mint: USDC });
+    const depositor = keyOf('a wallet').address;
+    await relayer.prepareDeposit(deposit(), { depositor });
+    node.present.delete(vault.vault);
+    await relayer.prepareDeposit(deposit(), { depositor });
+    expect(tried[1]).toBeGreaterThan(tried[0]!);
   });
 });

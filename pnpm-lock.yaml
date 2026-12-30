@@ -9,11 +9,11 @@ importers:
   .:
     dependencies:
       '@moor/contracts':
-        specifier: link:../wt-sol-live/packages/contracts
-        version: link:../wt-sol-live/packages/contracts
+        specifier: link:../wt-sol-next/packages/contracts
+        version: link:../wt-sol-next/packages/contracts
       '@moor/shielded':
-        specifier: link:../wt-sol-live/packages/shielded
-        version: link:../wt-sol-live/packages/shielded
+        specifier: link:../wt-sol-next/packages/shielded
+        version: link:../wt-sol-next/packages/shielded
       '@noble/curves':
         specifier: 1.9.1
         version: 1.9.1

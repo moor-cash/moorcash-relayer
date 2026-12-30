@@ -1,7 +1,15 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { solanaChain } from '@moor/shielded';
-import { PoolAccounts, loadPool, solanaRpc, solanaSource, toBase58 } from '@moor/shielded/solana';
+import {
+  PoolAccounts,
+  WRAPPED_SOL,
+  loadPool,
+  solanaRpc,
+  solanaSource,
+  toBase58,
+} from '@moor/shielded/solana';
+import { LISTED_TOKENS } from '@moor/shielded/solana-tokens';
 
 import { ConfigError } from '../config';
 import { createLogger } from '../log';
@@ -9,6 +17,7 @@ import type { Logger } from '../log';
 import { loadSolanaConfig } from './config';
 import type { SolanaConfig } from './config';
 import { History } from './history';
+import { MarketPrices, readMarket } from './market';
 import { Prices } from './prices';
 import { proofCheck } from './proof';
 import { nameOf } from './refusal';
@@ -44,15 +53,25 @@ async function main(): Promise<void> {
     },
   );
   const pool = new PoolAccounts(ref);
+  const market = new MarketPrices();
+  const lookAtMarket = () =>
+    readMarket(LISTED_TOKENS, (addresses) => rpc.accounts(addresses)).then(
+      (list) => market.take(list),
+      (error: unknown) => log.warn('the market cannot be read', { error: nameOf(error) }),
+    );
+  await lookAtMarket();
   const relayer = new SolanaRelayer({
     rpc,
     pool,
     secret: config.secret,
-    price: (mint) => Promise.resolve(prices.of(mint)),
+    // What its operator says goes before what the market does.
+    price: (mint) => Promise.resolve(prices.of(mint) ?? market.of(mint)),
     marginBps: config.marginBps,
     priorityFee: config.priorityFee,
     minBalance: config.minBalance,
     checkProof: proofCheck(state),
+    // Only where there are pools to go through.
+    middles: market.mints.length > 0 ? [WRAPPED_SOL, LISTED_TOKENS[0]!.mint] : [],
     log,
   });
   // Envelopes from before a restart are found now rather than by the first person who needs one.
@@ -70,14 +89,17 @@ async function main(): Promise<void> {
     history,
     pool: ref.pool,
     chainId: Number(state.chainId),
-    tokens: () => prices.mints,
+    tokens: () => [...new Set([...prices.mints, ...market.mints])],
     relayRateLimit: config.relayRateLimit,
     readRateLimit: config.readRateLimit,
     trustProxyHops: config.trustProxyHops,
     pauseFile: config.pauseFile,
     log,
   });
-  setInterval(() => prices.refresh(), PRICES_EVERY_MS).unref();
+  setInterval(() => {
+    prices.refresh();
+    void lookAtMarket();
+  }, PRICES_EVERY_MS).unref();
   void lookAfter(relayer);
   void follow(history, log);
   server.listen(config.port, config.host, () => {

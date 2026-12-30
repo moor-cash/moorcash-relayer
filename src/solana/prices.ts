@@ -119,7 +119,7 @@ function readList(path: string): { list: PriceList; writtenAt: number } {
   return { list: pricesFrom(text), writtenAt };
 }
 
-function isFarFrom(a: TokenPrice, b: TokenPrice): boolean {
+export function isFarFrom(a: TokenPrice, b: TokenPrice): boolean {
   const [one, other] = [a.lamports * b.units, b.lamports * a.units];
   return one > other * MOST_CHANGE || other > one * MOST_CHANGE;
 }

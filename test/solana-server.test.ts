@@ -25,6 +25,7 @@ import {
   another,
   changed,
   customError,
+  keyOf,
   littleU64,
   sample,
   samplePool,
@@ -107,6 +108,18 @@ const settled = (id: string) =>
     expect(job.status).not.toBe('sending');
     return job;
   });
+
+describe('what an app reads first', () => {
+  it('names the accounts a swap can go through a third token with', async () => {
+    await listen();
+    expect(await (await read()).json()).toMatchObject({ middles: {} });
+    const account = keyOf('between').address;
+    vi.spyOn(relayer, 'middles', 'get').mockReturnValue(new Map([[USDC, [account]]]));
+    expect(await (await read()).json()).toMatchObject({
+      middles: { [toBase58(USDC)]: [toBase58(account)] },
+    });
+  });
+});
 
 describe('the history of the pool', () => {
   const page = {

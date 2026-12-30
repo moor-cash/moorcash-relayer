@@ -1,4 +1,4 @@
-import { SolanaNodeError, TOKEN_ACCOUNT_BYTES } from '@moor/shielded/solana';
+import { SolanaNodeError, TOKEN_ACCOUNT_BYTES, VAULT_BYTES } from '@moor/shielded/solana';
 import type { SolanaAddress, SolanaRpc } from '@moor/shielded/solana';
 import { zeroAddress } from 'viem';
 
@@ -17,6 +17,14 @@ export interface SolanaFees {
   transaction: bigint;
   /** On top, when the recipient has no account for the token yet. */
   tokenAccount: bigint;
+  /** On top, for the first swap that buys a token the pool has never had. */
+  vault: bigint;
+}
+
+/** What has to be made in front of a payment, at the expense of whoever pays. */
+export interface Extras {
+  tokenAccount?: boolean;
+  vault?: boolean;
 }
 
 export interface FeeOptions {
@@ -73,16 +81,17 @@ export class Fees {
     const fees = {
       transaction: inToken(await this.cost()),
       tokenAccount: inToken(tokenAccount),
+      vault: inToken(tokenAccount + (await this.rentOf(VAULT_BYTES))),
     };
     this.remember(mint, fees);
     return fees;
   }
 
   /** The least of what it asked in the last minutes. `in` has to be asked first. */
-  least(mint: SolanaAddress, withAccount: boolean): bigint {
+  least(mint: SolanaAddress, extras: Extras): bigint {
     const asked = (this.quotes.get(mint) ?? [])
       .filter(({ until }) => until > this.options.now())
-      .map(({ fees }) => totalOf(fees, withAccount));
+      .map(({ fees }) => totalOf(fees, extras));
     return asked.reduce((least, fee) => (fee < least ? fee : least));
   }
 
@@ -143,5 +152,7 @@ export class Fees {
   }
 }
 
-export const totalOf = ({ transaction, tokenAccount }: SolanaFees, withAccount: boolean): bigint =>
-  transaction + (withAccount ? tokenAccount : 0n);
+export const totalOf = (fees: SolanaFees, extras: Extras): bigint =>
+  fees.transaction +
+  (extras.tokenAccount ? fees.tokenAccount : 0n) +
+  (extras.vault ? fees.vault : 0n);
