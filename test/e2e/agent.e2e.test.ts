@@ -161,7 +161,8 @@ it('runs a relayer from an unlisted wallet to a listed, staked one', async () =>
     }),
   );
   await until('the top-up', async () => (await state()).staked > 95n * UNIT);
-  expect(said('stake_burned_down')).toBe(true);
+  // The agent writes it down once its order is answered, a moment after the chain shows it.
+  await until('the note about it', () => said('stake_burned_down'));
   expect(said('stake_below_minimum')).toBe(false);
   expect((await state()).staked).toBe(95n * UNIT + DAILY_LIMIT);
 

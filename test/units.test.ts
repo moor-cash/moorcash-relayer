@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import { SimulationError, simulationFailure } from '../src/chain';
 import { ConfigError, loadConfig } from '../src/config';
+import { LISTED_POOLS } from '../src/list/pools';
 import { createLogger } from '../src/log';
 import { openingFees } from '../src/opening';
 import { RateLimiter } from '../src/rate-limit';
@@ -37,6 +38,49 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ ...baseEnv(), RELAYER_31337_ROUTER: 'nope' })).toThrow(/ROUTER/);
   });
 
+  it('builds the lists of the pools on the other chains from nodes that search old logs', () => {
+    for (const [chainId, known] of LISTED_POOLS) {
+      const env = Object.fromEntries(
+        Object.entries(baseEnv()).map(([name, value]) => [
+          name.replace('31337', String(chainId)),
+          value,
+        ]),
+      );
+      const { chains } = loadConfig({
+        ...env,
+        RELAYER_CHAINS: String(chainId),
+        [`RELAYER_${chainId}_POOLS`]: known.pool.toLowerCase(),
+      });
+      expect(chains.get(chainId)!.list).toEqual(known);
+      for (const node of known.nodes ?? []) expect(new URL(node).protocol).toBe('https:');
+    }
+    expect([...LISTED_POOLS.keys()].sort((a, b) => a - b)).toEqual([1, 56, 4_663, 8_453]);
+  });
+
+  it('knows whose short list to build, and is told otherwise by one line', () => {
+    const pool = '0x00000000333a85a114daE0eC29c4A626caEcd1bd';
+    const robinhood = Object.fromEntries(
+      Object.entries(baseEnv()).map(([name, value]) => [name.replace('31337', '4663'), value]),
+    );
+    const env = { ...robinhood, RELAYER_CHAINS: '4663', RELAYER_4663_POOLS: pool };
+    const list = (more: Record<string, string>) =>
+      loadConfig({ ...env, ...more }).chains.get(4663)!.list;
+    expect(list({})).toEqual({
+      pool,
+      forwarder: '0xB33e6b2CF664b53870C94F6414Fc2Bd20214fe4C',
+      firstBlock: 144_984_531,
+      behind: 33_000,
+    });
+    expect(list({ RELAYER_4663_LIST: 'off' })).toBeNull();
+    expect(list({ RELAYER_4663_POOLS: POOL })).toBeNull();
+    const forwarder = '0x00000000000000000000000000000000000000AA';
+    expect(list({ RELAYER_4663_LIST: `${forwarder},7,20` })).toEqual({
+      ...{ pool, forwarder, firstBlock: 7, behind: 20 },
+    });
+    for (const bad of ['on', `${forwarder},7`, 'nope,7,20', `${forwarder},x,20`])
+      expect(() => list({ RELAYER_4663_LIST: bad })).toThrow(/LIST/);
+  });
+
   it('reads chains, pools, fees and defaults', () => {
     const env: Record<string, string | undefined> = baseEnv();
     const config = loadConfig(env);
@@ -52,6 +96,7 @@ describe('loadConfig', () => {
       maxGasPrice: 50_000_000_000n,
       minBalance: 0n,
       swapMarginBps: 10,
+      list: null,
     });
     expect(config).toMatchObject({
       host: '127.0.0.1',

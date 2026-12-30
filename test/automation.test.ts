@@ -7,14 +7,16 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createPublicClient, keccak256 } from 'viem';
-import type { Hex } from 'viem';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createPublicClient, keccak256, parseTransaction } from 'viem';
+import type { Hex, PublicClient } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { RelayerLink } from '../src/agent/link';
 import type { Peer } from '../src/agent/link';
 import { SimulationError, viemBackend } from '../src/chain';
 import { carryOut } from '../src/orders';
+import { Outbox } from '../src/outbox';
 import type { OrderHandlers } from '../src/orders';
 import * as registry from '../src/registry';
 import type { RegistryContext } from '../src/registry';
@@ -76,12 +78,41 @@ describe('RpcPool', () => {
     expect(up.asked).toHaveLength(2);
   });
 
+  it('waits a moment and asks again when every endpoint has too many questions', async () => {
+    let turnedAway = 0;
+    const full = await rpc(() => (turnedAway++ < 2 ? 429 : { result: '0x7' }));
+    const fuller = await rpc(() => 429);
+    const client = clientOf(new RpcPool([fuller.url, full.url]));
+    expect(await client.getBlockNumber()).toBe(7n);
+    expect(full.asked).toHaveLength(3);
+  });
+
   it('takes a refusal as the answer instead of shopping for another', async () => {
     const refuses = await rpc(() => ({ error: { code: 3, message: 'execution reverted' } }));
     const other = await rpc(() => ({ result: '0x' }));
     const client = clientOf(new RpcPool([refuses.url, other.url]));
     await expect(client.call({ to: RELAYER })).rejects.toThrow(/reverted/);
     expect(other.asked).toEqual([]);
+  });
+
+  it('offers up to twice the base fee, so that a jump in the price leaves nothing waiting', async () => {
+    const answers: Record<string, Answer> = {
+      eth_gasPrice: { result: '0xb' },
+      eth_maxPriorityFeePerGas: { result: '0x1' },
+      eth_getBlockByNumber: {
+        result: { number: '0x1', baseFeePerGas: '0xa', transactions: [], timestamp: '0x1' },
+      },
+    };
+    const node = await rpc((method) => answers[method] ?? 503);
+    const backend = viemBackend(
+      { ...chainConfig, chainId: 31337, rpcUrls: [node.url] },
+      `0x${'11'.repeat(32)}`,
+    );
+    expect(await backend.fees()).toEqual({
+      gasPrice: 11n,
+      maxFeePerGas: 21n,
+      maxPriorityFeePerGas: 1n,
+    });
   });
 
   const BROKEN: [string, Answer][] = [
@@ -151,6 +182,16 @@ describe('RpcPool', () => {
     expect(other.asked).toEqual([]);
   });
 
+  it('asks the one with too many questions again when the others are down', async () => {
+    let turnedAway = 0;
+    const down = await rpc(() => 503);
+    const full = await rpc(() => (turnedAway++ < 1 ? 429 : { result: '0x7' }));
+    const client = clientOf(new RpcPool([full.url, down.url]));
+    expect(await client.getBlockNumber({ cacheTime: 0 })).toBe(7n);
+    // Once is enough for one that is down.
+    expect(down.asked).toHaveLength(1);
+  });
+
   it('counts a transaction as sent when the endpoint that failed had passed it on', async () => {
     const raw: Hex = '0x02f0';
     const flaky = await rpc(() => 502);
@@ -217,8 +258,359 @@ describe('RpcPool', () => {
 
     it('goes to the next node when one breaks down', async () => {
       const { hash, raw } = await send(false, brokeDown, { result: TX });
-      expect(hash).toBe(TX);
+      expect(hash).toBe(keccak256(raw[0]!));
       expect(raw).toHaveLength(2);
+    });
+
+    it('is sent once the node has room again, and only then', async () => {
+      const raw: Hex[] = [];
+      let turnedAway = 0;
+      const { url } = await rpc((method, params) => {
+        if (method === 'eth_getTransactionCount') return { result: '0x5' };
+        if (turnedAway++ < 2) return 429;
+        if (method !== 'eth_sendRawTransaction') return { result: null };
+        raw.push(params[0] as Hex);
+        return { result: keccak256(params[0] as Hex) };
+      });
+      const backend = viemBackend(
+        { ...chainConfig, chainId: 31337, rpcUrls: [url, url] },
+        `0x${'11'.repeat(32)}`,
+      );
+      const hash = await backend.send({ to: RELAYER, data: '0x1234', pool: RELAYER }, 100_000n, {
+        maxFeePerGas: 10n,
+        maxPriorityFeePerGas: 1n,
+      });
+      expect(raw.map((tx) => keccak256(tx))).toEqual([hash]);
+    });
+
+    describe('right after another', () => {
+      /** A node that counts what it took in only after a while, unless `counted` says otherwise. */
+      async function burst(times: number, count = () => 5) {
+        const raw: Hex[] = [];
+        const { url, asked } = await rpc((method, params) => {
+          if (method === 'eth_getTransactionCount') return { result: `0x${count().toString(16)}` };
+          if (method !== 'eth_sendRawTransaction') return { result: null };
+          const { nonce } = parseTransaction(params[0] as Hex);
+          if (nonce! < count()) return { error: { code: -32000, message: 'nonce too low' } };
+          raw.push(params[0] as Hex);
+          return { result: keccak256(params[0] as Hex) };
+        });
+        const backend = viemBackend(
+          { ...chainConfig, chainId: 31337, rpcUrls: [url] },
+          `0x${'11'.repeat(32)}`,
+        );
+        const send = () =>
+          backend.send({ to: RELAYER, data: '0x1234', pool: RELAYER }, 100_000n, {
+            maxFeePerGas: 10n,
+            maxPriorityFeePerGas: 1n,
+          });
+        for (let i = 0; i < times; i++) await send();
+        const nonces = () => raw.map((tx) => parseTransaction(tx).nonce);
+        return { send, nonces, asked };
+      }
+
+      it('gets the next number, though the node has yet to count the one before', async () => {
+        const { nonces, asked } = await burst(4);
+        expect(nonces()).toEqual([5, 6, 7, 8]);
+        // Once more after the first, which may have filled a gap from before a restart.
+        expect(asked.filter((method) => method === 'eth_getTransactionCount')).toHaveLength(2);
+      });
+
+      it('is sent with the right number when the wallet sent something else in between', async () => {
+        let counted = 5;
+        const { send, nonces } = await burst(1, () => counted);
+        // Its own 5, and a stake transaction with 6.
+        counted = 7;
+        await send();
+        expect(nonces()).toEqual([5, 7]);
+      });
+
+      it('hands in one that was lost again, once the node had its time to count it', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        onTestFinished(() => void vi.useRealTimers());
+        const { send, nonces } = await burst(1);
+        vi.setSystemTime(Date.now() + 10_000);
+        await send();
+        expect(nonces()).toEqual([5, 5, 6]);
+      });
+    });
+
+    describe('that gets lost', () => {
+      const price = { maxFeePerGas: 10n, maxPriorityFeePerGas: 1n };
+      /**
+       * A node that takes in any number from its count on and mines only numbers in a row. `lose` answers for the sends
+       * it names, by their place in the order they came.
+       */
+      async function chainWith(lose: (nth: number) => Answer | null, ...others: string[]) {
+        const pool = new Map<number, Hex>();
+        const mined: Hex[] = [];
+        const state = { sends: 0, full: false, oddReceipts: [] as Answer[] };
+        const { url } = await rpc((method, params) => {
+          if (state.full) return 429;
+          if (method === 'eth_getTransactionCount')
+            return { result: `0x${mined.length.toString(16)}` };
+          if (method === 'eth_blockNumber') return { result: '0x10' };
+          if (method === 'eth_getTransactionReceipt') {
+            const odd = state.oddReceipts.shift();
+            if (odd) return odd;
+            const at = mined.indexOf(params[0] as Hex);
+            const receipt = {
+              status: '0x1',
+              blockNumber: '0x10',
+              gasUsed: '0x1',
+              effectiveGasPrice: '0x1',
+            };
+            return { result: at < 0 ? null : { ...receipt, transactionHash: params[0], logs: [] } };
+          }
+          if (method === 'eth_getTransactionByHash') {
+            const there =
+              mined.includes(params[0] as Hex) || [...pool.values()].includes(params[0] as Hex);
+            return { result: there ? { hash: params[0], type: '0x2' } : null };
+          }
+          if (method !== 'eth_sendRawTransaction') return { result: null };
+          const lost = lose(state.sends++);
+          if (lost) return lost;
+          const raw = params[0] as Hex;
+          const nonce = parseTransaction(raw).nonce ?? 0;
+          if (nonce < mined.length) return { error: { code: -32000, message: 'nonce too low' } };
+          if (pool.has(nonce)) return { error: { code: -32000, message: 'already known' } };
+          pool.set(nonce, keccak256(raw));
+          for (let next = pool.get(mined.length); next; next = pool.get(mined.length)) {
+            pool.delete(mined.length);
+            mined.push(next);
+          }
+          return { result: keccak256(raw) };
+        });
+        const rpcUrls = [...others, url];
+        const backend = viemBackend(
+          { ...chainConfig, chainId: 31337, rpcUrls },
+          `0x${'11'.repeat(32)}`,
+        );
+        const send = (n = 0) =>
+          backend.send(
+            { to: RELAYER, data: `0x${(4096 + n).toString(16)}`, pool: RELAYER },
+            100_000n,
+            price,
+          );
+        return { backend, send, mined, state };
+      }
+
+      it.each([1, 5, 9])('is mined like the ones after it, one every %i s', async (every) => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        onTestFinished(() => void vi.useRealTimers());
+        const down = await rpc(() => 503);
+        // The second one meets only nodes that are down.
+        const { send, mined } = await chainWith((nth) => (nth === 1 ? 503 : null), down.url);
+        const sent: Hex[] = [];
+        for (let i = 0; i < 12; i++) {
+          sent.push(await send(i));
+          vi.setSystemTime(Date.now() + every * 1_000);
+        }
+        expect(mined).toEqual(sent);
+      });
+
+      it('is handed in again while its receipt is awaited, also with nothing sent after it', async () => {
+        const down = await rpc(() => 503);
+        const { backend, send, mined } = await chainWith(
+          (nth) => (nth === 0 ? 503 : null),
+          down.url,
+        );
+        const hash = await send();
+        expect(mined).toEqual([]);
+        expect((await backend.waitForReceipt(hash, 1)).status).toBe('success');
+        expect(mined).toEqual([hash]);
+      });
+
+      describe('from sight: a node takes it in, says something else and does not show it yet', () => {
+        const error = (code: number, message: string): Answer => ({ error: { code, message } });
+        const answers: [string, Answer][] = [
+          ['a dead gateway', 502],
+          ['an internal error', error(-32603, 'internal error')],
+          ['a lack of resources', error(-32002, 'resource unavailable')],
+          ['a deadline that ran out', error(-32000, 'context deadline exceeded')],
+          ['a gateway that stopped waiting', error(-32000, '504 Gateway Timeout')],
+          ['that it has it', error(-32000, 'already known')],
+        ];
+        const cases = answers.flatMap(([what, answer]) =>
+          [1, 2].flatMap((nodes) =>
+            ['0x01', '0x02'].flatMap((which) =>
+              [true, false].map((always) => ({ what, answer, nodes, which, always })),
+            ),
+          ),
+        );
+        it.each(cases)(
+          'is sent once: $what, $nodes node(s), for $which, each time: $always',
+          async ({ answer, nodes, which, always }) => {
+            const taken: Hex[] = [];
+            const { url } = await rpc((method, params) => {
+              if (method === 'eth_getTransactionCount')
+                return { result: `0x${taken.length.toString(16)}` };
+              if (method !== 'eth_sendRawTransaction') return { result: null };
+              const raw = params[0] as Hex;
+              const { nonce = 0, data } = parseTransaction(raw);
+              const isNew = nonce >= taken.length;
+              if (isNew) taken.push(raw);
+              if (data === which && (isNew || always)) return answer;
+              return isNew
+                ? { result: keccak256(raw) }
+                : { error: { code: -32000, message: 'nonce too low' } };
+            });
+            const backend = viemBackend(
+              { ...chainConfig, chainId: 31337, rpcUrls: Array<string>(nodes).fill(url) },
+              `0x${'11'.repeat(32)}`,
+            );
+            const send = (data: Hex) =>
+              backend.send({ to: RELAYER, data, pool: RELAYER }, 100_000n, price);
+            const sent = [await send('0x01'), await send('0x02'), await send('0x03')];
+            expect(taken.map((raw) => parseTransaction(raw).data)).toEqual([
+              '0x01',
+              '0x02',
+              '0x03',
+            ]);
+            expect(taken.map((raw) => keccak256(raw))).toEqual(sent);
+          },
+          15_000,
+        );
+      });
+
+      it.each(['header not found', 'transaction indexing is in progress'])(
+        'is still followed after a node says "%s"',
+        async (message) => {
+          const { backend, send, state } = await chainWith(() => null);
+          const hash = await send();
+          state.oddReceipts = [{ error: { code: -32000, message } }];
+          expect((await backend.waitForReceipt(hash, 1)).status).toBe('success');
+        },
+      );
+
+      describe('to a first node that is down, and the next one refuses it', () => {
+        const tooCheap: Answer = {
+          error: { code: -32000, message: 'max fee per gas less than block base fee' },
+        };
+
+        it('gives its number to the next one at once, and is no longer waited for', async () => {
+          const down = await rpc(() => 503);
+          const { backend, send, mined } = await chainWith(
+            (nth) => (nth === 1 || nth === 2 ? tooCheap : null),
+            down.url,
+          );
+          const first = await send(1);
+          const refused = await send(2);
+          const waited = backend.waitForReceipt(refused, 1).catch((e: unknown) => e as Error);
+          expect(mined).toEqual([first, await send(3)]);
+          expect(await waited).toBeInstanceOf(Error);
+        });
+
+        it('is unsent when nobody was there to take it', async () => {
+          const gone = await rpc(() => 503);
+          servers.splice(-1)[0]!.close();
+          const { send, mined } = await chainWith((nth) => (nth === 1 ? tooCheap : null), gone.url);
+          const first = await send(1);
+          await expect(send(2)).rejects.toThrow('max fee per gas');
+          expect(mined).toEqual([first, await send(3)]);
+        });
+      });
+
+      it('keeps its number when the next node has not seen it', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        onTestFinished(() => void vi.useRealTimers());
+        const raws: Hex[] = [];
+        const node = async (isDown: () => boolean) => {
+          const pending = new Map<number, Hex>();
+          const { url } = await rpc((method, params) => {
+            if (isDown()) return 503;
+            if (method === 'eth_getTransactionCount') {
+              let count = 0;
+              while (pending.has(count)) count++;
+              return { result: `0x${count.toString(16)}` };
+            }
+            if (method !== 'eth_sendRawTransaction') return { result: null };
+            const raw = params[0] as Hex;
+            raws.push(raw);
+            pending.set(parseTransaction(raw).nonce ?? 0, raw);
+            return { result: keccak256(raw) };
+          });
+          return url;
+        };
+        let firstIsDown = false;
+        const rpcUrls = [await node(() => firstIsDown), await node(() => false)];
+        const backend = viemBackend(
+          { ...chainConfig, chainId: 31337, rpcUrls },
+          `0x${'11'.repeat(32)}`,
+        );
+        const send = (data: Hex) =>
+          backend.send({ to: RELAYER, data, pool: RELAYER }, 100_000n, price);
+        for (const data of ['0x01', '0x02'] as const) {
+          await send(data);
+          vi.setSystemTime(Date.now() + 11_000);
+        }
+        firstIsDown = true;
+        await send('0x03');
+        const numberOf = new Map(
+          raws.map((raw) => [parseTransaction(raw).data, parseTransaction(raw).nonce ?? 0]),
+        );
+        expect([...numberOf]).toEqual([
+          ['0x01', 0],
+          ['0x02', 1],
+          ['0x03', 2],
+        ]);
+      });
+
+      it('from before a restart leaves the numbers after it to those that have them', async () => {
+        const pending = new Set([1, 2]);
+        const nonces: number[] = [];
+        const { url } = await rpc((method, params) => {
+          if (method === 'eth_getTransactionCount') {
+            let count = 0;
+            while (pending.has(count)) count++;
+            return { result: `0x${count.toString(16)}` };
+          }
+          if (method !== 'eth_sendRawTransaction') return { result: null };
+          const { nonce = 0 } = parseTransaction(params[0] as Hex);
+          nonces.push(nonce);
+          pending.add(nonce);
+          return { result: keccak256(params[0] as Hex) };
+        });
+        const backend = viemBackend(
+          { ...chainConfig, chainId: 31337, rpcUrls: [url] },
+          `0x${'11'.repeat(32)}`,
+        );
+        const send = () =>
+          backend.send({ to: RELAYER, data: '0x1234', pool: RELAYER }, 100_000n, price);
+        await send();
+        await send();
+        expect(nonces).toEqual([0, 3]);
+      });
+
+      it('is handed in again for as long as its receipt is awaited', async () => {
+        vi.useFakeTimers();
+        onTestFinished(() => void vi.useRealTimers());
+        const sendRawTransaction = vi.fn(() => Promise.resolve(TX));
+        const outbox = new Outbox(
+          {
+            sendRawTransaction,
+            getTransactionCount: () => Promise.resolve(0),
+          } as unknown as PublicClient,
+          privateKeyToAccount(`0x${'11'.repeat(32)}`),
+        );
+        const hash = await outbox.send({ type: 'eip1559', chainId: 31337, to: RELAYER, ...price });
+        const { stop } = outbox.follow(hash);
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        const times = sendRawTransaction.mock.calls.length;
+        expect(times).toBeGreaterThan(12);
+        stop(true);
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(sendRawTransaction).toHaveBeenCalledTimes(times);
+      });
+
+      it('is not given up while the nodes have too many questions', async () => {
+        const down = await rpc(() => 503);
+        const { backend, send, state } = await chainWith(() => null, down.url);
+        const hash = await send();
+        state.full = true;
+        setTimeout(() => (state.full = false), 2_500);
+        expect((await backend.waitForReceipt(hash, 1)).status).toBe('success');
+      });
     });
 
     it.each([

@@ -3,6 +3,7 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 
 import type { Address } from 'viem';
 
+import type { ListKeeper } from './list/keeper';
 import type { Logger } from './log';
 import { isPaused } from './pause';
 import { RateLimiter } from './rate-limit';
@@ -36,6 +37,8 @@ export interface ServerOptions {
   sealedRelayRateLimit: number;
   /** While this file exists, relay requests are refused with `paused`. */
   pauseFile?: string | null;
+  /** The short lists this relayer makes, by chain. */
+  lists?: ReadonlyMap<number, Pick<ListKeeper, 'statement'>>;
 }
 
 const HEALTH_CACHE_MS = 15_000;
@@ -93,7 +96,8 @@ export function createRelayServer(options: ServerOptions): Server {
   server.maxHeadersCount = 50;
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const path = new URL(req.url ?? '/', 'http://relayer').pathname.replace(/\/+$/, '') || '/';
+    const { pathname, searchParams } = new URL(req.url ?? '/', 'http://relayer');
+    const path = pathname.replace(/\/+$/, '') || '/';
     const method = req.method ?? 'GET';
     if (method === 'OPTIONS') {
       res.writeHead(204, PREFLIGHT_HEADERS);
@@ -143,6 +147,15 @@ export function createRelayServer(options: ServerOptions): Server {
       const body = await health();
       // Read on every request rather than cached, so a pause shows at once.
       return send(res, 200, paused() ? { ...body, status: 'degraded', paused: true } : body);
+    }
+    const listed = path.match(/^\/v1\/list\/(\d{1,10})$/);
+    if (listed) {
+      const groups = searchParams.get('groups') ?? '';
+      if (!/^[1-9]\d{0,8}$/.test(groups))
+        return sendError(res, new RelayError('bad_request', 'groups must be a whole number'));
+      const statement = await options.lists?.get(Number(listed[1]))?.statement(Number(groups));
+      if (!statement) return sendError(res, new RelayError('not_found', 'no list to speak for'));
+      return send(res, 200, statement);
     }
     const status = path.match(/^\/v1\/status\/([^/]+)$/);
     if (status) {
@@ -345,8 +358,14 @@ interface HealthBody {
 
 function healthCheck(chains: ReadonlyMap<number, ChainRuntime>, relayer: Relayer) {
   let cached: { at: number; body: HealthBody } | undefined;
-  return async (): Promise<HealthBody> => {
-    if (cached && Date.now() - cached.at < HEALTH_CACHE_MS) return cached.body;
+  let asking: Promise<HealthBody> | undefined;
+  return (): Promise<HealthBody> => {
+    if (cached && Date.now() - cached.at < HEALTH_CACHE_MS) return Promise.resolve(cached.body);
+    asking ??= ask().finally(() => (asking = undefined));
+    return asking;
+  };
+
+  async function ask(): Promise<HealthBody> {
     const entries = await Promise.all(
       [...chains.values()].map(async ({ config, backend }) => {
         let ready: boolean;
@@ -375,7 +394,7 @@ function healthCheck(chains: ReadonlyMap<number, ChainRuntime>, relayer: Relayer
     };
     cached = { at: Date.now(), body };
     return body;
-  };
+  }
 }
 
 /** The body, or null when it passes `max` bytes (the rest is drained, not kept). */

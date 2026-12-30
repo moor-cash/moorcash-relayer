@@ -251,11 +251,11 @@ Unknown fields are refused, at every level. The body is at most **32 KiB** (a re
 What the relayer does, in order: checks the shape; checks the chain and pool; checks `extData.relayer == 0`, that the
 transaction is not a deposit, that the stated fee meets its quote, and that every ciphertext matches its hash; returns
 the existing job if the exact same transaction is already in flight, or refuses one that spends a nullifier another
-in-flight job spends; then, one transaction at a time per chain, drops the request if it waited in the queue more than
-5 s (the wallet has moved on by then), checks the deadline against the latest block, reads the gas price and checks it
-against its limit, simulates the call with `eth_call` from its hot wallet at the fee per gas it will pay, estimates
-gas, checks the fee against the gas limit at the current gas price, checks its
-balance, and sends.
+in-flight job spends; then, up to five requests at a time per chain, checks the deadline against the latest block, reads
+the gas price (at most a second old) and checks it against its limit, simulates the call with `eth_call` from its hot
+wallet at the fee per gas it will pay, estimates gas, checks the fee against the gas limit at the current gas price and
+checks its balance, less what the transactions already on their way may cost; and sends, one transaction at a time per
+chain. A request that waited behind others for more than 5 s in all is dropped: the wallet has moved on by then.
 
 An address with code (a contract wallet, or an account delegated under EIP-7702, whose code starts with `0xef0100`) is
 paid native coin like any other. The coin reaches it with a plain call, so its code can succeed in the simulation and
@@ -298,6 +298,36 @@ builder endpoint; rollups whose sequencer keeps a private mempool are less expos
 Jobs are kept in memory for an hour after they are created; after that, or after a restart, the answer is 404 and the
 chain is the record. `id` is 32 lowercase hex characters; anything else is a 404.
 
+## GET /v1/list/:chainId
+
+What this relayer makes of the pool's short list, a few bytes for each transaction from which a wallet can tell its own
+([src/list/format.ts](../src/list/format.ts) has the format). A server hands the list out; the relayer reads the chain
+itself, makes the list with its own code, and signs for what it got. Wallets use the list only as far as it is signed, so
+neither the server nor a relayer can leave a payment out alone. Optional: a relayer without it answers 404.
+
+`GET /v1/list/4663?groups=12`
+
+```json
+{ "groups": 12, "digest": "0x4358...", "signature": "0xf100..." }
+```
+
+- `groups` is how many of the list's first groups the digest is of: as many as were asked for or fewer, when the relayer
+  has not read that far or keeps no more of an older part than the hash of each 16 groups.
+- `digest` is the SHA-256 of the SHA-256 hashes of each 16 groups; the last of those may have fewer.
+- `signature` is the hot wallet's EIP-191 signature of these lines, joined by line feeds, the address in lowercase:
+
+```
+Moor short list
+Version: 1
+Chain: 4663
+Pool: 0x...
+Groups: 12
+Digest: 0x...
+```
+
+- 404 `not_found` for a chain whose list this relayer does not make, and while no group is full; 400 `bad_request` when
+  `groups` is not a whole number from 1 up.
+
 ## Errors
 
 Every error is JSON with the HTTP status below:
@@ -337,10 +367,10 @@ transaction that is wrong in itself. The last column says what the code means fo
 | `ciphertext_mismatch`          | 400  | A ciphertext does not hash to its `ciphertextHashes` entry                 | Next relayer                                               |
 | `simulation_failed`            | 422  | `eth_call` reverts; see `reason`                                           | Next relayer; check the pool first if it may have landed   |
 | `conflict`                     | 409  | Another in-flight transaction here spends one of these nullifiers          | Next relayer                                               |
-| `rate_limited`                 | 429  | Too many requests from this client; `retry-after` header in seconds        | Next relayer                                               |
+| `rate_limited`                 | 429  | Too many requests from this client; `retry-after` header in seconds        | Next relayer; the last one again after a pause             |
 | `gas_price_too_high`           | 503  | Gas is above the relayer's limit                                           | Next relayer                                               |
 | `insufficient_relayer_balance` | 503  | The hot wallet cannot pay for gas                                          | Next relayer                                               |
-| `unavailable`                  | 503  | The relayer cannot reach its node, is full, or the request queued over 5 s | Next relayer                                               |
+| `unavailable`                  | 503  | The relayer cannot reach its node, is full, or the request queued over 5 s | Next relayer; the last one again after a pause             |
 | `paused`                       | 503  | The operator has paused relaying; fees, health and job status still answer | Next relayer                                               |
 | `not_found`                    | 404  | Unknown path or job                                                        |                                                            |
 | `method_not_allowed`           | 405  | Wrong method; `allow` header lists the right one                           |                                                            |

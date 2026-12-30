@@ -28,6 +28,7 @@ export const chainConfig: ChainConfig = {
   maxGasPrice: 50n * GWEI,
   minBalance: 0n,
   swapMarginBps: 10,
+  list: null,
 };
 
 /** Keys sealed requests are made for, published under an address of its own. */

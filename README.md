@@ -68,6 +68,7 @@ All configuration is environment variables. Amounts are in wei of the chain's na
 | `RELAYER_<chainId>_MAX_GAS_PRICE`        | required             | Refuse to submit while gas is above this, and never offer more per gas                                                                                                                                                                 |
 | `RELAYER_<chainId>_MIN_BALANCE`          | `0`                  | Keep at least this on the hot wallet after paying a transaction's maximum gas                                                                                                                                                          |
 | `RELAYER_<chainId>_SWAP_MARGIN_BPS`      | `10`                 | Relay a swap only if its simulated output beats `minOut` by this many basis points (provisional)                                                                                                                                       |
+| `RELAYER_<chainId>_LIST`                 | Moor's own pools     | The pool's short list, which this relayer makes and signs for (`docs/api.md`): `off`, or for a pool it does not know its payout contract, first block and the blocks to stay behind, as `0x...,100,50`                                 |
 | `RELAYER_PRIVATE_KEY_FILE`               |                      | File holding the hot wallet key (preferred)                                                                                                                                                                                            |
 | `RELAYER_PRIVATE_KEY`                    |                      | The key itself; removed from the environment once read                                                                                                                                                                                 |
 | `RELAYER_HOST` / `RELAYER_PORT`          | `127.0.0.1` / `8080` | Listen address                                                                                                                                                                                                                         |
@@ -169,8 +170,11 @@ the cost of being listed (see `RelayerRegistry.sol`).
   provisional default while ADR-0030 leaves the relayer's swap handling open. Nothing is refused because of an earlier
   revert: a revert pays no fee and can be repeated, so what the hot wallet holds is what it can cost. A withdrawal, send
   or swap that pays its fee out of the amount (ADR-0049) goes through the `RelayRouter`, which reverts below the fee
-  this relayer asks. One transaction at a time per chain, so nonces and the balance check do not race; a request that
-  waited more than 5 s in that queue is dropped, since the wallet has moved on.
+  this relayer asks. Up to five requests per chain are checked side by side; the transactions go out one at a time, so
+  nonces do not race, and what those on their way may cost is held back from the wallet's balance until they are mined.
+  A transaction that its node has lost is handed in again as it was signed, so the ones after it do not wait for a gap.
+  A request that waited more than 5 s behind others is dropped, since the wallet has moved on. When every RPC endpoint
+  of a chain turns a question away for being one too many, the relayer pauses for up to about 1.5 s and asks again.
 - **Front-running.** `extData.relayer` is zero, so the pool pays the fee to whoever submits first (ADR-0017). On a
   chain with a public mempool, anyone can copy a pending relay with a higher tip, take the fee, and leave this
   relayer's transaction to revert with `NullifierAlreadySpent`. The user loses nothing (the payment happens once); the

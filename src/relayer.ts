@@ -5,9 +5,10 @@ import { encodeFunctionData, keccak256 } from 'viem';
 import type { Hex } from 'viem';
 
 import { SimulationError } from './chain';
-import type { Call, ChainBackend, GasFees } from './chain';
+import type { Call, ChainBackend, FeeQuote, GasFees } from './chain';
 import type { ChainConfig } from './config';
 import { GAS_HEADROOM, RELAY_GAS, clampFee } from './fee';
+import { Lanes } from './lanes';
 import type { Logger } from './log';
 import type { RelayRequest } from './validate';
 
@@ -23,10 +24,14 @@ const QUOTE_GRACE_MS = 15 * 60_000;
 const JOB_TTL_MS = 60 * 60_000;
 const MAX_JOBS = 10_000;
 /**
- * A request still queued behind other sends after this long is dropped: the wallet stops waiting for an answer after
- * about 8 s and moves on to another relayer, so sending it late would only race that relayer and pay for a revert.
+ * A request that has waited behind others for this long is dropped: the wallet stops waiting for an answer after about
+ * 8 s and moves on to another relayer, so sending it late would only race that relayer and pay for a revert.
  */
 const MAX_QUEUE_WAIT_MS = 5_000;
+/** The price of gas and the chain's time serve every check for this long. */
+const PRICE_FOR_MS = 1_000;
+/** Requests looked at together on one chain. A public node turns a larger crowd of questions away. */
+const CHECKS_AT_ONCE = 5;
 /**
  * The most gas this relayer puts on one transaction, about three times what the dearest relay seen uses. The caller
  * chooses the route, and a route can burn whatever it is given and then revert, so a high stated fee must not buy an
@@ -153,13 +158,26 @@ export interface RelayerOptions {
   now?: () => number;
 }
 
+/** An answer several checks can use: the one on its way, and a moment later still the one that came. */
+interface Shared<T> {
+  answer: Promise<T>;
+  /** When it came; endless while it is on its way. */
+  at: number;
+}
+
 /**
- * Takes checked relay requests and submits them from the hot wallet, one at a time per chain so nonces and the
- * balance check never race. Jobs live in memory only: a restart forgets them, and the chain stays the record.
+ * Checks relay requests side by side and submits them from the hot wallet, one at a time per chain so nonces never
+ * race. Jobs live in memory only: a restart forgets them, and the chain stays the record.
  */
 export class Relayer {
   private readonly jobs = new Map<string, Job>();
   private readonly queues = new Map<number, Promise<unknown>>();
+  private readonly checks = new Map<number, Lanes>();
+  private readonly prices = new Map<number, Shared<[timestamp: bigint, fees: FeeQuote]>>();
+  private readonly balances = new Map<number, Shared<bigint>>();
+  private readonly burns = new Map<string, Shared<bigint>>();
+  /** What the transactions on their way may cost at most, per chain: the wallet's balance does not show it yet. */
+  private readonly onTheWay = new Map<number, bigint>();
   private readonly counters: RelayStats = {
     submitted: 0,
     confirmed: 0,
@@ -175,6 +193,8 @@ export class Relayer {
   constructor(private readonly options: RelayerOptions) {
     for (const [chainId, { config }] of options.chains) {
       this.quotes.set(chainId, [{ fee: config.fee, until: Infinity }]);
+      this.checks.set(chainId, new Lanes(CHECKS_AT_ONCE));
+      this.onTheWay.set(chainId, 0n);
     }
   }
 
@@ -326,7 +346,9 @@ export class Relayer {
     this.jobs.set(job.id, job);
     try {
       if (holdMs > 0) {
-        await this.check(chain, call, request, lowestFee, holdMs);
+        await this.checks
+          .get(job.chainId)!
+          .run(() => this.check(chain, call, request, lowestFee, holdMs));
         job.heldUntil = this.now() + holdMs;
         setTimeout(() => void this.sendHeld(chain, call, request, job, lowestFee), holdMs);
       } else {
@@ -359,8 +381,12 @@ export class Relayer {
     }
     if (!config.router) return { to: pool, data: calldata(request), pool };
     try {
-      const maxBurn = (await backend.burnOf(config.router, minFee)) * BURN_ROOM;
-      return { to: config.router, data: routerCalldata(request, minFee, maxBurn), pool };
+      const { router, chainId } = config;
+      const burn = await this.shared(this.burns, `${chainId}:${minFee}`, 0, () =>
+        backend.burnOf(router, minFee),
+      );
+      const maxBurn = burn * BURN_ROOM;
+      return { to: router, data: routerCalldata(request, minFee, maxBurn), pool };
     } catch (error) {
       throw this.asRelayError(error, config, request);
     }
@@ -373,19 +399,16 @@ export class Relayer {
     job: Job,
     lowestFee: bigint,
   ): Promise<void> {
-    const queuedAt = this.now();
-    const sent = this.exclusive(job.chainId, () =>
-      this.submit(chain, call, request, job, lowestFee, queuedAt),
-    );
+    const sent = this.submit(chain, call, request, job, lowestFee);
     job.submission = sent.then(({ hash }) => hash);
     // Often nobody waits for it; a refusal reaches the caller through `sent`.
     job.submission.catch(() => undefined);
-    const { hash, fee } = await sent;
+    const { hash, fee, cost } = await sent;
     job.txHash = hash;
     job.status = 'submitted';
     this.counters.submitted += 1;
     this.options.log.info('submitted', { id: job.id, chainId: job.chainId, txHash: job.txHash });
-    void this.watch(chain.backend, job, fee);
+    void this.watch(chain.backend, job, fee).finally(() => this.reserve(job.chainId, -cost));
   }
 
   private async sendHeld(
@@ -415,23 +438,48 @@ export class Relayer {
     request: RelayRequest,
     job: Job,
     lowestFee: bigint,
-    queuedAt: number,
-  ): Promise<{ hash: Hex; fee: bigint }> {
-    if (this.now() - queuedAt > MAX_QUEUE_WAIT_MS) {
-      throw new RelayError('unavailable', 'too busy to send this transaction in time');
-    }
-    const { checked, gas, gasFees, fee, exposed } = await this.check(
-      chain,
-      call,
-      request,
-      lowestFee,
-    );
+  ): Promise<{ hash: Hex; fee: bigint; cost: bigint }> {
+    const { config, backend } = chain;
+    const { chainId } = job;
+    // Only the waiting counts. A slow node takes long over a check too, and the wallet may still be there after it.
+    let waitingSince = this.now();
+    let waited = 0;
+    const myTurn = () => {
+      waited += this.now() - waitingSince;
+      if (waited > MAX_QUEUE_WAIT_MS) {
+        throw new RelayError('unavailable', 'too busy to send this transaction in time');
+      }
+    };
+    const { checked, gas, gasFees, fee, exposed, balance } = await this.checks
+      .get(chainId)!
+      .run(async () => {
+        myTurn();
+        return this.check(chain, call, request, lowestFee);
+      });
     job.exposed = exposed;
-    try {
-      return { hash: await chain.backend.send(checked, gas, gasFees), fee };
-    } catch (error) {
-      throw this.asRelayError(error, chain.config, request);
-    }
+    waitingSince = this.now();
+    return this.exclusive(chainId, async () => {
+      myTurn();
+      const cost = gas * gasFees.maxFeePerGas;
+      // Others may have gone out since the check.
+      if (this.spare(chainId, balance) < cost + config.minBalance) throw this.walletTooLow(config);
+      try {
+        const hash = await backend.send(checked, gas, gasFees);
+        this.reserve(chainId, cost);
+        return { hash, fee, cost };
+      } catch (error) {
+        throw this.asRelayError(error, config, request);
+      }
+    });
+  }
+
+  /** What is left of `balance` once everything on its way is paid for. */
+  private spare(chainId: number, balance: bigint): bigint {
+    return balance - this.onTheWay.get(chainId)!;
+  }
+
+  private reserve(chainId: number, cost: bigint): void {
+    this.onTheWay.set(chainId, this.onTheWay.get(chainId)! + cost);
   }
 
   /**
@@ -450,16 +498,23 @@ export class Relayer {
     gasFees: GasFees;
     fee: bigint;
     exposed: boolean;
+    balance: bigint;
   }> {
     const { config, backend } = chain;
     const { extData } = request;
     try {
-      const now = await backend.blockTimestamp();
+      const { chainId } = config;
+      const [[now, fees], balance] = await Promise.all([
+        this.shared(this.prices, chainId, PRICE_FOR_MS, () =>
+          Promise.all([backend.blockTimestamp(), backend.fees()]),
+        ),
+        // Never one from before: what was on its way then may have been paid for since.
+        this.shared(this.balances, chainId, 0, () => backend.balance()),
+      ]);
       const ahead = this.options.minDeadlineSeconds + Math.ceil(holdMs / 1000);
       if (extData.deadline < now + BigInt(ahead)) {
         throw new RelayError('deadline_too_soon', `the deadline must be at least ${ahead} s ahead`);
       }
-      const fees = await backend.fees();
       if (fees.gasPrice > config.maxGasPrice) {
         throw new RelayError('gas_price_too_high', "gas is above this relayer's limit right now");
       }
@@ -470,8 +525,8 @@ export class Relayer {
       };
       // Looked at first: a node also refuses to run what the wallet could not pay for, and that would read as a fault of
       // the transaction.
-      const balance = await backend.balance();
-      if (balance < RELAY_GAS * maxFeePerGas + config.minBalance) throw this.walletTooLow(config);
+      if (this.spare(chainId, balance) < RELAY_GAS * maxFeePerGas + config.minBalance)
+        throw this.walletTooLow(config);
       const simulationGas =
         maxFeePerGas > 0n ? min(MAX_RELAY_GAS, balance / maxFeePerGas) : MAX_RELAY_GAS;
       const fee = await this.simulatedFee(
@@ -496,7 +551,8 @@ export class Relayer {
       }
       // Counted as the published fee is (`neededFee`), so that whatever pays that fee is taken: the whole gas limit at
       // today's price, against the fee the call itself enforces. The limit is a fifth above what the transaction needs,
-      // and `maxFeePerGas` a fifth above today's price, so a rise to that is covered too.
+      // so a price up to a fifth higher is covered too. Beyond that the wallet pays the rest itself, up to `maxFeePerGas`:
+      // a transaction left waiting would hold up everyone behind it.
       const cost = gas * fees.gasPrice;
       let checked = call;
       if (cost > max(lowestFee, statedFee(request))) {
@@ -510,11 +566,27 @@ export class Relayer {
         }
         checked = await this.callFor(chain, request, cost);
       }
-      if (balance < gas * maxFeePerGas + config.minBalance) throw this.walletTooLow(config);
-      return { checked, gas, gasFees, fee, exposed: await runsForeignCode(backend, request) };
+      const exposed = await runsForeignCode(backend, request);
+      return { checked, gas, gasFees, fee, exposed, balance };
     } catch (error) {
       throw this.asRelayError(error, config, request);
     }
+  }
+
+  /** What `ask` answers, asked once for all checks that begin together or within `forMs` of the answer. */
+  private shared<K, T>(
+    answers: Map<K, Shared<T>>,
+    key: K,
+    forMs: number,
+    ask: () => Promise<T>,
+  ): Promise<T> {
+    const known = answers.get(key);
+    if (known && this.now() - known.at < forMs) return known.answer;
+    const asked: Shared<T> = { answer: ask(), at: Infinity };
+    answers.set(key, asked);
+    const forget = () => void answers.delete(key);
+    asked.answer.then(() => (forMs > 0 ? void (asked.at = this.now()) : forget()), forget);
+    return asked.answer;
   }
 
   private walletTooLow({ chainId }: ChainConfig): RelayError {

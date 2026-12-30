@@ -8,20 +8,18 @@ import {
 } from '@moor/contracts';
 import {
   BaseError,
-  TransactionNotFoundError,
   createPublicClient,
-  createWalletClient,
   decodeErrorResult,
   defineChain,
   isAddressEqual,
-  keccak256,
   parseEventLogs,
 } from 'viem';
-import type { Account, Address, Hex } from 'viem';
+import type { Address, Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 import type { ChainConfig } from './config';
-import { RpcPool, isEndpointFailure, mayHaveActed } from './rpc';
+import { Outbox } from './outbox';
+import { RpcPool, isEndpointFailure } from './rpc';
 
 export interface Call {
   to: Address;
@@ -94,27 +92,32 @@ export interface ChainBackend {
   waitForReceipt(hash: Hex, confirmations: number): Promise<Receipt>;
 }
 
+const RECEIPT_TIMEOUT_MS = 15 * 60_000;
+const RECEIPT_RETRY_MS = 1_000;
+
+/**
+ * How far the base fee may rise before a transaction is mined. One that offers less than the block asks waits, and holds
+ * up all that the wallet sends after it. On Ethereum the fee can rise by an eighth with every block; what is paid is the
+ * block's price, never this ceiling.
+ */
+const BASE_FEE_ROOM = 2;
+
 export function viemBackend(
   config: ChainConfig,
   privateKey: Hex,
   rpc = new RpcPool(config.rpcUrls),
 ): ChainBackend {
-  const account: Account = privateKeyToAccount(privateKey);
+  const account = privateKeyToAccount(privateKey);
   const chain = defineChain({
     id: config.chainId,
     name: `chain-${config.chainId}`,
     nativeCurrency: { name: 'native', symbol: 'NATIVE', decimals: 18 },
     rpcUrls: { default: { http: [config.rpcUrls[0]!] } },
+    fees: { baseFeeMultiplier: BASE_FEE_ROOM },
   });
   const transport = rpc.transport();
   const client = createPublicClient({ chain, transport, pollingInterval: 250 });
-  const wallet = createWalletClient({ account, chain, transport });
-  /** Whether the node has this transaction; one that does not say counts as a yes. */
-  const isKnown = (hash: Hex) =>
-    client.getTransaction({ hash }).then(
-      () => true,
-      (error: unknown) => !(error instanceof TransactionNotFoundError),
-    );
+  const outbox = new Outbox(client, account);
 
   return {
     chainId: config.chainId,
@@ -214,37 +217,44 @@ export function viemBackend(
     burnShare(router) {
       return client.readContract({ address: router, abi: moorRelayAbi, functionName: 'burnBps' });
     },
-    async send(call, gas, fees) {
-      const request = await wallet.prepareTransactionRequest({
+    /** Callers take turns: nothing else may be sent from this wallet in the meantime. */
+    send(call, gas, { maxFeePerGas, maxPriorityFeePerGas }) {
+      return outbox.send({
+        type: 'eip1559',
+        chainId: config.chainId,
         to: call.to,
         data: call.data,
         value: 0n,
         gas,
-        maxFeePerGas: fees.maxFeePerGas,
-        maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
+        maxFeePerGas,
+        maxPriorityFeePerGas,
       });
-      const signed = await wallet.signTransaction(request);
-      try {
-        return await wallet.sendRawTransaction({ serializedTransaction: signed });
-      } catch (error) {
-        // A node can take a transaction in and lose the answer. The sender is told no only when it cannot be on its way.
-        const hash = keccak256(signed);
-        if (mayHaveActed(error) || (await isKnown(hash))) return hash;
-        throw error;
-      }
     },
     async waitForReceipt(hash, confirmations) {
-      const receipt = await client.waitForTransactionReceipt({
-        hash,
-        confirmations,
-        timeout: 15 * 60_000,
-      });
-      return {
-        status: receipt.status,
-        blockNumber: receipt.blockNumber,
-        gasUsed: receipt.gasUsed,
-        effectiveGasPrice: receipt.effectiveGasPrice,
+      const until = Date.now() + RECEIPT_TIMEOUT_MS;
+      const receiptOf = async () => {
+        for (;;) {
+          try {
+            const timeout = Math.max(until - Date.now(), 1);
+            return await client.waitForTransactionReceipt({ hash, confirmations, timeout });
+          } catch (error) {
+            // Whatever a node says instead of a receipt, only time tells that there will be none.
+            if (Date.now() >= until) throw error;
+            await new Promise((resolve) => setTimeout(resolve, RECEIPT_RETRY_MS));
+          }
+        }
       };
+      const { stop, givenUp } = outbox.follow(hash);
+      let mined = false;
+      try {
+        const receipt = await Promise.race([receiptOf(), givenUp]);
+        if (receipt.transactionHash !== hash) throw new Error('replaced by another transaction');
+        mined = true;
+        const { status, blockNumber, gasUsed, effectiveGasPrice } = receipt;
+        return { status, blockNumber, gasUsed, effectiveGasPrice };
+      } finally {
+        stop(mined);
+      }
     },
   };
 }

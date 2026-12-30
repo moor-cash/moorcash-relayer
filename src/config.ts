@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path';
 import { getAddress, isAddress, isHex } from 'viem';
 import type { Address, Hex } from 'viem';
 
+import { LISTED_POOLS } from './list/pools';
+import type { ListedPool } from './list/pools';
 import type { Level } from './log';
 
 export interface ChainConfig {
@@ -36,6 +38,8 @@ export interface ChainConfig {
    * ADR-0030 leaves the relayer's swap simulation step open.
    */
   swapMarginBps: number;
+  /** The pool whose short list this relayer makes and signs for on this chain (list/format.ts). */
+  list: ListedPool | null;
 }
 
 export interface Config {
@@ -101,6 +105,8 @@ type Env = Record<string, string | undefined>;
  *   RELAYER_84532_MAX_GAS_PRICE=5000000000      wei per gas
  *   RELAYER_84532_MIN_BALANCE=0                 optional, wei
  *   RELAYER_84532_SWAP_MARGIN_BPS=10            optional, basis points (provisional)
+ *   RELAYER_84532_LIST=0xForwarder,100,50       optional: the first pool's payout contract, first block, blocks to stay
+ *                                               behind; or off. Moor's own pools are known (list/pools.ts)
  *   RELAYER_PRIVATE_KEY=0x... or RELAYER_PRIVATE_KEY_FILE=/run/secrets/relayer-key
  *
  * and the optional RELAYER_HOST, RELAYER_PORT, RELAYER_RATE_LIMIT, RELAYER_READ_RATE_LIMIT, RELAYER_TRUST_PROXY_HOPS,
@@ -222,9 +228,33 @@ export function loadChains(env: Env = process.env): ReadonlyMap<number, ChainCon
         0,
         5_000,
       ),
+      list: listOf(env, `${prefix}LIST`, chainId, pools),
     });
   }
   return chains;
+}
+
+function listOf(
+  env: Env,
+  name: string,
+  chainId: number,
+  pools: readonly Address[],
+): ListedPool | null {
+  const text = env[name]?.trim();
+  if (text === 'off') return null;
+  if (!text) {
+    const known = LISTED_POOLS.get(chainId);
+    return known && pools.includes(known.pool) ? known : null;
+  }
+  const [forwarder = '', firstBlock = '', behind = '', ...rest] = list(text);
+  if (!isAddress(forwarder, { strict: false }) || rest.length > 0)
+    throw new ConfigError(`${name} must be off, or an address, a block and a number of blocks`);
+  return {
+    pool: pools[0]!,
+    forwarder: getAddress(forwarder),
+    firstBlock: integer(firstBlock, name, 0, 2 ** 53 - 1),
+    behind: integer(behind, name, 0, 1_000_000),
+  };
 }
 
 /**

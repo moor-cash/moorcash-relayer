@@ -1,3 +1,5 @@
+import { dirname, join } from 'node:path';
+
 import { createPublicClient } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
@@ -5,6 +7,7 @@ import { viemBackend } from './chain';
 import { ConfigError, loadConfig } from './config';
 import { Directory } from './directory';
 import { Forwarder } from './forwarder';
+import { ListKeeper } from './list/keeper';
 import { createLogger } from './log';
 import { openingFees } from './opening';
 import { carryOut } from './orders';
@@ -73,6 +76,15 @@ async function main(): Promise<void> {
         })
       : null;
   directory?.start();
+  const lists = new Map<number, ListKeeper>();
+  for (const [chainId, { list }] of config.chains) {
+    if (!list) continue;
+    const rpc = list.nodes ? new RpcPool(list.nodes) : rpcs.get(chainId)!;
+    const client = createPublicClient({ transport: rpc.transport() });
+    const file = config.pauseFile && join(dirname(config.pauseFile), `list-${chainId}.json`);
+    lists.set(chainId, new ListKeeper({ ...list, chainId, client, signer, file, log }));
+  }
+  for (const keeper of lists.values()) keeper.start();
   const server = createRelayServer({
     relayer,
     chains,
@@ -86,6 +98,7 @@ async function main(): Promise<void> {
     trustProxyHops: config.trustProxyHops,
     log,
     pauseFile: config.pauseFile,
+    lists,
   });
   const relayerAddress = [...chains.values()][0]?.backend.relayerAddress;
   // Loopback only, whatever RELAYER_HOST says: only the agent in the same host or container reads it.
@@ -130,6 +143,7 @@ async function main(): Promise<void> {
   const stop = (signal: string) => {
     log.info('stopping', { signal });
     directory?.stop();
+    for (const keeper of lists.values()) keeper.stop();
     stats?.close();
     server.close(() => process.exit(0));
     server.closeIdleConnections();

@@ -22,8 +22,8 @@
     "format:check": "prettier --check ."
   },
   "dependencies": {
-    "@moor/contracts": "link:../wt-solana/packages/contracts",
-    "@moor/shielded": "link:../wt-solana/packages/shielded",
+    "@moor/contracts": "link:../wt-sol-live/packages/contracts",
+    "@moor/shielded": "link:../wt-sol-live/packages/shielded",
     "@noble/curves": "1.9.1",
     "@noble/hashes": "1.8.0",
     "hpke": "1.1.10",
