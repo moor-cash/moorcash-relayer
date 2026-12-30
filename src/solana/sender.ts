@@ -1,8 +1,11 @@
 import {
   LARGE_TRANSACTION_BYTES,
+  SolanaNodeError,
   TransactionExpiredError,
+  firstSignature,
   largeMessage,
   sendAndConfirm,
+  signatureText,
   signedTransaction,
   transactionBytes,
 } from '@moor/shielded/solana';
@@ -76,6 +79,30 @@ export class Sender {
     }
   }
 
+  /**
+   * Sends one whose trial went well. Nodes pass it on without trying it again, so a refusal can only come from the
+   * trial: once this is called the transaction may land, whatever the nodes answer, until its blocks are over.
+   */
+  launch(
+    instructions: readonly Instruction[],
+    { blockhash, lastValidBlockHeight }: Blockhash,
+  ): { signature: string; landing: ReturnType<typeof sendAndConfirm> } {
+    const transaction = this.sign(instructions, blockhash);
+    const send = (bytes: Uint8Array) =>
+      this.rpc
+        .call<string>('sendTransaction', [
+          base64(bytes),
+          { encoding: 'base64', skipPreflight: true },
+        ])
+        .catch((cause: unknown) => {
+          throw new SolanaNodeError('sendTransaction: it may be on its way', { cause });
+        });
+    return {
+      signature: signatureText(bytesToHex(firstSignature(transaction))),
+      landing: sendAndConfirm({ ...this.rpc, send }, transaction, lastValidBlockHeight),
+    };
+  }
+
   private message(
     instructions: readonly Instruction[],
     blockhash: Uint8Array,
@@ -94,7 +121,7 @@ export class Sender {
     });
   }
 
-  sign(instructions: readonly Instruction[], blockhash: Uint8Array): Uint8Array {
+  private sign(instructions: readonly Instruction[], blockhash: Uint8Array): Uint8Array {
     this.signed += 1;
     const message = this.message(instructions, blockhash, this.address);
     return signedTransaction(message, [ed25519.sign(message, this.secret)]);

@@ -101,14 +101,16 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
   }
 
   /** Everything a request can go wrong with happens in here, so that it ends as an answer and never as an exception. */
-  async function handle(req: IncomingMessage, res: ServerResponse): Promise<unknown> {
+  // Async, so that whatever is thrown in here becomes an answer.
+  async function handle(req: IncomingMessage): Promise<unknown> {
     const client = clientOf(req, options.trustProxyHops);
     const seconds = (req.method === 'POST' ? relayLimit : readLimit).take(client);
     if (seconds > 0) {
-      res.setHeader('retry-after', String(seconds));
-      throw new RelayError('rate_limited', 'too many requests; try again later');
+      throw new RelayError('rate_limited', 'too many requests; try again later', {
+        retryAfter: seconds,
+      });
     }
-    return route(req, pathOf(req), client);
+    return await route(req, pathOf(req), client);
   }
 
   const server = createServer((req, res) => {
@@ -117,7 +119,7 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
       res.end();
       return;
     }
-    handle(req, res)
+    handle(req)
       .catch((error: unknown) => {
         if (error instanceof RelayError) return error;
         log.error('unhandled', { error: error instanceof Error ? error.name : 'unknown' });
@@ -139,6 +141,9 @@ function shown({ id, status, signature, slot, error }: SolanaJob) {
 
 function answer(res: ServerResponse, body: unknown) {
   const refused = body instanceof RelayError;
+  if (refused && body.details.retryAfter !== undefined) {
+    res.setHeader('retry-after', String(body.details.retryAfter));
+  }
   const content = refused
     ? { error: { code: body.code, message: body.message, ...body.details } }
     : body;

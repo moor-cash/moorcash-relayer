@@ -23,6 +23,7 @@ import {
 } from '@moor/shielded/solana';
 import type {
   AccountInfo,
+  DecodedPayload,
   Payload,
   SignatureInfo,
   SolanaAddress,
@@ -257,6 +258,20 @@ export class FakeNode implements Partial<SolanaRpc> {
     this.hold(address, data);
   }
 
+  /** The payment went through, sent by whomever: its notes are spent, and `signature` is what did it. */
+  hasLanded(payload: Uint8Array, signature: string, slot = 9, notes = decodePayload(payload)) {
+    const pool = samplePool();
+    const seen = { signature, slot, err: null };
+    for (const nullifier of decodePayload(payload).nullifiers) {
+      const record = pool.spent(nullifier);
+      this.hold(record, new Uint8Array(0), PROGRAM);
+      // Somebody else tried the same after it, and named the record too.
+      this.history.set(record, [{ signature: 'later', slot: slot + 1, err: 'x' }, seen]);
+    }
+    const inner = [{ program: PROGRAM, data: recordOf(notes) }];
+    this.transactions.set(signature, { slot, err: null, fee: 5_000n, inner });
+  }
+
   /** An envelope as the program keeps it. */
   holdEnvelope(address: SolanaAddress, writer: SolanaAddress, payload: Uint8Array) {
     const head = concatBytes([
@@ -281,6 +296,23 @@ export class FakeNode implements Partial<SolanaRpc> {
     ]);
     return { lamports: 1n, owner: PROGRAM, data };
   }
+}
+
+/** What the program writes down about a payment, as `decodeRecord` reads it. */
+function recordOf(payload: DecodedPayload): Uint8Array {
+  const word = (value: bigint) => numberToBytes(value, { size: 32 });
+  return concatBytes([
+    Uint8Array.of(255, 1, payload.kind, payload.commitments.length),
+    littleU64(0),
+    ...payload.nullifiers.map(word),
+    ...payload.commitments.map(word),
+    ...payload.ciphertexts,
+    word(payload.assocRoot),
+    ...[payload.recipient, payload.recipient, payload.mint].map(keyBytes),
+    new Uint8Array(5 * 8),
+    ...(payload.swap ? [keyBytes(payload.swap.mintOut), new Uint8Array(2 * 8)] : []),
+    word(1n),
+  ]);
 }
 
 const fromBase64 = (text: unknown) => new Uint8Array(Buffer.from(text as string, 'base64'));

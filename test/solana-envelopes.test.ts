@@ -324,11 +324,8 @@ describe('a swap too long for one transaction', () => {
     proofHolds = true;
 
     const spent = longSwap({ root });
-    node.hold(
-      pool.spent(decodePayload(spent.payload).nullifiers[1]!),
-      new Uint8Array(0),
-      pool.ref.program,
-    );
+    const read = decodePayload(spent.payload);
+    node.hasLanded(spent.payload, 'other', 9, { ...read, commitments: [1n, 2n, 3n, 4n, 5n] });
     await expect(relayer.relay(spent)).rejects.toMatchObject(refusal('67'));
     expect(node.sent).toHaveLength(0);
   });

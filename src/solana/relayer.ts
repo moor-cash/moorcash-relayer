@@ -1,18 +1,20 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import {
   KIND,
   QUEUE_LENGTH,
   RECENT_ROOTS,
+  SolanaNodeError,
   TOKEN_ACCOUNT_BYTES,
   TOKEN_PROGRAM,
   TREE_HEAD_BYTES,
+  TransactionFailedError,
   advance,
   createTokenAccount,
   decodePayload,
   isOnCurve,
   readTree,
-  sendAndConfirm,
   swapAccounts,
   toBase58,
   tokenAccountOf,
@@ -23,6 +25,7 @@ import {
 import type {
   AccountMeta,
   DecodedPayload,
+  Instruction,
   RouteAccount,
   SolanaAddress,
   SolanaRpc,
@@ -33,11 +36,15 @@ import { numberToBytes, zeroAddress } from 'viem';
 
 import type { Logger } from '../log';
 import { RelayError } from '../relayer';
+import type { ErrorCode } from '../relayer';
 import { ENVELOPE_HEADER, Envelopes, ownedBy } from './envelopes';
 import type { EnvelopeRequest, PreparedEnvelope } from './envelopes';
+import { Failures } from './failures';
+import { outcomeOf } from './outcome';
 import type { ProofCheck } from './proof';
 import { lacksMoney, nameOf, refusalOf, transactionError } from './refusal';
 import { Sender } from './sender';
+import type { Blockhash } from './sender';
 
 /** What one token is worth in lamports, for fees taken in that token: `lamports` for `units` of it. */
 export interface TokenPrice {
@@ -84,11 +91,32 @@ export interface SolanaRelayRequest {
 
 export interface SolanaJob {
   id: string;
-  status: 'sending' | 'landed' | 'failed';
+  /**
+   * `unknown`: no node could tell yet whether it is on chain. The relayer keeps asking, so it becomes `landed` or
+   * `failed` later.
+   */
+  status: 'sending' | 'landed' | 'failed' | 'unknown';
+  /** Of the relayer's own transaction, or of whoever else sent the same payment. */
   signature?: string;
   slot?: number;
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; reason?: string };
   createdAt: number;
+}
+
+/** One request, with what the relayer tells about it. */
+interface Payment {
+  job: SolanaJob;
+  /** The hash of the request. */
+  digest: string;
+  payload: DecodedPayload;
+}
+
+/** A payment as it is about to be sent. */
+interface Prepared {
+  instructions: Instruction[];
+  /** Where the pool's own instruction stands among them. */
+  position: number;
+  envelope: PreparedEnvelope | undefined;
 }
 
 export interface DepositRequest {
@@ -104,6 +132,10 @@ const ADVANCE_TRIES = 5;
 /** Deposits nobody has finished yet hold one part in so many of its SOL at most. */
 const DEPOSITS_SHARE = 5n;
 const JOB_TTL_MS = 60 * 60_000;
+/** The answer waits this long for the payment to land, so most callers never have to ask again. */
+const ANSWER_MS = 1_500;
+/** Payments without a known end that one round asks about. */
+const SETTLED_AT_ONCE = 20;
 const MAX_JOBS = 10_000;
 const LEAST_DEADLINE_SECONDS = 15;
 const SPENT_BYTES = 0;
@@ -112,6 +144,13 @@ const ROOT_BYTES = 32;
 const UNKNOWN_ROOT = '55';
 const INVALID_PROOF = '66';
 const ALREADY_SPENT = '67';
+/** Refusals that say nothing about the payment, which may be on chain all the same. */
+const NOT_ABOUT_IT: ReadonlySet<ErrorCode> = new Set([
+  'unavailable',
+  'insufficient_relayer_balance',
+]);
+/** Refusals of a request that never was a payment to look for. */
+const NO_PAYMENT: ReadonlySet<ErrorCode> = new Set(['bad_request', 'unsupported_transaction']);
 
 /**
  * Sends proved transactions to a Moor Pool on Solana from its own account: the only signer the network sees. It cannot
@@ -122,17 +161,24 @@ const ALREADY_SPENT = '67';
  */
 export class SolanaRelayer {
   readonly address: SolanaAddress;
-  private readonly jobs = new Map<string, SolanaJob>();
+  private readonly jobs = new Map<string, Payment>();
+  /** The answer to each request by its hash, so one that is posted again gets the same job. */
+  private readonly answers = new Map<string, Promise<SolanaJob>>();
+  /** Payments whose end no node could tell, with what to say if they turn out to have failed. */
+  private readonly unsettled = new Map<Payment, RelayError>();
   private readonly spending = new Set<string>();
+  private readonly failures: Failures;
   private readonly sender: Sender;
   private readonly envelopes: Envelopes;
   private readonly now: () => number;
   private advancing: Promise<void> | undefined;
+  private settling: Promise<void> | undefined;
   private rents: Promise<{ spent: bigint; tokenAccount: bigint }> | undefined;
 
   constructor(private readonly options: SolanaRelayerOptions) {
     const { rpc, pool, log } = options;
     this.now = options.now ?? Date.now;
+    this.failures = new Failures(this.now);
     this.sender = new Sender(rpc, options.secret, options.priorityFee);
     this.address = this.sender.address;
     this.envelopes = new Envelopes({ rpc, pool, log, sender: this.sender, now: this.now });
@@ -173,85 +219,207 @@ export class SolanaRelayer {
   }
 
   job(id: string): SolanaJob | undefined {
-    return this.jobs.get(id);
+    return this.jobs.get(id)?.job;
   }
 
   /**
-   * Checks a transaction as far as it can without the network's help, tries it on the node, and sends it. The answer
-   * comes once it is on its way; `job` tells the rest.
+   * Tries a payment on the node and sends it. An error means that nothing was sent and the payment is not on chain. Once
+   * it may be, the answer is a job, and `job` tells the rest. The same request has one job, however often it comes.
    */
-  async relay(request: SolanaRelayRequest, client = ''): Promise<SolanaJob> {
+  relay(request: SolanaRelayRequest, client = ''): Promise<SolanaJob> {
+    const digest = digestOf(request);
+    const known = this.answers.get(digest);
+    if (known) return known;
+    const answer = this.pay(request, digest, client);
+    this.answers.set(digest, answer);
+    answer.catch(() => this.answers.delete(digest));
+    return answer;
+  }
+
+  private async pay(
+    request: SolanaRelayRequest,
+    digest: string,
+    client: string,
+  ): Promise<SolanaJob> {
     const payload = this.read(request.payload);
-    const { rpc, pool } = this.options;
     if (payload.kind === KIND.deposit) {
       throw new RelayError(
         'unsupported_transaction',
         'a deposit is sent by the wallet that pays it',
       );
     }
+    const notes = payload.nullifiers.map(String);
+    if (notes.some((n) => this.spending.has(n))) {
+      throw new RelayError('conflict', 'a transaction that spends the same notes is on its way');
+    }
+    notes.forEach((n) => this.spending.add(n));
+    const job: SolanaJob = {
+      id: randomBytes(16).toString('hex'),
+      status: 'sending',
+      createdAt: this.now(),
+    };
+    const payment = { job, digest, payload };
+    let envelope: PreparedEnvelope | undefined;
+    let over: Promise<void> = Promise.resolve();
+    try {
+      this.checkFailures(notes);
+      const prepared = await this.prepare(request, payload, client);
+      envelope = prepared.envelope;
+      const blockhash = await this.tryOut(prepared);
+      const { signature, landing } = this.sender.launch(prepared.instructions, blockhash);
+      job.signature = signature;
+      this.keep(payment);
+      over = this.follow(payment, landing, prepared);
+      await Promise.race([over, sleep(ANSWER_MS, undefined, { ref: false })]);
+    } catch (error) {
+      const refusal = this.refusal(error, 0);
+      if (envelope) {
+        // Whoever saw what was written down can still run it, so this is no plain refusal.
+        this.keep(payment);
+        this.envelopes.giveUp(envelope);
+        this.failures.add(notes);
+        await this.settle(payment, refusal);
+        return job;
+      }
+      if (NO_PAYMENT.has(refusal.code)) throw refusal;
+      // Somebody else may have sent it, or this relayer before it was restarted.
+      const final = await this.settle(payment, refusal);
+      if (final) throw final;
+      if (job.status === 'unknown' && NOT_ABOUT_IT.has(refusal.code)) {
+        this.unsettled.delete(payment);
+        throw refusal;
+      }
+      this.keep(payment);
+    } finally {
+      void over.finally(() => notes.forEach((n) => this.spending.delete(n)));
+    }
+    return job;
+  }
+
+  private checkFailures(notes: readonly string[]): void {
+    const retryAfter = this.failures.wait(notes);
+    if (retryAfter === 0) return;
+    throw new RelayError(
+      'rate_limited',
+      'this payment has failed on chain several times; try it again later',
+      { reason: 'failed_before', retryAfter },
+    );
+  }
+
+  /** Checks a payment as far as it can without trying it, and puts it in the words of the program. */
+  private async prepare(
+    request: SolanaRelayRequest,
+    payload: DecodedPayload,
+    client: string,
+  ): Promise<Prepared> {
+    const { pool } = this.options;
     this.checkDeadline(payload);
     const { tokenProgram = TOKEN_PROGRAM, tokenProgramOut = TOKEN_PROGRAM } = request;
     const missing = await this.missingAccounts(payload, tokenProgram);
     await this.checkFee(payload, missing.recipient);
-
-    const held = payload.nullifiers.map(String);
-    if (held.some((n) => this.spending.has(n))) {
-      throw new RelayError('conflict', 'a transaction that spends the same notes is on its way');
-    }
     const accounts = this.accountsOf(request, payload, tokenProgram, tokenProgramOut);
-    held.forEach((n) => this.spending.add(n));
-    let envelope: PreparedEnvelope | undefined;
-    const position = missing.instructions.length;
+    const before = missing.instructions;
+    const position = before.length;
+    const isSwap = payload.swap !== undefined;
+    const whole = transact(pool, accounts, request.payload, isSwap);
+    if (this.sender.fits([...before, whole])) {
+      return { instructions: [...before, whole], position, envelope: undefined };
+    }
+    // A long route leaves no room for the payload, so that is written down first.
+    const envelope = await this.writeSwap(request, payload, client);
+    const pointing = { ...envelope, payload: request.payload };
+    const short = transactEnvelope(pool, accounts, pointing, isSwap);
+    return { instructions: [...before, short], position, envelope };
+  }
+
+  /** The last moment to refuse: a payment that would fail, or that the relayer cannot pay for, is not sent. */
+  private async tryOut({ instructions, position }: Prepared): Promise<Blockhash> {
+    const [blockhash, error] = await Promise.all([
+      this.options.rpc.blockhash(),
+      this.sender.trial(instructions),
+      this.requireFunds(await this.cost()),
+    ]);
+    if (error !== null) throw refusalOf(error, position);
+    return blockhash;
+  }
+
+  /** Waits for a payment that was sent to land, or for the network to be through with it. */
+  private async follow(
+    payment: Payment,
+    landing: Promise<{ slot: number }>,
+    { position, envelope }: Prepared,
+  ): Promise<void> {
     try {
-      const isSwap = payload.swap !== undefined;
-      let own = transact(pool, accounts, request.payload, isSwap);
-      if (!this.sender.fits([...missing.instructions, own])) {
-        envelope = await this.writeSwap(request, payload, client);
-        own = transactEnvelope(pool, accounts, { ...envelope, payload: request.payload }, isSwap);
-      }
-      const instructions = [...missing.instructions, own];
-      const [{ blockhash, lastValidBlockHeight }] = await Promise.all([
-        rpc.blockhash(),
-        this.requireFunds(await this.cost()),
-      ]);
-      const transaction = this.sender.sign(instructions, blockhash);
-      const job: SolanaJob = {
-        id: randomBytes(16).toString('hex'),
-        status: 'sending',
-        createdAt: this.now(),
-      };
-      // The node tries a transaction before it takes it, so a refusal comes back here and costs nothing.
-      const landed = sendAndConfirm(rpc, transaction, lastValidBlockHeight);
-      const refused = await Promise.race([
-        landed.then(
-          () => undefined,
-          (error: unknown) => error,
-        ),
-        new Promise<undefined>((done) => setTimeout(done, 1_500)),
-      ]);
-      if (refused) throw this.refusal(refused, position);
-      this.keep(job);
-      void landed
-        .then(
-          ({ signature, slot }) => {
-            Object.assign(job, { status: 'landed', signature, slot });
-            this.options.log.info('relayed', { job: job.id, slot });
-            if (envelope) this.envelopes.used(envelope);
-            return this.finish();
-          },
-          (error: unknown) => {
-            if (envelope) this.envelopes.giveUp(envelope);
-            const { code, message } = this.refusal(error, position);
-            Object.assign(job, { status: 'failed', error: { code, message } });
-            this.options.log.warn('relay failed', { job: job.id, code });
-          },
-        )
-        .finally(() => held.forEach((n) => this.spending.delete(n)));
-      return job;
+      const { slot } = await landing;
+      if (envelope) this.envelopes.used(envelope);
+      this.landed(payment.job, { slot });
     } catch (error) {
-      held.forEach((n) => this.spending.delete(n));
       if (envelope) this.envelopes.giveUp(envelope);
-      throw this.refusal(error, position);
+      if (error instanceof TransactionFailedError) {
+        this.failures.add(payment.payload.nullifiers.map(String));
+      }
+      await this.settle(payment, this.refusal(error, position));
+    }
+    void this.finish();
+  }
+
+  /**
+   * Ends a job whose own transaction did not do it, once the chain has been asked about the payment itself: somebody else
+   * may have sent it. Answers with what it failed for, or with nothing while it may yet be on chain.
+   */
+  private async settle(payment: Payment, refusal: RelayError): Promise<RelayError | undefined> {
+    const { rpc, pool, log } = this.options;
+    const { job, digest, payload } = payment;
+    try {
+      const outcome = await outcomeOf(rpc, pool, payload);
+      if (outcome.status === 'landed') {
+        this.landed(job, outcome);
+        return undefined;
+      }
+      if (outcome.status === 'unspent' && refusal.details.reason === ALREADY_SPENT) {
+        throw new SolanaNodeError(
+          'one node says that the notes are spent, another that they are not',
+        );
+      }
+      const final =
+        outcome.status === 'spent'
+          ? new RelayError('simulation_failed', 'its notes went into another transaction', {
+              reason: ALREADY_SPENT,
+            })
+          : refusal;
+      Object.assign(job, { status: 'failed', error: shownError(final) });
+      // Failed for good, so the next request like it is a new one.
+      this.answers.delete(digest);
+      if (this.jobs.has(job.id)) log.warn('relay failed', { job: job.id, code: final.code });
+      return final;
+    } catch (error) {
+      log.warn('node trouble', { error: nameOf(error) });
+      Object.assign(job, {
+        status: 'unknown',
+        error: { code: 'unavailable', message: 'the network does not say yet whether it landed' },
+      });
+      this.unsettled.set(payment, refusal);
+      return undefined;
+    }
+  }
+
+  private landed(job: SolanaJob, where: { slot: number; signature?: string }): void {
+    const { signature = job.signature, slot } = where;
+    Object.assign(job, { status: 'landed', signature, slot });
+    delete job.error;
+    this.options.log.info('relayed', { job: job.id, slot });
+  }
+
+  /** Asks again about payments whose end no node could tell. Like `finish`, it never fails. */
+  settleUnknown(): Promise<void> {
+    return (this.settling ??= this.settleSome().finally(() => (this.settling = undefined)));
+  }
+
+  private async settleSome(): Promise<void> {
+    for (const [payment, refusal] of [...this.unsettled].slice(0, SETTLED_AT_ONCE)) {
+      // One that stays unknown goes to the end, so all get their turn.
+      this.unsettled.delete(payment);
+      if (this.jobs.has(payment.job.id)) await this.settle(payment, refusal);
     }
   }
 
@@ -521,12 +689,13 @@ export class SolanaRelayer {
     return refusalOf(reason, position);
   }
 
-  private keep(job: SolanaJob): void {
-    for (const [id, { createdAt }] of this.jobs) {
-      if (createdAt + JOB_TTL_MS > this.now() && this.jobs.size < MAX_JOBS) break;
+  private keep(payment: Payment): void {
+    for (const [id, old] of this.jobs) {
+      if (old.job.createdAt + JOB_TTL_MS > this.now() && this.jobs.size < MAX_JOBS) break;
       this.jobs.delete(id);
+      this.answers.delete(old.digest);
     }
-    this.jobs.set(job.id, job);
+    this.jobs.set(payment.job.id, payment);
   }
 
   /** Its own balance, in base58 for a log or a health page. */
@@ -538,3 +707,22 @@ export class SolanaRelayer {
     return { address: toBase58(this.address), lamports, waiting: tree.queued - tree.rootLeaves };
   }
 }
+
+const shownError = ({ code, message, details: { reason } }: RelayError) => ({
+  code,
+  message,
+  ...(reason !== undefined && { reason }),
+});
+
+/** The same for the same request only: a proof also covers where a swap goes. */
+const digestOf = (request: SolanaRelayRequest): string =>
+  createHash('sha256')
+    .update(request.payload)
+    .update(JSON.stringify(shortened(request)))
+    .digest('hex');
+
+const shortened = ({ accounts, tokenProgram, tokenProgramOut }: SolanaRelayRequest) => [
+  accounts.map(({ address, writable }) => [address, writable]),
+  tokenProgram,
+  tokenProgramOut,
+];

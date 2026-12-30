@@ -10,7 +10,16 @@ import { createLogger } from '../src/log';
 import { SolanaRelayer } from '../src/solana/relayer';
 import { createSolanaServer } from '../src/solana/server';
 import samples from './fixtures/solana.json';
-import { FakeNode, NOW, USDC, customError, sample, samplePool, sampleSwap } from './solana-node';
+import {
+  FakeNode,
+  NOW,
+  USDC,
+  another,
+  customError,
+  sample,
+  samplePool,
+  sampleSwap,
+} from './solana-node';
 
 const at = (address: string) => fromBase58(address);
 const pool = samplePool();
@@ -106,13 +115,14 @@ describe('relaying', () => {
   });
 
   it('makes its own token account when it has none, and the recipient’s for a higher fee', async () => {
-    const request = { payload: sample('withdraw-usdc-fee-from-amount'), accounts: [] };
+    // Notes of its own each time, or it would be the same payment.
+    const request = () => ({ payload: another('withdraw-usdc-fee-from-amount'), accounts: [] });
     const own = tokenAccountOf(relayer.address, USDC);
     const theirs = tokenAccountOf(at(samples.recipient), USDC);
     const send = async (...present: SolanaAddress[]): Promise<number> => {
       node.present.clear();
       present.forEach((a) => node.hold(a));
-      await landed((await relayer.relay(request)).id);
+      await landed((await relayer.relay(request())).id);
       return node.sent.at(-1)!.length;
     };
     const bare = await send(own, theirs);
@@ -145,16 +155,6 @@ describe('relaying', () => {
     await expect(relayer.relay({ payload: payload.slice(1), accounts: [] })).rejects.toMatchObject({
       code: 'bad_request',
     });
-  });
-
-  it('sends the same notes once', async () => {
-    node.outcome = 'never';
-    const request = { payload: sample('withdraw-sol-fee-lane'), accounts: [] };
-    const first = relayer.relay(request);
-    await vi.waitFor(() => expect(node.sent).toHaveLength(1));
-    await expect(relayer.relay(request)).rejects.toMatchObject({ code: 'conflict' });
-    node.outcome = 'lands';
-    await landed((await first).id);
   });
 
   it('says why the pool refused, and lets the notes go again', async () => {
@@ -300,6 +300,33 @@ describe('the web interface', () => {
   ])('refuses %s', async (_what, path, body, status) => {
     await listen();
     expect((await post(path, body)).status).toBe(status);
+  });
+
+  it('tells of a payment that failed on chain, and when to try it again', async () => {
+    await listen();
+    node.outcome = 'fails';
+    const body = { payload: samples['withdraw-sol-fee-lane'].payload };
+    for (let i = 0; i < 3; i++) {
+      const job = (await (await post('/v1/solana/relay', body)).json()) as { id: string };
+      await vi.waitFor(() => expect(relayer.job(job.id)?.status).toBe('failed'));
+      const shown: unknown = await (await fetch(`${url}/v1/solana/jobs/${job.id}`)).json();
+      expect(shown).toEqual({
+        id: job.id,
+        status: 'failed',
+        signature: expect.any(String) as string,
+        error: {
+          code: 'simulation_failed',
+          message: 'the pool refuses this transaction',
+          reason: '98',
+        },
+      });
+    }
+    const refused = await post('/v1/solana/relay', body);
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get('retry-after')).toBe('20');
+    expect(await refused.json()).toMatchObject({
+      error: { code: 'rate_limited', reason: 'failed_before', retryAfter: 20 },
+    });
   });
 
   it('slows down a client that asks too often', async () => {

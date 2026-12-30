@@ -1,12 +1,17 @@
 import {
   KIND,
+  SYSTEM_PROGRAM,
+  accountKeys,
   createTokenAccount,
   decodePayload,
+  swapAccounts,
   toBase58,
+  transact,
   transactAccounts,
   transactEnvelope,
+  transferSol,
 } from '@moor/shielded/solana';
-import type { SolanaAddress } from '@moor/shielded/solana';
+import type { SignatureStatus, SolanaAddress, SolanaRpc } from '@moor/shielded/solana';
 import { bytesToHex, zeroAddress } from 'viem';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -14,7 +19,7 @@ import { createLogger } from '../src/log';
 import { SolanaRelayer } from '../src/solana/relayer';
 import type { SolanaRelayRequest, SolanaRelayerOptions } from '../src/solana/relayer';
 import { LocalChain, SOL, hasLocalChain } from './solana-chain';
-import { keyOf, startRelayer } from './solana-node';
+import { keyOf, signatureOf, startRelayer } from './solana-node';
 import type { Key } from './solana-node';
 
 /** The Solana relayer against the pool's own program on a chain on this computer: what it can be made to pay. */
@@ -62,6 +67,37 @@ async function through(relayer: SolanaRelayer, request: SolanaRelayRequest) {
 const balance = (address: SolanaAddress) => chain.rpc.balance(address);
 const inSol = async (relayer: SolanaRelayer) => (await relayer.fees(zeroAddress))!;
 const isThere = async (address: SolanaAddress) => (await chain.rpc.account(address)) !== null;
+
+/**
+ * A node on which something else happens between the trial of a payment and its block, as on a real network. The local
+ * chain does not take a transaction that fails, so those the relayer would have paid for are counted here.
+ */
+function racing(between: () => Promise<unknown>) {
+  const failed = new Map<string, unknown>();
+  const rpc: SolanaRpc = {
+    ...chain.rpc,
+    async call<T>(method: string, params: readonly unknown[]): Promise<T> {
+      if (method !== 'sendTransaction') return chain.rpc.call<T>(method, params);
+      await between();
+      try {
+        return await chain.rpc.call<T>(method, params);
+      } catch (error) {
+        const transaction = Buffer.from(params[0] as string, 'base64');
+        const signature = signatureOf(new Uint8Array(transaction));
+        failed.set(signature, (error as { data: { err: unknown } }).data.err);
+        return signature as T;
+      }
+    },
+    async statuses(signatures) {
+      const found = await chain.rpc.statuses(signatures);
+      return found.map((status, i): SignatureStatus | null => {
+        const err = failed.get(signatures[i]!);
+        return err ? { slot: 1, err, confirmationStatus: 'confirmed' } : status;
+      });
+    },
+  };
+  return { rpc, failed };
+}
 
 describe.skipIf(!hasLocalChain)(
   'the relayer on the pool’s own program',
@@ -212,8 +248,9 @@ describe.skipIf(!hasLocalChain)(
           details: { reason: '55' },
         });
         const again = await longSwap();
-        await through(relayer, again);
-        await expect(victim.relay(again)).rejects.toMatchObject({ details: { reason: '67' } });
+        const { signature } = await through(relayer, again);
+        // This one went through already, and is not paid for a second time.
+        expect(await victim.relay(again)).toMatchObject({ status: 'landed', signature });
         expect(await balance(victim.address)).toBe(5n * SOL);
       });
 
@@ -226,6 +263,149 @@ describe.skipIf(!hasLocalChain)(
           async () => expect(5n * SOL - (await balance(key.address))).toBe(2n * PER_TRANSACTION),
           { timeout: 10_000 },
         );
+      });
+    });
+
+    describe('payments', () => {
+      let someone: SolanaAddress;
+      let people = 0;
+      const withdrawal = async (terms: object = {}) => {
+        someone = keyOf(`person ${people++}`).address;
+        const relayerFee = (await inSol(relayer)).transaction;
+        return chain.payload({
+          kind: KIND.withdraw,
+          amount: SOL,
+          recipient: someone,
+          relayerFee,
+          ...terms,
+        });
+      };
+      const spentRecord = (payload: Uint8Array) =>
+        isThere(chain.pool.spent(decodePayload(payload).nullifiers[0]!));
+
+      it('cost nothing when their trial fails', async () => {
+        const before = await balance(relayer.address);
+        const refuse = async (terms: object, reason: string) =>
+          expect(
+            relayer.relay({ payload: await withdrawal(terms), accounts: [] }),
+          ).rejects.toMatchObject({ code: 'simulation_failed', details: { reason } });
+        await refuse({ root: 5n }, '55');
+        await refuse({ relayerFee: 10n * SOL }, '52');
+        await refuse({ moorFee: 1n }, '61');
+        await refuse({ amount: 100_000n * SOL }, '70');
+        // Less than an empty account needs.
+        await refuse({ amount: 1_000n }, 'rent');
+        expect(await balance(relayer.address)).toBe(before);
+      });
+
+      it('leave a deadline its slow clock missed to the program', async () => {
+        const slow = relayerOf(keyOf('honest relayer'), { now: () => Date.now() - 60 * MINUTE });
+        const deadline = BigInt(Math.floor(Date.now() / 1000) - 30);
+        await expect(
+          slow.relay({ payload: await withdrawal({ deadline }), accounts: [] }),
+        ).rejects.toMatchObject({ details: { reason: '54' } });
+      });
+
+      it('that were sent before a restart are known after it, and cost nothing more', async () => {
+        const key = keyOf('honest relayer');
+        const payload = await withdrawal();
+        const { signature } = await relayer.relay({ payload, accounts: [] });
+        // The process ends here, with the answer still on its way.
+        const restarted = relayerOf(key);
+        await vi.waitFor(async () => expect(await spentRecord(payload)).toBe(true));
+        await relayer.finish();
+        const before = await balance(key.address);
+        expect(await restarted.relay({ payload, accounts: [] })).toMatchObject({
+          status: 'landed',
+          signature,
+        });
+        expect(await balance(key.address)).toBe(before);
+        expect(await balance(someone)).toBe(SOL);
+      });
+
+      it('have landed when a stranger was faster, for one lost fee', async () => {
+        const rival = await chain.newKey('faster relayer', 10n * SOL);
+        const payload = await withdrawal();
+        const theirs: string[] = [];
+        const { rpc, failed } = racing(async () => {
+          if (theirs.length > 0) return;
+          const accounts = transactAccounts(chain.pool, rival.address, decodePayload(payload));
+          theirs.push(
+            (await chain.send([transact(chain.pool, accounts, payload)], rival)).signature,
+          );
+        });
+        const slower = relayerOf(keyOf('honest relayer'), { rpc });
+        const job = await through(slower, { payload, accounts: [] });
+        expect(job).toMatchObject({ status: 'landed', signature: theirs[0] });
+        expect(await balance(someone)).toBe(SOL);
+        expect(failed.size).toBe(1);
+        // Asked once more, by somebody who did not get the answer.
+        expect((await slower.relay({ payload, accounts: [] })).id).toBe(job.id);
+        expect(failed.size).toBe(1);
+      });
+
+      it('are not paid for again and again when somebody makes each of them fail', async () => {
+        const trickster = await chain.newKey('recipient that empties itself', SOL);
+        const other = keyOf('second pocket');
+        // Too little for an empty account, so it only arrives while the recipient holds something already.
+        const payload = await withdrawal({ amount: 1_000n, recipient: trickster.address });
+        const { rpc, failed } = racing(async () => {
+          const all = (await balance(trickster.address)) - 5_000n;
+          await chain.send([transferSol(trickster.address, other.address, all)], trickster);
+        });
+        const victim = relayerOf(keyOf('honest relayer'), { rpc });
+        for (let i = 0; i < 10; i++) {
+          await through(victim, { payload, accounts: [] }).catch(() => undefined);
+          const back = await balance(other.address);
+          if (back > 5_000n) {
+            await chain.send([transferSol(other.address, trickster.address, back - 5_000n)], other);
+          }
+        }
+        expect(await spentRecord(payload)).toBe(false);
+        expect(failed.size).toBe(3);
+      });
+
+      it('lose a stranger’s race for their fee and nothing of the person’s', async () => {
+        const thief = await chain.newKey('thief', 10n * SOL);
+        const fee = (await inSol(relayer)).transaction;
+        const request = await chain.swapPayload(SOL, 60_000_000n, { relayerFee: fee, extra: 14 });
+        const thiefHad = await balance(thief.address);
+        const key = await chain.newKey('relayer that is robbed', 5n * SOL);
+        const read = decodePayload(request.payload);
+        let theirs: string | undefined;
+        const { rpc } = racing(async () => {
+          if (theirs) return;
+          // Everything it needs is public the moment the envelope is there.
+          const { route, mintOut } = read.swap!;
+          const accounts = swapAccounts(chain.pool, thief.address, read, {
+            mintOut,
+            program: route.program,
+            accounts: request.accounts,
+          });
+          const envelope = { address: written!, writer: key.address, payload: request.payload };
+          const run = transactEnvelope(chain.pool, accounts, envelope, true);
+          theirs = (await chain.send([run], thief)).signature;
+        });
+        let written: SolanaAddress | undefined;
+        const watching = {
+          ...rpc,
+          send: (transaction: Uint8Array) => {
+            // The writer, the pool, the envelope and two programs: only one of them is new.
+            const known = [
+              key.address,
+              chain.pool.ref.pool,
+              chain.pool.ref.program,
+              SYSTEM_PROGRAM,
+            ];
+            written ??= accountKeys(transaction).find((a) => !known.includes(a));
+            return rpc.send(transaction);
+          },
+        };
+        const robbed = relayerOf(key, { rpc: watching });
+        const job = await through(robbed, request);
+        expect(job).toMatchObject({ status: 'landed', signature: theirs });
+        expect((await balance(thief.address)) - thiefHad).toBeGreaterThan(0n);
+        expect(await spentRecord(request.payload)).toBe(true);
       });
     });
 

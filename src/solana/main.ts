@@ -74,16 +74,15 @@ async function main() {
     trustProxyHops: Number(env('TRUST_PROXY_HOPS', '0')),
     log,
   });
-  // Deposits come from wallets, which leave the hashing to whoever does it: this relayer looks for it.
-  const tick = async () => {
-    await relayer.finish().catch(() => undefined);
-    await relayer.closeOld().catch(() => undefined);
-  };
+  // Deposits come from wallets, which leave the hashing to whoever does it: this relayer looks for it. Each of these
+  // shares one run with whoever calls it meanwhile, and none waits for another.
   void (async () => {
     for (let last = 0; ;) {
       if (relayer.expectsDeposit() || Date.now() - last >= ADVANCE_EVERY_MS) {
         last = Date.now();
-        await tick();
+        void relayer.finish();
+        void relayer.closeOld();
+        void relayer.settleUnknown();
       }
       await sleep(LOOK_EVERY_MS, undefined, { ref: false });
     }

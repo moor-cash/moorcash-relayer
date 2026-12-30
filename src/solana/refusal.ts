@@ -5,6 +5,13 @@ import { RelayError } from '../relayer';
 /** What both token programs and the System program answer when there is less money than has to move. */
 const NOT_ENOUGH = 1;
 
+/** `InsufficientFundsForRent`, with the account in it, or `InvalidRentPayingAccount` as older nodes say. */
+const isAboutRent = (error: unknown) => /Rent/.test(JSON.stringify(error) ?? '');
+
+/** The payer of a transaction has nothing to pay its fee with. */
+const cannotPay = (error: unknown) =>
+  error === 'AccountNotFound' || error === 'InsufficientFundsForFee';
+
 /** The instruction a transaction failed at, and the number or word its program gave. */
 function failedAt(error: unknown): { index: number; code: number | string } | undefined {
   const [index, cause] =
@@ -16,15 +23,13 @@ function failedAt(error: unknown): { index: number; code: number | string } | un
 
 /** Whether all that is wrong is that whoever pays has too little. */
 export function lacksMoney(error: unknown, instruction: number): boolean {
-  if (error === 'AccountNotFound' || error === 'InsufficientFundsForFee') return true;
-  if (typeof error === 'object' && error !== null && 'InsufficientFundsForRent' in error)
-    return true;
   const failed = failedAt(error);
-  return failed?.index === instruction && failed.code === NOT_ENOUGH;
+  if (failed) return failed.index === instruction && failed.code === NOT_ENOUGH;
+  return cannotPay(error) || isAboutRent(error);
 }
 
 /**
- * A transaction's error in the words of the API. `instruction` is where the pool's own instruction stands: one that
+ * The error of a transaction the relayer pays for, in the words of the API. `instruction` is where the pool's own instruction stands: one that
  * failed before it makes a token account, and its number means something else than the pool's.
  */
 export function refusalOf(error: unknown, instruction: number): RelayError {
@@ -39,7 +44,10 @@ export function refusalOf(error: unknown, instruction: number): RelayError {
       reason: String(failed.code),
     });
   }
-  if (typeof error === 'object' && error !== null && 'InsufficientFundsForRent' in error) {
+  if (cannotPay(error)) {
+    return new RelayError('insufficient_relayer_balance', 'the relayer is short of SOL');
+  }
+  if (isAboutRent(error)) {
     return new RelayError('simulation_failed', 'it leaves an account with less than Solana asks', {
       reason: 'rent',
     });

@@ -100,7 +100,7 @@ export class RelayError extends Error {
   constructor(
     readonly code: ErrorCode,
     message: string,
-    readonly details: { reason?: string; requiredFee?: bigint } = {},
+    readonly details: { reason?: string; requiredFee?: bigint; retryAfter?: number } = {},
   ) {
     super(message);
   }
