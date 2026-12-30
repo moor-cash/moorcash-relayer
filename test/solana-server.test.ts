@@ -249,6 +249,16 @@ describe('who is asking', () => {
     expect(logged).toHaveLength(0);
   });
 
+  it('keeps a quiet connection longer than a tunnel in front does', async () => {
+    await listen({ trustProxyHops: 1 });
+    expect((await read('/v1/solana', '203.0.113.7')).headers.get('keep-alive')).toBe('timeout=120');
+  });
+
+  it('is hung up on after five quiet seconds when it comes straight from the network', async () => {
+    await listen();
+    expect((await read('/v1/solana')).headers.get('keep-alive')).toBe('timeout=5');
+  });
+
   it('is one network with IPv6, not each of its addresses', async () => {
     await listen({ readRateLimit: 3, trustProxyHops: 1 });
     const answers: number[] = [];

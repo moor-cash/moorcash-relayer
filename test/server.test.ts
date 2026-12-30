@@ -59,6 +59,7 @@ async function start(
   config: ChainConfig = chainConfig,
   pauseFile: string | null = null,
   otherChains: [number, ChainRuntime][] = [],
+  trustProxyHops = 0,
 ) {
   const log = createLogger('debug', (line) => logs.push(line));
   const chains = new Map<number, ChainRuntime>([
@@ -76,7 +77,7 @@ async function start(
     forwardRateLimit: 100,
     sealedRateLimit: 100,
     sealedRelayRateLimit: 100,
-    trustProxyHops: 0,
+    trustProxyHops,
     log,
     pauseFile,
     lists: new Map([[CHAIN_ID, { statement: (groups) => Promise.resolve(statementOf(groups)) }]]),
@@ -155,6 +156,17 @@ describe('GET /fees and /health', () => {
         { chainId: 56, ready: false },
       ],
     });
+  });
+
+  it('keeps a quiet connection longer than a tunnel in front does, and no other', async () => {
+    const quiet = async (hops: number) => {
+      const { base } = await start(undefined, undefined, undefined, null, [], hops);
+      const { headers } = await fetch(`${base}/health`);
+      server!.closeAllConnections();
+      return headers.get('keep-alive');
+    };
+    expect(await quiet(0)).toBe('timeout=5');
+    expect(await quiet(1)).toBe('timeout=120');
   });
 
   it('answers a CORS preflight', async () => {

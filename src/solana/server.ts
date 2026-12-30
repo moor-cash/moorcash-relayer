@@ -9,7 +9,7 @@ import type { Logger } from '../log';
 import { isPaused } from '../pause';
 import { RateLimiter } from '../rate-limit';
 import { HTTP_STATUS, RelayError } from '../relayer';
-import { clientOf } from '../server';
+import { clientOf, quietTime } from '../server';
 import type { SolanaFees } from './fees';
 import type { History } from './history';
 import type { DepositRequest, SolanaJob, SolanaRelayRequest, SolanaRelayer } from './relayer';
@@ -151,7 +151,7 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
   });
   server.headersTimeout = 10_000;
   server.requestTimeout = 60_000;
-  server.keepAliveTimeout = 5_000;
+  server.keepAliveTimeout = quietTime(options.trustProxyHops);
   server.maxHeadersCount = 50;
   return server;
 }

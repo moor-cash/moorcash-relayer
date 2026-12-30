@@ -92,7 +92,7 @@ export function createRelayServer(options: ServerOptions): Server {
   });
   server.headersTimeout = 10_000;
   server.requestTimeout = 60_000;
-  server.keepAliveTimeout = 5_000;
+  server.keepAliveTimeout = quietTime(options.trustProxyHops);
   server.maxHeadersCount = 50;
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -333,6 +333,13 @@ function parseJson(text: string): unknown {
 }
 
 const malformed = () => new RelayError('bad_request', 'the body is not valid JSON');
+
+/**
+ * How long a connection may stay quiet, in milliseconds. A tunnel keeps its own open for 90 seconds and may use one at
+ * any moment; were this end to hang up first, a payment sent on it just then would be lost. Strangers who come straight
+ * from the network get five seconds, so that quiet connections cannot fill the relayer up.
+ */
+export const quietTime = (hops: number) => (hops > 0 ? 120_000 : 5_000);
 
 /**
  * The client address used for the rate limit. Behind `hops` trusted reverse proxies it is the X-Forwarded-For entry
