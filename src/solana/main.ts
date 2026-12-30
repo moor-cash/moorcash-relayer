@@ -39,7 +39,8 @@ const ADVANCE_EVERY_MS = 5_000;
 
 async function main() {
   const log = createLogger();
-  const rpc = solanaRpc(env('SOLANA_RPC_URL'));
+  // The spares come after the first, separated by commas.
+  const rpc = solanaRpc(env('SOLANA_RPC_URL').split(','));
   const { ref, state } = await loadPool(
     rpc,
     solanaAddress(env('MOOR_SOLANA_PROGRAM')),
