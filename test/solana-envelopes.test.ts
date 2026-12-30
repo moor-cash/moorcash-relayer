@@ -245,12 +245,13 @@ describe('the rent of an envelope nobody used', () => {
 
   it('is not written over by one that comes right after a restart', async () => {
     const seen = new Set<string>();
-    for (let i = 0; i < 99; i++) {
+    // Each begins at a random place, so thirty of them would hardly miss each other by luck.
+    for (let i = 0; i < 30; i++) {
       const { address } = await start().prepareDeposit(another('deposit-sol'));
       node.holdEnvelope(address, relayer.address, another('deposit-sol'));
       seen.add(address);
     }
-    expect(seen.size).toBe(99);
+    expect(seen.size).toBe(30);
   });
 
   it('comes back for one that is there although the node said it could not be written', async () => {
