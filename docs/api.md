@@ -265,6 +265,36 @@ builder endpoint; rollups whose sequencer keeps a private mempool are less expos
 Jobs are kept in memory for an hour after they are created; after that, or after a restart, the answer is 404 and the
 chain is the record. `id` is 32 lowercase hex characters; anything else is a 404.
 
+## GET /v1/list/:chainId
+
+What this relayer makes of the pool's short list, a few bytes for each transaction from which a wallet can tell its own
+([src/list/format.ts](../src/list/format.ts) has the format). A server hands the list out; the relayer reads the chain
+itself, makes the list with its own code, and signs for what it got. Wallets use the list only as far as it is signed, so
+neither the server nor a relayer can leave a payment out alone. Optional: a relayer without it answers 404.
+
+`GET /v1/list/4663?groups=12`
+
+```json
+{ "groups": 12, "digest": "0x4358...", "signature": "0xf100..." }
+```
+
+- `groups` is how many of the list's first groups the digest is of: as many as were asked for or fewer, when the relayer
+  has not read that far or keeps no more of an older part than the hash of each 16 groups.
+- `digest` is the SHA-256 of the SHA-256 hashes of each 16 groups; the last of those may have fewer.
+- `signature` is the hot wallet's EIP-191 signature of these lines, joined by line feeds, the address in lowercase:
+
+```
+Moor short list
+Version: 1
+Chain: 4663
+Pool: 0x...
+Groups: 12
+Digest: 0x...
+```
+
+- 404 `not_found` for a chain whose list this relayer does not make, and while no group is full; 400 `bad_request` when
+  `groups` is not a whole number from 1 up.
+
 ## Errors
 
 Every error is JSON with the HTTP status below:

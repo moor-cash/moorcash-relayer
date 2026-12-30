@@ -172,6 +172,10 @@ Fill in `.env`:
   it at 0 to do that yourself.
 - `RELAYER_4663_MAX_GAS_PRICE` and `RELAYER_4663_MIN_BALANCE`: what you are willing to lose in a bad hour, and the
   floor the hot wallet never spends below.
+- `RELAYER_4663_LIST`, optionally: `off` when your relayer should not make the pool's short list
+  ([docs/api.md](api.md#get-v1listchainid)). It asks the endpoint about 140 times when it first reads the pool and three
+  times a minute after that. What it has is in `/var/lib/moor-relayer/list-4663.json`; remove that file and restart to
+  have it read the pool from the start.
 - `AGENT_PUBLIC_URL=https://relay.<your domain>` and `AGENT_RELAYER_ADDRESS` from step 2.
 - `AGENT_ALERT_WEBHOOK`, optionally: a URL that accepts a JSON POST of `{level, event, detail, at}` (a chat webhook,
   a phone notification service).

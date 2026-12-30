@@ -11,6 +11,9 @@ importers:
       '@moor/contracts':
         specifier: github:moor-cash/moorcash-interface#5ef8fc748e1bdc58392b6940e7b7d15f03bba1e8&path:packages/contracts
         version: https://codeload.github.com/moor-cash/moorcash-interface/tar.gz/5ef8fc748e1bdc58392b6940e7b7d15f03bba1e8#path:packages/contracts
+      '@noble/hashes':
+        specifier: 1.8.0
+        version: 1.8.0
       hpke:
         specifier: 1.1.10
         version: 1.1.10

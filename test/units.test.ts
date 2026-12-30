@@ -37,6 +37,30 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ ...baseEnv(), RELAYER_31337_ROUTER: 'nope' })).toThrow(/ROUTER/);
   });
 
+  it('knows whose short list to build, and is told otherwise by one line', () => {
+    const pool = '0x00000000333a85a114daE0eC29c4A626caEcd1bd';
+    const robinhood = Object.fromEntries(
+      Object.entries(baseEnv()).map(([name, value]) => [name.replace('31337', '4663'), value]),
+    );
+    const env = { ...robinhood, RELAYER_CHAINS: '4663', RELAYER_4663_POOLS: pool };
+    const list = (more: Record<string, string>) =>
+      loadConfig({ ...env, ...more }).chains.get(4663)!.list;
+    expect(list({})).toEqual({
+      pool,
+      forwarder: '0xB33e6b2CF664b53870C94F6414Fc2Bd20214fe4C',
+      firstBlock: 144_984_531,
+      behind: 33_000,
+    });
+    expect(list({ RELAYER_4663_LIST: 'off' })).toBeNull();
+    expect(list({ RELAYER_4663_POOLS: POOL })).toBeNull();
+    const forwarder = '0x00000000000000000000000000000000000000AA';
+    expect(list({ RELAYER_4663_LIST: `${forwarder},7,20` })).toEqual({
+      ...{ pool, forwarder, firstBlock: 7, behind: 20 },
+    });
+    for (const bad of ['on', `${forwarder},7`, 'nope,7,20', `${forwarder},x,20`])
+      expect(() => list({ RELAYER_4663_LIST: bad })).toThrow(/LIST/);
+  });
+
   it('reads chains, pools, fees and defaults', () => {
     const env: Record<string, string | undefined> = baseEnv();
     const config = loadConfig(env);
@@ -51,6 +75,7 @@ describe('loadConfig', () => {
       maxGasPrice: 50_000_000_000n,
       minBalance: 0n,
       swapMarginBps: 10,
+      list: null,
     });
     expect(config).toMatchObject({
       host: '127.0.0.1',

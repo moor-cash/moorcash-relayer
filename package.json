@@ -22,6 +22,7 @@
   },
   "dependencies": {
     "@moor/contracts": "github:moor-cash/moorcash-interface#5ef8fc748e1bdc58392b6940e7b7d15f03bba1e8&path:packages/contracts",
+    "@noble/hashes": "1.8.0",
     "hpke": "1.1.10",
     "ohttp-ts": "1.0.0",
     "tsx": "4.23.15",

@@ -48,6 +48,9 @@ afterEach(async () => {
   logs = [];
 });
 
+const statementOf = (groups: number) =>
+  groups < 5 ? null : { groups: 5, digest: '0xd1' as const, signature: '0x51' as const };
+
 async function start(
   chain = new FakeChain(),
   limits = { relay: 100, read: 100 },
@@ -74,6 +77,7 @@ async function start(
     trustProxyHops: 0,
     log,
     pauseFile,
+    lists: new Map([[CHAIN_ID, { statement: (groups) => Promise.resolve(statementOf(groups)) }]]),
   });
   await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -1099,5 +1103,23 @@ describe('stats for the agent', () => {
       consecutiveFailures: 0,
       lastConfirmed: { chainId: CHAIN_ID, txHash },
     });
+  });
+});
+
+describe('GET /v1/list/:chain', () => {
+  it('says what this relayer makes of the first so many groups', async () => {
+    const { base } = await start();
+    const response = await fetch(`${base}/v1/list/${CHAIN_ID}?groups=9`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(statementOf(9));
+    expect(response.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('has nothing for a chain it does not follow, or before the first group', async () => {
+    const { base } = await start();
+    for (const path of [`${CHAIN_ID}?groups=1`, '1?groups=9', 'x?groups=9'])
+      expect((await fetch(`${base}/v1/list/${path}`)).status).toBe(404);
+    for (const query of ['', '?groups=', '?groups=-1', '?groups=1.5', '?groups=0', '?groups=1e3'])
+      expect((await fetch(`${base}/v1/list/${CHAIN_ID}${query}`)).status).toBe(400);
   });
 });
