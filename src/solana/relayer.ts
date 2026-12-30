@@ -106,6 +106,8 @@ const MAX_UNITS = 1_400_000;
 const LOADED_BYTES = 8 << 20;
 /** An envelope nobody used in this time is closed, and its rent comes back. */
 const ENVELOPE_TTL_MS = 5 * 60_000;
+/** How long a wallet may take to send the deposit written down for it before nobody waits for it any more. */
+const DEPOSIT_EXPECTED_MS = 90_000;
 const MAX_ENVELOPES = 50;
 const JOB_TTL_MS = 60 * 60_000;
 const MAX_JOBS = 10_000;
@@ -276,6 +278,11 @@ export class SolanaRelayer {
    */
   finish(): Promise<void> {
     return (this.advancing ??= this.advanceAll().finally(() => (this.advancing = undefined)));
+  }
+
+  /** Whether a wallet is about to send a deposit, whose notes someone then waits for. */
+  expectsDeposit(): boolean {
+    return [...this.envelopes.values()].some(({ at }) => at + DEPOSIT_EXPECTED_MS > this.now());
   }
 
   /** Envelopes that were never used are closed, and their rent comes back. */

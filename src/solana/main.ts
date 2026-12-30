@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { PoolAccounts, loadPool, solanaAddress, solanaRpc, toBase58 } from '@moor/shielded/solana';
 import type { SolanaAddress } from '@moor/shielded/solana';
@@ -36,6 +37,8 @@ function pricesFrom(text: string): Map<SolanaAddress, TokenPrice> {
 }
 
 const ADVANCE_EVERY_MS = 5_000;
+/** The same while a deposit is on its way, so whoever made it does not wait. */
+const LOOK_EVERY_MS = 1_000;
 
 async function main() {
   const log = createLogger();
@@ -70,9 +73,16 @@ async function main() {
   const tick = async () => {
     await relayer.finish().catch(() => undefined);
     await relayer.closeOld().catch(() => undefined);
-    setTimeout(() => void tick(), ADVANCE_EVERY_MS).unref();
   };
-  void tick();
+  void (async () => {
+    for (let last = 0; ;) {
+      if (relayer.expectsDeposit() || Date.now() - last >= ADVANCE_EVERY_MS) {
+        last = Date.now();
+        await tick();
+      }
+      await sleep(LOOK_EVERY_MS, undefined, { ref: false });
+    }
+  })();
   const port = Number(env('PORT', '8790'));
   server.listen(port, env('HOST', '127.0.0.1'), () =>
     log.info('listening', { port, relayer: toBase58(relayer.address), pool: toBase58(ref.pool) }),

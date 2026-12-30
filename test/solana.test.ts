@@ -186,6 +186,16 @@ describe('relaying', () => {
     await vi.waitFor(() => expect(node.hashed).toBe(5n));
   });
 
+  it('expects a deposit for a while after it has written one down', async () => {
+    expect(relayer.expectsDeposit()).toBe(false);
+    await relayer.prepareDeposit(payloadOf('deposit-sol'));
+    expect(relayer.expectsDeposit()).toBe(true);
+    clock += 89_000;
+    expect(relayer.expectsDeposit()).toBe(true);
+    clock += 2_000;
+    expect(relayer.expectsDeposit()).toBe(false);
+  });
+
   it('gives up for now, without an error, when no node answers', async () => {
     node.queued = 5n;
     node.treeRefusals = 1_000;
