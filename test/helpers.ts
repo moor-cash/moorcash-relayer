@@ -169,6 +169,7 @@ export function solanaOrderBody(
         receiver: word('5b'),
         orderKey: word('5c'),
         refundKey: RECIPIENT,
+        deadline: '1900000600',
         salt: word('5d'),
         ...terms,
       },

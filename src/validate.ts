@@ -80,6 +80,7 @@ export interface SolanaOrderTerms {
   receiver: Hex;
   orderKey: Hex;
   refundKey: Address;
+  deadline: bigint;
   salt: Hex;
 }
 
@@ -265,6 +266,7 @@ function solanaOrder(value: unknown): NonNullable<RelayRequest['solanaOrder']> {
     'receiver',
     'orderKey',
     'refundKey',
+    'deadline',
     'salt',
   ]);
   const word = (key: 'takeToken' | 'receiver' | 'orderKey' | 'salt') =>
@@ -284,6 +286,7 @@ function solanaOrder(value: unknown): NonNullable<RelayRequest['solanaOrder']> {
       receiver: word('receiver'),
       orderKey: word('orderKey'),
       refundKey: address(terms.refundKey, `${at}.refundKey`),
+      deadline: uint(terms.deadline, `${at}.deadline`),
       salt: word('salt'),
     },
   };

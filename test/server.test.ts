@@ -812,7 +812,12 @@ describe('a withdrawal that ends on Solana', () => {
     });
     if (functionName !== 'relay') throw new Error('not a relay call');
     expect(args[1].recipient).toBe(ONE_TIME);
-    expect(args[3]).toMatchObject({ fee: FEE, minTake: 5000n, receiver: `0x${'5b'.repeat(32)}` });
+    expect(args[3]).toMatchObject({
+      fee: FEE,
+      minTake: 5000n,
+      receiver: `0x${'5b'.repeat(32)}`,
+      deadline: 1_900_000_600n,
+    });
     expect(args[4]).toBe(FEE);
     // The same request again gets the same job, not a second transaction.
     expect((await post(body)).status).toBe(200);
@@ -840,7 +845,13 @@ describe('a withdrawal that ends on Solana', () => {
 
   it('refuses malformed terms, and an order on a swap', async () => {
     const { post } = await startServing();
-    for (const terms of [{ salt: '0x12' }, { minTake: 5 }, { extra: '1' }, { receiver: '0x' }]) {
+    for (const terms of [
+      { salt: '0x12' },
+      { minTake: 5 },
+      { extra: '1' },
+      { receiver: '0x' },
+      { deadline: 1_900_000_600 },
+    ]) {
       expect(await errorOf(await post(solanaOrderBody(terms)))).toMatchObject({
         code: 'bad_request',
       });
