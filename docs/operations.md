@@ -334,3 +334,8 @@ The wallet needs gas money on each chain, in that chain's own coin. Until it has
 ready and wallets send the user's transaction another way; the other chains carry on. `RELAYER_<id>_MIN_BALANCE` is the
 floor on each, and the relayer also keeps back the most one transaction could cost. A node that hangs on one chain does
 not hold up the others.
+
+## Solana
+
+The relayer for a pool on Solana is another process with another key. The agent does not look after it, and `install.sh`
+does not set it up. [solana.md](solana.md#running-it) has its settings, what to watch and how to keep it running.

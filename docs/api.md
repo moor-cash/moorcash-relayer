@@ -7,6 +7,8 @@ fee lane in the chain's native coin (ADR-0022 D8). This document is the contract
 
 Anyone can run a relayer and list it in RelayerRegistry. MOOR runs one on the same terms as every other (ADR-0048).
 
+A Moor Pool on Solana has a relayer of its own with an interface of its own: [solana.md](solana.md).
+
 ## Conventions
 
 - Base URL: the URL the relayer registered in RelayerRegistry, with any path it has. Endpoints are appended to it:

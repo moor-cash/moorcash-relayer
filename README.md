@@ -23,7 +23,8 @@ wallet (@moor/shielded RelayClient)                  relayer (this repo)        
   on timeout or error: next relayer (re-proves if its fee differs; a higher fee needs the user's OK)
 ```
 
-The HTTP contract is [docs/api.md](docs/api.md).
+The HTTP contract is [docs/api.md](docs/api.md). A pool on Solana has a relayer of its own, `pnpm start:solana`, with its
+interface and settings in [docs/solana.md](docs/solana.md).
 
 ## Run it
 
@@ -204,7 +205,7 @@ The relayer uses `@moor/contracts` (the ABIs of the deployed contracts) at run t
 To move to a newer version, change the commit in that line and run `pnpm install`. The packages ship TypeScript source,
 which is why the service runs with `tsx`.
 
-`@moor/shielded`, the wallet library, is needed by the type check and the end-to-end test only. It is a local link to
+`@moor/shielded`, the wallet library, is needed by the type check, the end-to-end test and the relayer for Solana. It is a local link to
 `../moor-interface`: clone moorcash-interface there at the pinned commit and run `pnpm install` in it.
 
 ## Tests
