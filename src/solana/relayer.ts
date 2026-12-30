@@ -305,7 +305,9 @@ export class SolanaRelayer {
         });
         // Someone is waiting for this money, so not only when the next round comes.
         if (++failures === ADVANCE_TRIES) return;
-        await new Promise((resolve) => setTimeout(resolve, this.options.retryMs ?? 1_000));
+        // Longer each time: a node that is asked again at once keeps refusing.
+        const pause = (this.options.retryMs ?? 1_000) * 2 ** (failures - 1);
+        await new Promise((resolve) => setTimeout(resolve, pause));
       }
     }
   }
