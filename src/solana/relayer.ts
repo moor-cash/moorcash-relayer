@@ -2,46 +2,42 @@ import { randomBytes } from 'node:crypto';
 
 import {
   KIND,
-  LARGE_TRANSACTION_BYTES,
   QUEUE_LENGTH,
+  RECENT_ROOTS,
   TOKEN_ACCOUNT_BYTES,
   TOKEN_PROGRAM,
   TREE_HEAD_BYTES,
-  TransactionExpiredError,
   advance,
-  closeEnvelope,
   createTokenAccount,
   decodePayload,
   isOnCurve,
-  largeMessage,
-  programError,
   readTree,
   sendAndConfirm,
-  signedTransaction,
   swapAccounts,
   toBase58,
   tokenAccountOf,
   transact,
   transactAccounts,
   transactEnvelope,
-  transactionBytes,
-  writeEnvelope,
 } from '@moor/shielded/solana';
 import type {
   AccountMeta,
   DecodedPayload,
-  Instruction,
   RouteAccount,
   SolanaAddress,
   SolanaRpc,
   TreeState,
   PoolAccounts,
 } from '@moor/shielded/solana';
-import { ed25519 } from '@noble/curves/ed25519';
-import { bytesToHex, zeroAddress } from 'viem';
+import { numberToBytes, zeroAddress } from 'viem';
 
 import type { Logger } from '../log';
 import { RelayError } from '../relayer';
+import { ENVELOPE_HEADER, Envelopes, ownedBy } from './envelopes';
+import type { EnvelopeRequest, PreparedEnvelope } from './envelopes';
+import type { ProofCheck } from './proof';
+import { lacksMoney, nameOf, refusalOf, transactionError } from './refusal';
+import { Sender } from './sender';
 
 /** What one token is worth in lamports, for fees taken in that token: `lamports` for `units` of it. */
 export interface TokenPrice {
@@ -60,6 +56,10 @@ export interface SolanaRelayerOptions {
   marginBps: bigint;
   /** What it pays for a place in the block, per transaction. */
   priorityFee: bigint;
+  /** Below this many lamports it takes nothing on: what is left is for the tree's work. */
+  minBalance: bigint;
+  /** For a swap that has to be written down before the network can try it. */
+  checkProof: ProofCheck;
   log: Logger;
   now?: () => number;
   /** The pause before asking a node again that refused while notes wait for their root. */
@@ -91,28 +91,27 @@ export interface SolanaJob {
   createdAt: number;
 }
 
-export interface PreparedEnvelope {
-  address: SolanaAddress;
-  writer: SolanaAddress;
-  nonce: bigint;
+export interface DepositRequest {
+  /** Who will sign it. Without this the relayer cannot tell whether they have the money. */
+  depositor?: SolanaAddress;
+  tokenProgram?: SolanaAddress;
 }
 
-const SIGNATURE_LAMPORTS = 5_000n;
 /** `advance` transactions a swap needs until its notes are under a root, one hash being about 190,000 units. */
 const ADVANCES = 6n;
 const HASHES_PER_ADVANCE = 6;
 const ADVANCE_TRIES = 5;
-const MAX_UNITS = 1_400_000;
-const LOADED_BYTES = 8 << 20;
-/** An envelope nobody used in this time is closed, and its rent comes back. */
-const ENVELOPE_TTL_MS = 5 * 60_000;
-/** How long a wallet may take to send the deposit written down for it before nobody waits for it any more. */
-const DEPOSIT_EXPECTED_MS = 90_000;
-const MAX_ENVELOPES = 50;
+/** Deposits nobody has finished yet hold one part in so many of its SOL at most. */
+const DEPOSITS_SHARE = 5n;
 const JOB_TTL_MS = 60 * 60_000;
 const MAX_JOBS = 10_000;
 const LEAST_DEADLINE_SECONDS = 15;
 const SPENT_BYTES = 0;
+const ROOT_BYTES = 32;
+/** What the pool answers to these, for a swap that has to be right before it is written down. */
+const UNKNOWN_ROOT = '55';
+const INVALID_PROOF = '66';
+const ALREADY_SPENT = '67';
 
 /**
  * Sends proved transactions to a Moor Pool on Solana from its own account: the only signer the network sees. It cannot
@@ -125,15 +124,18 @@ export class SolanaRelayer {
   readonly address: SolanaAddress;
   private readonly jobs = new Map<string, SolanaJob>();
   private readonly spending = new Set<string>();
-  private readonly envelopes = new Map<bigint, { at: number }>();
+  private readonly sender: Sender;
+  private readonly envelopes: Envelopes;
   private readonly now: () => number;
   private advancing: Promise<void> | undefined;
-  private signed = 0;
   private rents: Promise<{ spent: bigint; tokenAccount: bigint }> | undefined;
 
   constructor(private readonly options: SolanaRelayerOptions) {
-    this.address = bytesToHex(ed25519.getPublicKey(options.secret));
+    const { rpc, pool, log } = options;
     this.now = options.now ?? Date.now;
+    this.sender = new Sender(rpc, options.secret, options.priorityFee);
+    this.address = this.sender.address;
+    this.envelopes = new Envelopes({ rpc, pool, log, sender: this.sender, now: this.now });
   }
 
   /** The rents never change while the relayer runs; a failed read is not kept. */
@@ -148,12 +150,11 @@ export class SolanaRelayer {
 
   /** What it asks now in `mint`, or undefined when it takes no fee in it. */
   async fees(mint: SolanaAddress): Promise<SolanaFees | undefined> {
-    const { priorityFee, marginBps, price } = this.options;
+    const { marginBps, price } = this.options;
     const worth = mint === zeroAddress ? { lamports: 1n, units: 1n } : await price(mint);
     if (!worth) return undefined;
-    const { spent, tokenAccount } = await this.rent();
-    const perTransaction = SIGNATURE_LAMPORTS + priorityFee;
-    const transaction = 3n * spent + perTransaction * (1n + ADVANCES);
+    const { tokenAccount } = await this.rent();
+    const transaction = await this.cost();
     const inToken = (lamports: bigint) => {
       const asked = lamports * (10_000n + marginBps) * worth.units;
       const per = 10_000n * worth.lamports;
@@ -165,6 +166,12 @@ export class SolanaRelayer {
     };
   }
 
+  /** What one payment costs it: three records of spent notes, sending it, and the tree's work after it. */
+  private async cost(): Promise<bigint> {
+    const { spent } = await this.rent();
+    return 3n * spent + this.sender.cost * (1n + ADVANCES);
+  }
+
   job(id: string): SolanaJob | undefined {
     return this.jobs.get(id);
   }
@@ -173,18 +180,16 @@ export class SolanaRelayer {
    * Checks a transaction as far as it can without the network's help, tries it on the node, and sends it. The answer
    * comes once it is on its way; `job` tells the rest.
    */
-  async relay(request: SolanaRelayRequest): Promise<SolanaJob> {
+  async relay(request: SolanaRelayRequest, client = ''): Promise<SolanaJob> {
     const payload = this.read(request.payload);
-    const { rpc } = this.options;
+    const { rpc, pool } = this.options;
     if (payload.kind === KIND.deposit) {
       throw new RelayError(
         'unsupported_transaction',
         'a deposit is sent by the wallet that pays it',
       );
     }
-    if (Number(payload.deadline) < this.now() / 1000 + LEAST_DEADLINE_SECONDS) {
-      throw new RelayError('deadline_too_soon', 'the transaction would expire before it lands');
-    }
+    this.checkDeadline(payload);
     const { tokenProgram = TOKEN_PROGRAM, tokenProgramOut = TOKEN_PROGRAM } = request;
     const missing = await this.missingAccounts(payload, tokenProgram);
     await this.checkFee(payload, missing.recipient);
@@ -195,13 +200,21 @@ export class SolanaRelayer {
     }
     const accounts = this.accountsOf(request, payload, tokenProgram, tokenProgramOut);
     held.forEach((n) => this.spending.add(n));
+    let envelope: PreparedEnvelope | undefined;
+    const position = missing.instructions.length;
     try {
-      const instructions = [
-        ...missing.instructions,
-        await this.instruction(request.payload, accounts, payload, missing.instructions),
-      ];
-      const { blockhash, lastValidBlockHeight } = await rpc.blockhash();
-      const transaction = this.sign(instructions, blockhash);
+      const isSwap = payload.swap !== undefined;
+      let own = transact(pool, accounts, request.payload, isSwap);
+      if (!this.sender.fits([...missing.instructions, own])) {
+        envelope = await this.writeSwap(request, payload, client);
+        own = transactEnvelope(pool, accounts, { ...envelope, payload: request.payload }, isSwap);
+      }
+      const instructions = [...missing.instructions, own];
+      const [{ blockhash, lastValidBlockHeight }] = await Promise.all([
+        rpc.blockhash(),
+        this.requireFunds(await this.cost()),
+      ]);
+      const transaction = this.sender.sign(instructions, blockhash);
       const job: SolanaJob = {
         id: randomBytes(16).toString('hex'),
         status: 'sending',
@@ -216,17 +229,19 @@ export class SolanaRelayer {
         ),
         new Promise<undefined>((done) => setTimeout(done, 1_500)),
       ]);
-      if (refused) throw this.refusal(refused);
+      if (refused) throw this.refusal(refused, position);
       this.keep(job);
       void landed
         .then(
           ({ signature, slot }) => {
             Object.assign(job, { status: 'landed', signature, slot });
-            this.options.log.info('relayed', { job: job.id, slot, kind: payload.kind });
+            this.options.log.info('relayed', { job: job.id, slot });
+            if (envelope) this.envelopes.used(envelope);
             return this.finish();
           },
           (error: unknown) => {
-            const { code, message } = this.refusal(error);
+            if (envelope) this.envelopes.giveUp(envelope);
+            const { code, message } = this.refusal(error, position);
             Object.assign(job, { status: 'failed', error: { code, message } });
             this.options.log.warn('relay failed', { job: job.id, code });
           },
@@ -235,41 +250,142 @@ export class SolanaRelayer {
       return job;
     } catch (error) {
       held.forEach((n) => this.spending.delete(n));
-      throw this.refusal(error);
+      if (envelope) this.envelopes.giveUp(envelope);
+      throw this.refusal(error, position);
     }
   }
 
-  /** Writes a deposit's payload where the depositor's own small transaction can point at it. */
-  async prepareDeposit(bytes: Uint8Array): Promise<PreparedEnvelope> {
-    if (this.read(bytes).kind !== KIND.deposit) {
+  /**
+   * Writes a deposit's payload where the depositor's own small transaction can point at it. The relayer pays for that
+   * and nobody pays the relayer, so the deposit is tried as a whole first.
+   */
+  async prepareDeposit(
+    bytes: Uint8Array,
+    request: DepositRequest = {},
+    client = '',
+  ): Promise<PreparedEnvelope> {
+    const payload = this.read(bytes);
+    if (payload.kind !== KIND.deposit) {
       throw new RelayError('unsupported_transaction', 'only a deposit is prepared');
     }
-    return this.writeEnvelope(bytes);
+    this.checkDeadline(payload);
+    return this.writeDown({ kind: 'deposit', bytes, client }, () =>
+      this.tryDeposit(bytes, payload, request),
+    );
   }
 
-  private async writeEnvelope(bytes: Uint8Array): Promise<PreparedEnvelope> {
-    await this.closeOld();
-    if (this.envelopes.size >= MAX_ENVELOPES) {
+  /** Asks the pool what it would say to a deposit nobody has signed yet. */
+  private async tryDeposit(
+    bytes: Uint8Array,
+    payload: DecodedPayload,
+    { depositor, tokenProgram }: DepositRequest,
+  ): Promise<void> {
+    const { pool } = this.options;
+    const payer = depositor ?? this.address;
+    // The relayer stands in for a depositor nobody has named, and may never have had this token.
+    const before =
+      depositor || payload.mint === zeroAddress
+        ? []
+        : [createTokenAccount(payer, payer, payload.mint, tokenProgram)];
+    const accounts = transactAccounts(pool, payer, payload, tokenProgram);
+    const error = await this.sender.trial([...before, transact(pool, accounts, bytes)], payer);
+    if (error === null) return;
+    if (!lacksMoney(error, before.length)) throw refusalOf(error, before.length);
+    // The pool looks at the money last, so everything else about this deposit is right.
+    if (!depositor) return;
+    throw new RelayError('simulation_failed', 'the depositor does not have this much', {
+      reason: 'balance',
+    });
+  }
+
+  /** The payload of a swap that no transaction has room for, once everything is checked that can be without it. */
+  private writeSwap(
+    { payload: bytes, accounts }: SolanaRelayRequest,
+    payload: DecodedPayload,
+    client: string,
+  ): Promise<PreparedEnvelope> {
+    const { checkProof } = this.options;
+    return this.writeDown({ kind: 'swap', bytes, client }, async () => {
+      const [knowsRoot, spent, holds] = await Promise.all([
+        this.knowsRoot(payload.root),
+        this.spentOf(payload),
+        checkProof(payload, accounts),
+      ]);
+      const reason = !knowsRoot
+        ? UNKNOWN_ROOT
+        : spent.includes(true)
+          ? ALREADY_SPENT
+          : !holds
+            ? INVALID_PROOF
+            : undefined;
+      if (reason === undefined) return;
+      throw new RelayError('simulation_failed', 'the pool refuses this transaction', { reason });
+    });
+  }
+
+  /** Writes an envelope unless `check` throws, and only from what the relayer can spare. */
+  private async writeDown(
+    request: EnvelopeRequest,
+    check: () => Promise<void>,
+  ): Promise<PreparedEnvelope> {
+    try {
+      return await this.envelopes.open(request, async () => {
+        const [blockhash] = await Promise.all([
+          this.options.rpc.blockhash(),
+          this.requireRent(request),
+          check(),
+        ]);
+        return blockhash;
+      });
+    } catch (error) {
+      throw this.refusal(error, 0);
+    }
+  }
+
+  private async knowsRoot(root: bigint): Promise<boolean> {
+    const { rpc, pool } = this.options;
+    const ring = { offset: TREE_HEAD_BYTES, length: RECENT_ROOTS * ROOT_BYTES };
+    const account = await rpc.account(pool.ref.tree, ring);
+    if (!account || root === 0n) return false;
+    const roots = Buffer.from(account.data);
+    const wanted = numberToBytes(root, { size: ROOT_BYTES });
+    for (let at = roots.indexOf(wanted); at >= 0; at = roots.indexOf(wanted, at + 1)) {
+      if (at % ROOT_BYTES === 0) return true;
+    }
+    return false;
+  }
+
+  private spentOf({ nullifiers }: DecodedPayload): Promise<boolean[]> {
+    const { rpc, pool } = this.options;
+    return ownedBy(
+      rpc,
+      pool.ref.program,
+      nullifiers.map((n) => pool.spent(n)),
+    );
+  }
+
+  /** Throws when it could not pay `lamports` and still do the tree's work for what it has already taken on. */
+  private async requireFunds(lamports: bigint): Promise<bigint> {
+    const balance = await this.options.rpc.balance(this.address);
+    if (balance - lamports < this.options.minBalance) {
+      throw new RelayError('insufficient_relayer_balance', 'the relayer is short of SOL');
+    }
+    return balance;
+  }
+
+  private async requireRent({ kind, bytes }: EnvelopeRequest): Promise<void> {
+    const { spent, tokenAccount } = await this.rent();
+    const perByte = (tokenAccount - spent) / BigInt(TOKEN_ACCOUNT_BYTES);
+    const rent = spent + perByte * BigInt(ENVELOPE_HEADER + bytes.length);
+    // Those being written have yet to leave the balance, this one included.
+    const leaving = rent * BigInt(this.envelopes.unwritten) + this.sender.cost;
+    const balance = await this.requireFunds(leaving);
+    if (kind !== 'deposit') return;
+    const { open, written } = this.envelopes.deposits;
+    // What the written ones hold is still the relayer's, and comes back.
+    if (rent * BigInt(open) * DEPOSITS_SHARE > balance + rent * BigInt(written)) {
       throw new RelayError('unavailable', 'too many transactions are being prepared; try again');
     }
-    const { pool } = this.options;
-    const nonce = randomBytes(8).readBigUInt64LE();
-    this.envelopes.set(nonce, { at: this.now() });
-    try {
-      await this.send([
-        writeEnvelope(pool, {
-          writer: this.address,
-          nonce,
-          totalLength: bytes.length,
-          offset: 0,
-          bytes,
-        }),
-      ]);
-    } catch (error) {
-      this.envelopes.delete(nonce);
-      throw this.refusal(error);
-    }
-    return { address: pool.envelope(this.address, nonce), writer: this.address, nonce };
   }
 
   /**
@@ -282,19 +398,12 @@ export class SolanaRelayer {
 
   /** Whether a wallet is about to send a deposit, whose notes someone then waits for. */
   expectsDeposit(): boolean {
-    return [...this.envelopes.values()].some(({ at }) => at + DEPOSIT_EXPECTED_MS > this.now());
+    return this.envelopes.expectsDeposit();
   }
 
   /** Envelopes that were never used are closed, and their rent comes back. */
-  async closeOld(): Promise<void> {
-    const { pool, rpc } = this.options;
-    for (const [nonce, { at }] of this.envelopes) {
-      if (at + ENVELOPE_TTL_MS > this.now()) continue;
-      this.envelopes.delete(nonce);
-      // A deposit that went through has closed its envelope already.
-      const left = await rpc.account(pool.envelope(this.address, nonce)).catch(() => null);
-      if (left) await this.send([closeEnvelope(pool, this.address, nonce)]).catch(() => undefined);
-    }
+  closeOld(): Promise<void> {
+    return this.envelopes.closeOld();
   }
 
   private async advanceAll(): Promise<void> {
@@ -305,11 +414,9 @@ export class SolanaRelayer {
       try {
         const tree = await this.tree();
         if (tree.rootLeaves === tree.queued) return;
-        await this.send([advance(pool, HASHES_PER_ADVANCE)]);
+        await this.sender.send([advance(pool, HASHES_PER_ADVANCE)]);
       } catch (error) {
-        log.warn('advance failed', {
-          error: error instanceof Error ? `${error.name}: ${error.message}` : 'unknown',
-        });
+        log.warn('advance failed', { error: nameOf(error) });
         // Someone is waiting for this money, so not only when the next round comes.
         if (++failures === ADVANCE_TRIES) return;
         // Longer each time: a node that is asked again at once keeps refusing.
@@ -331,6 +438,12 @@ export class SolanaRelayer {
       return decodePayload(bytes);
     } catch {
       throw new RelayError('bad_request', 'the payload is not one of a Moor Pool');
+    }
+  }
+
+  private checkDeadline({ deadline }: DecodedPayload): void {
+    if (Number(deadline) < this.now() / 1000 + LEAST_DEADLINE_SECONDS) {
+      throw new RelayError('deadline_too_soon', 'the transaction would expire before it lands');
     }
   }
 
@@ -400,73 +513,12 @@ export class SolanaRelayer {
     });
   }
 
-  /** The payload inside the transaction, or in an envelope written first when a long route leaves no room for it. */
-  private async instruction(
-    bytes: Uint8Array,
-    accounts: readonly AccountMeta[],
-    payload: DecodedPayload,
-    before: readonly Instruction[],
-  ): Promise<Instruction> {
-    const { pool } = this.options;
-    const isSwap = payload.swap !== undefined;
-    const whole = transact(pool, accounts, bytes, isSwap);
-    if (this.fits([...before, whole])) return whole;
-    const envelope = await this.writeEnvelope(bytes);
-    return transactEnvelope(pool, accounts, { ...envelope, payload: bytes }, isSwap);
-  }
-
-  private message(instructions: readonly Instruction[], blockhash: Uint8Array): Uint8Array {
-    return largeMessage({
-      payer: this.address,
-      instructions,
-      blockhash,
-      limits: {
-        // Two transactions alike within one block count as one, and `advance` is sent several times in a row.
-        units: MAX_UNITS - (this.signed % 1_000),
-        priorityFee: this.options.priorityFee,
-        loadedBytes: LOADED_BYTES,
-      },
-    });
-  }
-
-  private fits(instructions: readonly Instruction[]): boolean {
-    return (
-      transactionBytes(this.message(instructions, new Uint8Array(32))) <= LARGE_TRANSACTION_BYTES
-    );
-  }
-
-  private sign(instructions: readonly Instruction[], blockhash: Uint8Array): Uint8Array {
-    this.signed += 1;
-    const message = this.message(instructions, blockhash);
-    return signedTransaction(message, [ed25519.sign(message, this.options.secret)]);
-  }
-
-  /** Sends one of its own, again when the network was too busy to take it in time. */
-  private async send(instructions: readonly Instruction[]): Promise<string> {
-    const { rpc } = this.options;
-    for (let attempt = 1; ; attempt++) {
-      const { blockhash, lastValidBlockHeight } = await rpc.blockhash();
-      const transaction = this.sign(instructions, blockhash);
-      try {
-        return (await sendAndConfirm(rpc, transaction, lastValidBlockHeight)).signature;
-      } catch (error) {
-        if (!(error instanceof TransactionExpiredError) || attempt === 3) throw error;
-      }
-    }
-  }
-
-  private refusal(error: unknown): RelayError {
+  /** What the API says about anything that was thrown. `position` is where the pool's own instruction stands. */
+  private refusal(error: unknown, position: number): RelayError {
     if (error instanceof RelayError) return error;
-    const code = programError(error);
-    if (code !== undefined) {
-      return new RelayError('simulation_failed', 'the pool refuses this transaction', {
-        reason: String(code),
-      });
-    }
-    this.options.log.warn('node trouble', {
-      error: error instanceof Error ? `${error.name}: ${error.message}` : 'unknown',
-    });
-    return new RelayError('unavailable', 'the network did not take the transaction; try again');
+    const reason = transactionError(error);
+    if (reason === undefined) this.options.log.warn('node trouble', { error: nameOf(error) });
+    return refusalOf(reason, position);
   }
 
   private keep(job: SolanaJob): void {

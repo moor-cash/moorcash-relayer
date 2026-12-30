@@ -8,7 +8,13 @@ import { hexToBytes, zeroAddress } from 'viem';
 import type { Logger } from '../log';
 import { RateLimiter } from '../rate-limit';
 import { HTTP_STATUS, RelayError } from '../relayer';
-import type { SolanaFees, SolanaJob, SolanaRelayRequest, SolanaRelayer } from './relayer';
+import type {
+  DepositRequest,
+  SolanaFees,
+  SolanaJob,
+  SolanaRelayRequest,
+  SolanaRelayer,
+} from './relayer';
 
 export interface SolanaServerOptions {
   relayer: SolanaRelayer;
@@ -52,7 +58,7 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
   const relayLimit = new RateLimiter(options.relayRateLimit);
   const readLimit = new RateLimiter(options.readRateLimit);
 
-  async function route(req: IncomingMessage, path: string): Promise<unknown> {
+  async function route(req: IncomingMessage, path: string, client: string): Promise<unknown> {
     if (req.method === 'GET') {
       if (path === PREFIX) return terms();
       if (path === '/health') return { status: 'ok', ...(await relayer.status()) };
@@ -66,9 +72,14 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
     }
     if (req.method !== 'POST') throw new RelayError('method_not_allowed', 'use GET or POST');
     if (path === `${PREFIX}/relay`)
-      return shown(await relayer.relay(relayRequest(await json(req))));
+      return shown(await relayer.relay(relayRequest(await json(req)), client));
     if (path === `${PREFIX}/deposit`) {
-      const { address, writer } = await relayer.prepareDeposit(payloadOf(await json(req)));
+      const body = await json(req);
+      const { address, writer } = await relayer.prepareDeposit(
+        payloadOf(body),
+        depositRequest(body),
+        client,
+      );
       return { envelope: toBase58(address), writer: toBase58(writer) };
     }
     throw new RelayError('not_found', 'not found');
@@ -91,14 +102,13 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
 
   /** Everything a request can go wrong with happens in here, so that it ends as an answer and never as an exception. */
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<unknown> {
-    const seconds = (req.method === 'POST' ? relayLimit : readLimit).take(
-      clientOf(req, options.trustProxyHops),
-    );
+    const client = clientOf(req, options.trustProxyHops);
+    const seconds = (req.method === 'POST' ? relayLimit : readLimit).take(client);
     if (seconds > 0) {
       res.setHeader('retry-after', String(seconds));
       throw new RelayError('rate_limited', 'too many requests; try again later');
     }
-    return route(req, pathOf(req));
+    return route(req, pathOf(req), client);
   }
 
   const server = createServer((req, res) => {
@@ -153,7 +163,7 @@ function pathOf(req: IncomingMessage): string {
   return path.replace(/\/+$/, '');
 }
 
-/** The client's address, for the rate limit only: the last one a trusted proxy added. */
+/** The client's address, for the rate limit and its share of the envelopes: the last one a trusted proxy added. */
 function clientOf(req: IncomingMessage, hops: number): string {
   const forwarded = String(req.headers['x-forwarded-for'] ?? '')
     .split(',')
@@ -206,6 +216,13 @@ function relayRequest(body: Record<string, unknown>): SolanaRelayRequest {
     }),
     ...(tokenProgram !== undefined && { tokenProgram: addressOf(tokenProgram) }),
     ...(tokenProgramOut !== undefined && { tokenProgramOut: addressOf(tokenProgramOut) }),
+  };
+}
+
+function depositRequest({ depositor, tokenProgram }: Record<string, unknown>): DepositRequest {
+  return {
+    ...(depositor !== undefined && { depositor: addressOf(depositor) }),
+    ...(tokenProgram !== undefined && { tokenProgram: addressOf(tokenProgram) }),
   };
 }
 

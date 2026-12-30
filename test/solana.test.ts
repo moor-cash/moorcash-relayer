@@ -1,120 +1,20 @@
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 
-import {
-  PoolAccounts,
-  SolanaNodeError,
-  SolanaRpcError,
-  TOKEN_PROGRAM,
-  fromBase58,
-  tokenAccountOf,
-  toBase58,
-} from '@moor/shielded/solana';
-import type { AccountInfo, SolanaAddress, SolanaRpc } from '@moor/shielded/solana';
-import { bytesToHex, concatBytes, hexToBytes, numberToBytes, zeroAddress } from 'viem';
-import type { Hex } from 'viem';
+import { SolanaRpcError, fromBase58, tokenAccountOf, toBase58 } from '@moor/shielded/solana';
+import type { SolanaAddress, SolanaRpc } from '@moor/shielded/solana';
+import { zeroAddress } from 'viem';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createLogger } from '../src/log';
 import { SolanaRelayer } from '../src/solana/relayer';
 import { createSolanaServer } from '../src/solana/server';
 import samples from './fixtures/solana.json';
+import { FakeNode, NOW, USDC, customError, sample, samplePool, sampleSwap } from './solana-node';
 
 const at = (address: string) => fromBase58(address);
-const USDC = at(samples.usdc);
-const pool = new PoolAccounts({
-  program: at(samples.program),
-  pool: at(samples.pool),
-  tree: at(samples.tree),
-  feeRecipient: at(samples.fees),
-});
-const payloadOf = (
-  name: 'deposit-sol' | 'withdraw-sol-fee-lane' | 'withdraw-usdc-fee-from-amount',
-) => hexToBytes(samples[name].payload as Hex);
-const swap = {
-  payload: hexToBytes(samples['swap-sol-usdc'].payload as Hex),
-  // The route's own accounts come after the 24 that every swap has.
-  accounts: samples['swap-sol-usdc'].accounts
-    .slice(24)
-    .map(({ address, writable }) => ({ address: at(address), writable })),
-};
-/** The samples were proved for a deadline in 2100, so any clock before it will do. */
-const NOW = 1_800_000_000_000;
-
-const little = (value: bigint | number) =>
-  numberToBytes(BigInt(value), { size: 8 }).slice().reverse();
-
-/** Takes every transaction in, and works the tree through as the program would. */
-class FakeNode implements Partial<SolanaRpc> {
-  readonly sent: Uint8Array[] = [];
-  readonly present = new Set<SolanaAddress>();
-  refuse: Error | undefined;
-  lands = true;
-  queued = 0n;
-  hashed = 0n;
-  /** Notes one `advance` puts under a root; all that wait unless a test says otherwise. */
-  hashesEach: bigint | undefined;
-  /** A real node answers with the same blockhash until its next block. */
-  block: number | undefined;
-
-  call = () => Promise.reject(new Error('not used'));
-  slot = () => Promise.resolve(1n);
-  blockhash = () =>
-    Promise.resolve({
-      blockhash: new Uint8Array(32).fill(this.block ?? this.sent.length + 1),
-      lastValidBlockHeight: 150n,
-    });
-  blockHeight = () => Promise.resolve(1n);
-  balance = () => Promise.resolve(5_000_000_000n);
-  /** Far below the real rents: the samples were proved with fees of 40,000 lamports and 5,000 units of USDC. */
-  rent = (bytes: number) => Promise.resolve(BigInt(1_000 + bytes * 10));
-  /** How many more times it turns away whoever asks for the tree. */
-  treeRefusals = 0;
-  account = (address: SolanaAddress) =>
-    address === pool.ref.tree && this.treeRefusals-- > 0
-      ? Promise.reject(new SolanaNodeError('getAccountInfo: no node answers'))
-      : Promise.resolve(address === pool.ref.tree ? this.tree() : this.found(address));
-  accounts = (addresses: readonly SolanaAddress[]) =>
-    Promise.resolve(addresses.map((a) => this.found(a)));
-  statuses = (signatures: readonly string[]) =>
-    Promise.resolve(
-      signatures.map(() =>
-        this.lands ? { slot: 7, err: null, confirmationStatus: 'confirmed' as const } : null,
-      ),
-    );
-  send = (transaction: Uint8Array) => {
-    if (this.refuse) return Promise.reject(this.refuse);
-    if (this.sent.some((seen) => bytesToHex(seen) === bytesToHex(transaction))) {
-      return Promise.reject(
-        new SolanaRpcError('Transaction simulation failed: AlreadyProcessed', -32002, {
-          err: 'AlreadyProcessed',
-        }),
-      );
-    }
-    this.sent.push(transaction);
-    if (transaction.length < 400) {
-      const next = this.hashed + (this.hashesEach ?? this.queued);
-      this.hashed = next < this.queued ? next : this.queued;
-    }
-    return Promise.resolve('');
-  };
-
-  private found(address: SolanaAddress): AccountInfo | null {
-    return this.present.has(address)
-      ? { lamports: 1n, owner: TOKEN_PROGRAM, data: new Uint8Array(165) }
-      : null;
-  }
-
-  private tree(): AccountInfo {
-    const data = concatBytes([
-      Uint8Array.of(2, 0, 0, 0, 0, 0, 0, 0),
-      hexToBytes(pool.ref.pool),
-      ...[this.hashed, this.queued, this.hashed, 1, 1].map(little),
-      new Uint8Array(32),
-    ]);
-    return { lamports: 1n, owner: pool.ref.program, data };
-  }
-}
+const pool = samplePool();
+const swap = sampleSwap();
 
 let node: FakeNode;
 let relayer: SolanaRelayer;
@@ -129,6 +29,8 @@ function start(lamports = 9n, marginBps = 0n) {
     price: (mint) => Promise.resolve(mint === USDC ? { lamports, units: 1n } : undefined),
     marginBps,
     priorityFee: 0n,
+    minBalance: 0n,
+    checkProof: () => Promise.resolve(true),
     log: createLogger('error', () => undefined),
     now: () => clock,
     retryMs: 5,
@@ -164,7 +66,7 @@ describe('fees', () => {
 describe('relaying', () => {
   it('sends a withdrawal and then hashes until its notes can be spent', async () => {
     node.queued = 5n;
-    const job = await relayer.relay({ payload: payloadOf('withdraw-sol-fee-lane'), accounts: [] });
+    const job = await relayer.relay({ payload: sample('withdraw-sol-fee-lane'), accounts: [] });
     await landed(job.id);
     await vi.waitFor(() => expect(node.hashed).toBe(5n));
     expect(node.sent).toHaveLength(2);
@@ -181,14 +83,14 @@ describe('relaying', () => {
   it('outlives a node that refuses right after a payment, and hashes once it answers', async () => {
     node.queued = 5n;
     node.treeRefusals = 2;
-    const job = await relayer.relay({ payload: payloadOf('withdraw-sol-fee-lane'), accounts: [] });
+    const job = await relayer.relay({ payload: sample('withdraw-sol-fee-lane'), accounts: [] });
     await landed(job.id);
     await vi.waitFor(() => expect(node.hashed).toBe(5n));
   });
 
   it('expects a deposit for a while after it has written one down', async () => {
     expect(relayer.expectsDeposit()).toBe(false);
-    await relayer.prepareDeposit(payloadOf('deposit-sol'));
+    await relayer.prepareDeposit(sample('deposit-sol'));
     expect(relayer.expectsDeposit()).toBe(true);
     clock += 89_000;
     expect(relayer.expectsDeposit()).toBe(true);
@@ -204,12 +106,12 @@ describe('relaying', () => {
   });
 
   it('makes its own token account when it has none, and the recipient’s for a higher fee', async () => {
-    const request = { payload: payloadOf('withdraw-usdc-fee-from-amount'), accounts: [] };
+    const request = { payload: sample('withdraw-usdc-fee-from-amount'), accounts: [] };
     const own = tokenAccountOf(relayer.address, USDC);
     const theirs = tokenAccountOf(at(samples.recipient), USDC);
     const send = async (...present: SolanaAddress[]): Promise<number> => {
       node.present.clear();
-      present.forEach((a) => node.present.add(a));
+      present.forEach((a) => node.hold(a));
       await landed((await relayer.relay(request)).id);
       return node.sent.at(-1)!.length;
     };
@@ -228,14 +130,14 @@ describe('relaying', () => {
     ['a deposit', 8n, 'deposit-sol', 'unsupported_transaction'],
   ] as const)('refuses %s', async (_what, lamports, name, code) => {
     start(lamports);
-    await expect(relayer.relay({ payload: payloadOf(name), accounts: [] })).rejects.toMatchObject({
+    await expect(relayer.relay({ payload: sample(name), accounts: [] })).rejects.toMatchObject({
       code,
     });
     expect(node.sent).toHaveLength(0);
   });
 
   it('refuses what would expire on the way, and bytes that are no payload', async () => {
-    const payload = payloadOf('withdraw-sol-fee-lane');
+    const payload = sample('withdraw-sol-fee-lane');
     clock = 5_000_000_000_000;
     await expect(relayer.relay({ payload, accounts: [] })).rejects.toMatchObject({
       code: 'deadline_too_soon',
@@ -246,25 +148,25 @@ describe('relaying', () => {
   });
 
   it('sends the same notes once', async () => {
-    node.lands = false;
-    const request = { payload: payloadOf('withdraw-sol-fee-lane'), accounts: [] };
+    node.outcome = 'never';
+    const request = { payload: sample('withdraw-sol-fee-lane'), accounts: [] };
     const first = relayer.relay(request);
     await vi.waitFor(() => expect(node.sent).toHaveLength(1));
     await expect(relayer.relay(request)).rejects.toMatchObject({ code: 'conflict' });
-    node.lands = true;
+    node.outcome = 'lands';
     await landed((await first).id);
   });
 
   it('says why the pool refused, and lets the notes go again', async () => {
-    node.refuse = new SolanaRpcError('Transaction simulation failed', -32002, {
-      err: { InstructionError: [0, { Custom: 12 }] },
+    node.trouble = new SolanaRpcError('Transaction simulation failed', -32002, {
+      err: customError(12),
     });
-    const request = { payload: payloadOf('withdraw-sol-fee-lane'), accounts: [] };
+    const request = { payload: sample('withdraw-sol-fee-lane'), accounts: [] };
     await expect(relayer.relay(request)).rejects.toMatchObject({
       code: 'simulation_failed',
       details: { reason: '12' },
     });
-    node.refuse = undefined;
+    node.trouble = undefined;
     await landed((await relayer.relay(request)).id);
   });
 });
@@ -291,25 +193,25 @@ describe('swaps', () => {
 
 describe('deposits', () => {
   it('writes the payload where the wallet can point at it', async () => {
-    const { address, writer, nonce } = await relayer.prepareDeposit(payloadOf('deposit-sol'));
+    const { address, writer, nonce } = await relayer.prepareDeposit(sample('deposit-sol'));
     expect(writer).toBe(relayer.address);
     expect(address).toBe(pool.envelope(relayer.address, nonce));
     expect(node.sent).toHaveLength(1);
-    await expect(relayer.prepareDeposit(payloadOf('withdraw-sol-fee-lane'))).rejects.toMatchObject({
+    await expect(relayer.prepareDeposit(sample('withdraw-sol-fee-lane'))).rejects.toMatchObject({
       code: 'unsupported_transaction',
     });
   });
 
   it('takes the rent of an unused one back, and leaves a used one alone', async () => {
-    const { address } = await relayer.prepareDeposit(payloadOf('deposit-sol'));
-    node.present.add(address);
+    const { address } = await relayer.prepareDeposit(sample('deposit-sol'));
+    node.holdEnvelope(address, relayer.address, sample('deposit-sol'));
     await relayer.closeOld();
     expect(node.sent).toHaveLength(1);
     clock += 6 * 60_000;
     await relayer.closeOld();
     expect(node.sent).toHaveLength(2);
 
-    await relayer.prepareDeposit(payloadOf('deposit-sol'));
+    await relayer.prepareDeposit(sample('deposit-sol'));
     clock += 6 * 60_000;
     await relayer.closeOld();
     expect(node.sent).toHaveLength(3);
@@ -373,6 +275,20 @@ describe('the web interface', () => {
       envelope: expect.stringMatching(/^\w{32,44}$/) as string,
       writer: toBase58(relayer.address),
     });
+  });
+
+  it('says that the wallet named for a deposit has too little', async () => {
+    await listen();
+    node.trial = () => customError(1);
+    const answer = await post('/v1/solana/deposit', {
+      payload: samples['deposit-sol'].payload,
+      depositor: samples.recipient,
+    });
+    expect(answer.status).toBe(422);
+    expect(await answer.json()).toMatchObject({
+      error: { code: 'simulation_failed', reason: 'balance' },
+    });
+    expect(node.sent).toHaveLength(0);
   });
 
   it.each([

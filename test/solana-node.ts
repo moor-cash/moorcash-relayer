@@ -94,6 +94,31 @@ export function changed(name: Sample, terms: Partial<Payload>): Uint8Array {
 export const another = (name: Sample, terms: Partial<Payload> = {}) =>
   changed(name, { nullifiers: Array.from({ length: 3 }, fieldElement), ...terms });
 
+/** The sample of a swap with a route so long that no transaction has room for its payload. */
+export function longSwap(terms: Partial<Payload> = {}) {
+  const { payload, accounts } = sampleSwap();
+  const { swap, ...rest } = decodePayload(payload);
+  const more = Array.from({ length: 30 }, (_, i) => ({
+    address: keyOf(`stop ${i}`).address,
+    writable: false,
+  }));
+  const { route, ...sides } = swap!;
+  const flags = [...route.flags, ...more.map(() => ({ writable: false, signer: false }))];
+  const all = [...accounts, ...more];
+  return {
+    payload: encodePayload({
+      ...rest,
+      nullifiers: Array.from({ length: 3 }, fieldElement),
+      ...terms,
+      swap: {
+        ...sides,
+        route: { ...route, accounts: all.map(({ address }, i) => ({ address, ...flags[i]! })) },
+      },
+    }),
+    accounts: all,
+  };
+}
+
 const contains = (bytes: Uint8Array, part: SolanaAddress) =>
   Buffer.from(bytes).includes(Buffer.from(keyBytes(part)));
 /** A transaction that only hashes: it names the tree and carries no payload. */
@@ -148,7 +173,10 @@ export class FakeNode implements Partial<SolanaRpc> {
     }
     if (method === 'getMultipleAccounts') {
       return this.accounts((first as string[]).map(fromBase58)).then(
-        (value) => ({ value: value.map((found) => found && { lamports: 1 }) }) as T,
+        (value) =>
+          ({
+            value: value.map((found) => found && { lamports: 1, owner: toBase58(found.owner) }),
+          }) as T,
       );
     }
     return Promise.reject(new Error(`not used: ${method}`));

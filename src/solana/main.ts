@@ -5,6 +5,7 @@ import { PoolAccounts, loadPool, solanaAddress, solanaRpc, toBase58 } from '@moo
 import type { SolanaAddress } from '@moor/shielded/solana';
 
 import { createLogger } from '../log';
+import { proofCheck } from './proof';
 import { SolanaRelayer } from './relayer';
 import type { TokenPrice } from './relayer';
 import { createSolanaServer } from './server';
@@ -57,8 +58,12 @@ async function main() {
     price: (mint) => Promise.resolve(prices.get(mint)),
     marginBps: BigInt(env('SOLANA_MARGIN_BPS', '2000')),
     priorityFee: BigInt(env('SOLANA_PRIORITY_FEE', '14000')),
+    minBalance: BigInt(env('SOLANA_MIN_BALANCE', '20000000')),
+    checkProof: proofCheck(state),
     log,
   });
+  // Envelopes from before a restart are found now rather than by the first person who needs one.
+  await relayer.closeOld();
   const server = createSolanaServer({
     relayer,
     pool: ref.pool,
