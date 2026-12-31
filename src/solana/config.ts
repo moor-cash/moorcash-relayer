@@ -5,6 +5,7 @@ import { ConfigError, integer, logLevel, required, secretFile, urls } from '../c
 import type { Level } from '../log';
 import { pricesFrom } from './prices';
 import type { PriceList } from './prices';
+import { RAYDIUM_LIST } from './raydium';
 
 export interface SolanaConfig {
   /** Asked in order; the ones after the first are backups. */
@@ -16,6 +17,8 @@ export interface SolanaConfig {
   /** Prices that never change while it runs, and a file of prices that do. */
   prices: PriceList;
   pricesFile: { path: string; maxAgeMs: number } | null;
+  /** Where the pools of a coin that is not listed are looked up. */
+  poolList: string;
   marginBps: bigint;
   /** Lamports for a place in the block, per transaction. */
   priorityFee: bigint;
@@ -46,6 +49,7 @@ const READS_PER_MINUTE = '240';
  *   SOLANA_TOKEN_PRICES=mint=lamports:units,... optional: tokens it takes its fee in, and what so many units are worth
  *   SOLANA_TOKEN_PRICES_FILE=/data/prices       optional: the same, read again every minute
  *   SOLANA_TOKEN_PRICES_MAX_AGE=86400           seconds after which a file nobody has touched no longer counts
+ *   SOLANA_POOL_LIST=https://...                optional: another server that answers like Raydium's list of pools
  *   SOLANA_HISTORY_FILE=/data/history.jsonl     optional: what it has read of the pool, for the next start
  *   SOLANA_MARGIN_BPS=2000, SOLANA_PRIORITY_FEE=14000, SOLANA_MIN_BALANCE=20000000
  *
@@ -78,6 +82,7 @@ export function loadSolanaConfig(env: Env = process.env): SolanaConfig {
             ),
         }
       : null,
+    poolList: poolList(env),
     marginBps: whole('SOLANA_MARGIN_BPS', '2000', 1_000_000),
     priorityFee: whole('SOLANA_PRIORITY_FEE', '14000'),
     minBalance: whole('SOLANA_MIN_BALANCE', '20000000'),
@@ -105,6 +110,14 @@ function nodes(env: Env): readonly string[] {
     throw new ConfigError('SOLANA_RPC_URL is not a URL');
   }
   return found;
+}
+
+function poolList(env: Env): string {
+  const url = (env.SOLANA_POOL_LIST?.trim() || RAYDIUM_LIST).replace(/\/+$/, '');
+  if (!/^https?:/.test(url) || !URL.canParse(url)) {
+    throw new ConfigError('SOLANA_POOL_LIST is not a URL');
+  }
+  return url;
 }
 
 function address(env: Env, name: string): SolanaAddress {

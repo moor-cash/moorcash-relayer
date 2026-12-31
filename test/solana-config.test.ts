@@ -49,6 +49,7 @@ describe('the settings', () => {
       logLevel: 'info',
       pauseFile: null,
       historyFile: null,
+      poolList: 'https://api-v3.raydium.io',
       pricesFile: null,
     });
     for (const name of Object.keys(settings)) {
@@ -87,10 +88,12 @@ describe('the settings', () => {
         RELAYER_LOG_LEVEL: 'warn',
         RELAYER_PAUSE_FILE: '/data/pause',
         SOLANA_HISTORY_FILE: ' /data/history.jsonl ',
+        SOLANA_POOL_LIST: ' http://127.0.0.1:8791/ ',
       }),
     ).toMatchObject({
       ...{ ...wanted, logLevel: 'warn', pauseFile: '/data/pause' },
       historyFile: '/data/history.jsonl',
+      poolList: 'http://127.0.0.1:8791',
     });
   });
 
@@ -106,6 +109,8 @@ describe('the settings', () => {
     ['SOLANA_RPC_URL', 'https://?api-key=hush'],
     ['MOOR_SOLANA_POOL', 'nowhere'],
     ['SOLANA_TOKEN_PRICES', 'USDC=1:1'],
+    ['SOLANA_POOL_LIST', 'raydium'],
+    ['SOLANA_POOL_LIST', 'https://'],
   ])('do not start with %s=%s', (name, value) => {
     expect(() => load({ [name]: value })).toThrow(ConfigError);
     expect(() => load({ [name]: value })).toThrow(name);

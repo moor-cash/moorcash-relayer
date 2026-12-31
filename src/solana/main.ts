@@ -9,17 +9,21 @@ import {
   solanaSource,
   toBase58,
 } from '@moor/shielded/solana';
+import type { SolanaAddress } from '@moor/shielded/solana';
 import { LISTED_TOKENS } from '@moor/shielded/solana-tokens';
+import { zeroAddress } from 'viem';
 
 import { ConfigError } from '../config';
 import { createLogger } from '../log';
 import type { Logger } from '../log';
+import { Coins } from './coins';
 import { loadSolanaConfig } from './config';
 import type { SolanaConfig } from './config';
 import { History } from './history';
 import { MarketPrices, readMarket } from './market';
 import { Prices } from './prices';
 import { proofCheck } from './proof';
+import { raydiumPools } from './raydium';
 import { nameOf } from './refusal';
 import { SolanaRelayer } from './relayer';
 import { createSolanaServer } from './server';
@@ -29,6 +33,9 @@ const TICK_EVERY_MS = 5_000;
 const LOOK_EVERY_MS = 1_000;
 const PRICES_EVERY_MS = 60_000;
 const HISTORY_EVERY_MS = 10_000;
+
+const isListed = (mint: SolanaAddress) =>
+  mint === zeroAddress || LISTED_TOKENS.some((token) => token.mint === mint);
 
 async function main(): Promise<void> {
   let config: SolanaConfig;
@@ -60,12 +67,20 @@ async function main(): Promise<void> {
       (error: unknown) => log.warn('the market cannot be read', { error: nameOf(error) }),
     );
   await lookAtMarket();
-  const relayer = new SolanaRelayer({
+  const [usdc] = LISTED_TOKENS;
+  const coins = new Coins({
+    find: raydiumPools(config.poolList, usdc!.mint),
+    read: (addresses) => rpc.accounts(addresses),
+    usdc: usdc!,
+    holder: (): SolanaAddress => relayer.address,
+  });
+  const relayer: SolanaRelayer = new SolanaRelayer({
     rpc,
     pool,
     secret: config.secret,
-    // What its operator says goes before what the market does.
-    price: (mint) => Promise.resolve(prices.of(mint) ?? market.of(mint)),
+    // What its operator says goes before what the market does. A listed token whose price jumped has none for a while.
+    price: async (mint) =>
+      prices.of(mint) ?? (isListed(mint) ? market.of(mint) : (await coins.look(mint)).price),
     marginBps: config.marginBps,
     priorityFee: config.priorityFee,
     minBalance: config.minBalance,
@@ -89,6 +104,7 @@ async function main(): Promise<void> {
     history,
     pool: ref.pool,
     chainId: Number(state.chainId),
+    coin: (mint) => coins.look(mint),
     tokens: () => [...new Set([...prices.mints, ...market.mints])],
     relayRateLimit: config.relayRateLimit,
     readRateLimit: config.readRateLimit,

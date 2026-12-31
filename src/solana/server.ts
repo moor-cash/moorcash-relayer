@@ -10,6 +10,7 @@ import { isPaused } from '../pause';
 import { RateLimiter } from '../rate-limit';
 import { HTTP_STATUS, RelayError } from '../relayer';
 import { clientOf, quietTime } from '../server';
+import type { Coin } from './coins';
 import type { SolanaFees } from './fees';
 import type { History } from './history';
 import type { DepositRequest, SolanaJob, SolanaRelayRequest, SolanaRelayer } from './relayer';
@@ -21,6 +22,8 @@ export interface SolanaServerOptions {
   chainId: number;
   /** Tokens it takes its fee in now, besides SOL. */
   tokens: () => readonly SolanaAddress[];
+  /** Any other token, looked up on the market. */
+  coin: (mint: SolanaAddress) => Promise<Pick<Coin, 'pools'>>;
   /** What wallets read to find their notes. */
   history: Pick<History, 'page'>;
   /** Transactions and deposits per client per minute. */
@@ -38,6 +41,7 @@ const MAX_BODY_BYTES = 32_768;
 const MAX_PATH = 200;
 const PREFIX = '/v1/solana';
 const JOB = new RegExp(`^${PREFIX}/jobs/([0-9a-f]{32})$`);
+const TOKEN = new RegExp(`^${PREFIX}/tokens/([1-9A-HJ-NP-Za-km-z]{32,44})$`);
 
 const HEADERS = {
   'content-type': 'application/json; charset=utf-8',
@@ -68,6 +72,8 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
       if (path === PREFIX) return terms();
       if (path === '/health') return health();
       if (path === `${PREFIX}/history`) return options.history.page(leafOf(query.get('from')));
+      const token = TOKEN.exec(path);
+      if (token) return coin(addressOf(token[1]));
       const job = JOB.exec(path);
       const found = job && relayer.job(job[1]!);
       if (found) return shown(found);
@@ -113,6 +119,16 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
       middles: Object.fromEntries(
         [...relayer.middles].map(([mint, addresses]) => [toBase58(mint), addresses.map(toBase58)]),
       ),
+    };
+  }
+
+  async function coin(mint: SolanaAddress) {
+    const { pools } = await options.coin(mint);
+    const fees = await relayer.fees(mint);
+    return {
+      mint: toBase58(mint),
+      pools: pools.map(({ venue, address }) => ({ venue, address: toBase58(address) })),
+      ...(fees && { fees }),
     };
   }
 

@@ -67,6 +67,7 @@ async function listen(options: Partial<SolanaServerOptions> = {}) {
     pool: samplePool().ref.pool,
     chainId: samples.chainId,
     tokens: () => [USDC],
+    coin: () => Promise.resolve({ pools: [] }),
     history: noHistory(),
     relayRateLimit: PLENTY,
     readRateLimit: PLENTY,
@@ -118,6 +119,44 @@ describe('what an app reads first', () => {
     expect(await (await read()).json()).toMatchObject({
       middles: { [toBase58(USDC)]: [toBase58(account)] },
     });
+  });
+});
+
+describe('a coin by its address', () => {
+  const POOL = `0x${'ab'.repeat(32)}` as const;
+  const ask = (mint: string) => fetch(`${url}/v1/solana/tokens/${mint}`);
+
+  it('comes with the pools that trade it, and with a fee when the relayer takes one in it', async () => {
+    const coin = vi.fn(() =>
+      Promise.resolve({ pools: [{ venue: 'cpmm' as const, address: POOL }] }),
+    );
+    await listen({ coin });
+    const known = await ask(toBase58(USDC));
+    expect(known.status).toBe(200);
+    expect(await known.json()).toEqual({
+      mint: toBase58(USDC),
+      pools: [{ venue: 'cpmm', address: toBase58(POOL) }],
+      fees: {
+        transaction: expect.stringMatching(/^[1-9]\d*$/) as string,
+        tokenAccount: expect.stringMatching(/^[1-9]\d*$/) as string,
+        vault: expect.stringMatching(/^[1-9]\d*$/) as string,
+      },
+    });
+    const other = `0x${'cd'.repeat(32)}` as const;
+    expect(await (await ask(toBase58(other))).json()).toEqual({
+      mint: toBase58(other),
+      pools: [{ venue: 'cpmm', address: toBase58(POOL) }],
+    });
+    expect(coin).toHaveBeenLastCalledWith(other);
+  });
+
+  it('is refused when it is no address, and unavailable when nobody can tell', async () => {
+    const coin = vi.fn(() => Promise.reject(new SolanaNodeError('no list')));
+    await listen({ coin });
+    expect((await ask('0OIl')).status).toBe(404);
+    expect((await ask('1'.repeat(44))).status).toBe(400);
+    expect(coin).not.toHaveBeenCalled();
+    expect((await ask(toBase58(USDC))).status).toBe(503);
   });
 });
 

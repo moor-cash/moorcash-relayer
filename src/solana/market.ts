@@ -1,5 +1,5 @@
 import { WRAPPED_SOL, bestRoute, readPools } from '@moor/shielded/solana';
-import type { ReadAccounts, SolanaAddress } from '@moor/shielded/solana';
+import type { ReadAccounts, SolanaAddress, TradedPool } from '@moor/shielded/solana';
 import type { ListedToken } from '@moor/shielded/solana-tokens';
 
 import type { TokenPrice } from './fees';
@@ -23,11 +23,21 @@ export async function readMarket(
   const usdc = tokens[0]!.mint;
   return new Map(
     tokens.flatMap(({ mint }) => {
-      const trade = { mintIn: WRAPPED_SOL, mintOut: mint, amountIn: LAMPORTS };
-      const route = bestRoute(pools, { ...trade, through: [usdc] });
-      return route && route.out > 0n ? [[mint, { lamports: LAMPORTS, units: route.out }]] : [];
+      const price = priceOf(pools, mint, usdc);
+      return price ? [[mint, price]] : [];
     }),
   );
+}
+
+/** What these pools give of a token for a tenth of a SOL, through USDC if that is more. */
+export function priceOf(
+  pools: readonly TradedPool[],
+  mint: SolanaAddress,
+  usdc: SolanaAddress,
+): TokenPrice | undefined {
+  const trade = { mintIn: WRAPPED_SOL, mintOut: mint, amountIn: LAMPORTS };
+  const route = bestRoute(pools, { ...trade, through: [usdc] });
+  return route && route.out > 0n ? { lamports: LAMPORTS, units: route.out } : undefined;
 }
 
 /**
