@@ -229,6 +229,20 @@ It needs a Solana node, the program and the pool, and a key of its own with some
 the spent notes, for sending, and for the hashing after it. What the SOL is for is the rent of open envelopes, which
 comes back: with half a SOL about 15 deposits can be open at once, at 2,575 lamports a byte.
 
+On a server that `install.sh` set up behind the Cloudflare Tunnel, one command adds it:
+
+```sh
+bash /opt/moor-relayer/deploy/add-solana.sh
+```
+
+It makes a key in `deploy/secrets/solana.key`, writes the settings to `deploy/.env.solana` and starts a second container
+beside the first, which keeps its own settings and key. Then it prints the wallet that needs SOL. In the tunnel, add a
+hostname of its own for it with the service `http://solana:8790`. Run it again to update both. Its log is
+`docker compose logs solana`, and `docker compose exec solana touch /var/lib/moor-relayer/paused` pauses it.
+
+Anywhere else it runs from a checkout, with moorcash-interface next to it ([README](../README.md)), under a service such as
+the one below.
+
 - **One process per key.** Two would count the same places for envelopes and close each other's.
 - **Under something that starts it again**, such as systemd or Docker. It forgets its jobs then and nothing else: open
   envelopes are found again, and payments that were on their way are found on chain when they are posted again.
@@ -254,6 +268,7 @@ A wrong setting ends the start with exit code 2 and one line that says which.
 | Variable                      | Default              | Meaning                                                                                          |
 | ----------------------------- | -------------------- | ------------------------------------------------------------------------------------------------ |
 | `SOLANA_RPC_URL`              | required             | Nodes, comma separated, asked in this order until one answers                                    |
+| `SOLANA_ARCHIVE_URL`          |                      | A node that keeps every transaction. Asked only for old ones that the nodes above have dropped   |
 | `MOOR_SOLANA_PROGRAM`         | required             | The pool's program                                                                               |
 | `MOOR_SOLANA_POOL`            | required             | The pool                                                                                         |
 | `SOLANA_KEY_FILE`             | required             | The relayer's key, as `solana-keygen` writes it: 64 numbers in JSON                              |

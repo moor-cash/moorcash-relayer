@@ -10,6 +10,8 @@ import { RAYDIUM_LIST } from './raydium';
 export interface SolanaConfig {
   /** Asked in order; the ones after the first are backups. */
   rpcUrls: readonly string[];
+  /** A node that keeps every transaction, for the ones the others have thrown away. */
+  archiveUrl: string | null;
   program: SolanaAddress;
   pool: SolanaAddress;
   /** The secret half of the relayer's own key. Kept out of logs and error messages. */
@@ -46,6 +48,7 @@ const READS_PER_MINUTE = '240';
  * Reads the configuration from the environment:
  *
  *   SOLANA_RPC_URL=https://...,https://...      backups after a comma
+ *   SOLANA_ARCHIVE_URL=https://...              optional: a node that keeps every transaction, for old ones only
  *   MOOR_SOLANA_PROGRAM=, MOOR_SOLANA_POOL=     base58
  *   SOLANA_KEY_FILE=/run/secrets/solana-key     as Solana's own tools write it
  *   SOLANA_TOKEN_PRICES=mint=lamports:units,... optional: tokens it takes its fee in, and what so many units are worth
@@ -68,9 +71,10 @@ export function loadSolanaConfig(env: Env = process.env): SolanaConfig {
   const pricesPath = env.SOLANA_TOKEN_PRICES_FILE?.trim();
   return {
     rpcUrls: nodes(env),
+    archiveUrl: archive(env),
     program: address(env, 'MOOR_SOLANA_PROGRAM'),
     pool: address(env, 'MOOR_SOLANA_POOL'),
-    secret: secretFrom(required(env, 'SOLANA_KEY_FILE')),
+    secret: solanaSecret(env),
     prices: fixedPrices(env.SOLANA_TOKEN_PRICES ?? ''),
     pricesFile: pricesPath
       ? {
@@ -114,6 +118,20 @@ function nodes(env: Env): readonly string[] {
     throw new ConfigError('SOLANA_RPC_URL is not a URL');
   }
   return found;
+}
+
+/** The 32 secret bytes in the key file. */
+export function solanaSecret(env: Env): Uint8Array {
+  return secretFrom(required(env, 'SOLANA_KEY_FILE'));
+}
+
+function archive(env: Env): string | null {
+  const url = env.SOLANA_ARCHIVE_URL?.trim();
+  if (!url) return null;
+  if (!/^https?:/.test(url) || !URL.canParse(url)) {
+    throw new ConfigError('SOLANA_ARCHIVE_URL is not a URL');
+  }
+  return url;
 }
 
 function poolList(env: Env): string {

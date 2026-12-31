@@ -11,6 +11,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
+      target: relayer
     image: moor-relayer:local
     restart: unless-stopped
     env_file: .env

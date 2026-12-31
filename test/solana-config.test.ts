@@ -50,6 +50,7 @@ describe('the settings', () => {
       logLevel: 'info',
       pauseFile: null,
       historyFile: null,
+      archiveUrl: null,
       poolList: 'https://api-v3.raydium.io',
       pricesFile: null,
     });
@@ -90,11 +91,13 @@ describe('the settings', () => {
         RELAYER_PAUSE_FILE: '/data/pause',
         SOLANA_HISTORY_FILE: ' /data/history.jsonl ',
         SOLANA_POOL_LIST: ' http://127.0.0.1:8791/ ',
+        SOLANA_ARCHIVE_URL: ' http://127.0.0.1:8792/rpc ',
       }),
     ).toMatchObject({
       ...{ ...wanted, logLevel: 'warn', pauseFile: '/data/pause' },
       historyFile: '/data/history.jsonl',
       poolList: 'http://127.0.0.1:8791',
+      archiveUrl: 'http://127.0.0.1:8792/rpc',
     });
   });
 
@@ -112,6 +115,8 @@ describe('the settings', () => {
     ['SOLANA_TOKEN_PRICES', 'USDC=1:1'],
     ['SOLANA_POOL_LIST', 'raydium'],
     ['SOLANA_POOL_LIST', 'https://'],
+    ['SOLANA_ARCHIVE_URL', 'archive.example'],
+    ['SOLANA_ARCHIVE_URL', 'https://'],
   ])('do not start with %s=%s', (name, value) => {
     expect(() => load({ [name]: value })).toThrow(ConfigError);
     expect(() => load({ [name]: value })).toThrow(name);
@@ -132,7 +137,8 @@ describe('the settings', () => {
       expect(failed).toBeInstanceOf(ConfigError);
       expect(`${failed!.stack} ${String(failed!.cause)}`).not.toContain('hush');
     }
-    expect(() => load({ SOLANA_RPC_URL: 'https://?api-key=hush' })).not.toThrow('hush');
+    for (const name of ['SOLANA_RPC_URL', 'SOLANA_ARCHIVE_URL'])
+      expect(() => load({ [name]: 'https://?api-key=hush' })).not.toThrow('hush');
   });
 });
 

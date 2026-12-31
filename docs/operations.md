@@ -337,5 +337,6 @@ not hold up the others.
 
 ## Solana
 
-The relayer for a pool on Solana is another process with another key. The agent does not look after it, and `install.sh`
-does not set it up. [solana.md](solana.md#running-it) has its settings, what to watch and how to keep it running.
+The relayer for a pool on Solana is another process with another key, in a container of its own. The agent does not look
+after it. `add-solana.sh` adds it to a server that uses the Cloudflare Tunnel; [solana.md](solana.md#running-it) has that
+command, the settings and what to watch.

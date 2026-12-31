@@ -37,7 +37,7 @@ const open = (at: string | null = file) =>
       expect(keepData).toBe(true);
       return {
         async refresh() {
-          handed.push((await kept?.(0, chain.length * NOTES)) ?? []);
+          handed.push((await kept?.(0, chain.length * NOTES, false)) ?? []);
           if (fails) throw new Error('no node');
         },
         transactions: () => chain,

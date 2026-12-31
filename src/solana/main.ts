@@ -100,7 +100,11 @@ async function main(): Promise<void> {
   const history = new History({
     open: (options) => {
       const { chainId, domain } = state;
-      return solanaSource(rpc, pool, { chain: solanaChain(chainId), domain, ...options });
+      return solanaSource(rpc, pool, {
+        ...{ chain: solanaChain(chainId), domain },
+        ...(config.archiveUrl !== null && { archive: solanaRpc(config.archiveUrl) }),
+        ...options,
+      });
     },
     file: config.historyFile,
     log,

@@ -1,0 +1,42 @@
+# Added to compose.yml for the relayer of the pool on Solana, a process of its own with a key of its own (docs/solana.md).
+# It publishes no port. The tunnel reaches it by name, at http://solana:8790, and a restart of the other relayer does not
+# touch it. add-solana.sh writes this to .env:
+#
+#   COMPOSE_FILE=compose.yml:compose.solana.yml
+
+services:
+  solana:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: solana
+    image: moor-relayer-solana:local
+    restart: unless-stopped
+    env_file: .env.solana
+    # Fixed here for the same reasons as in compose.yml.
+    environment:
+      SOLANA_KEY_FILE: /run/secrets/solana.key
+      SOLANA_HISTORY_FILE: /var/lib/moor-relayer/history.jsonl
+      RELAYER_PAUSE_FILE: /var/lib/moor-relayer/paused
+      # Inside the container, where only the others of this project can reach it.
+      RELAYER_HOST: 0.0.0.0
+      RELAYER_PORT: '8790'
+      RELAYER_TRUST_PROXY_HOPS: '1'
+      RELAYER_LOG_LEVEL: warn
+    volumes:
+      # Owned by uid 1000 (the image's node user), mode 600, read-only in here.
+      - ./secrets/solana.key:/run/secrets/solana.key:ro
+      - solana-state:/var/lib/moor-relayer
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: '3'
+
+volumes:
+  solana-state:

@@ -1,0 +1,129 @@
+import { spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+import { ed25519 } from '@noble/curves/ed25519';
+import { toBase58 } from '@moor/shielded/solana';
+import { bytesToHex } from 'viem';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+/** deploy/add-solana.sh as an owner runs it, with stand-ins for Docker, git and root. CI runs it with the real ones. */
+
+const posix = (path: string) => path.replaceAll('\\', '/');
+const root = posix(resolve(import.meta.dirname, '..'));
+const POOL = '8w14gZeobo7piCkYpSi3JB2WLt2AYNjCartbaQje9H7U';
+const PROGRAM = 'BhCgPNH6Q2EX4i2wBveA6AEUYWgvX8j82Lshvcx9nTgE';
+const BEFORE = 'RELAYER_CHAINS=4663,8453\nAGENT_PUBLIC_URL=https://relay.example.com\n';
+let dir: string;
+let deploy: string;
+
+const at = (...path: string[]) => join(deploy, ...path);
+const text = (...path: string[]) => readFileSync(at(...path), 'utf8');
+const key = () => JSON.parse(text('secrets', 'solana.key')) as number[];
+
+function run(
+  more: Record<string, string> = { MOOR_SOLANA_PROGRAM: PROGRAM, MOOR_SOLANA_POOL: POOL },
+) {
+  const PATH = `${join(dir, 'bin')}${process.platform === 'win32' ? ';' : ':'}${process.env.PATH}`;
+  const { status, stdout, stderr } = spawnSync('bash', [`${root}/deploy/add-solana.sh`], {
+    env: { ...process.env, ...more, PATH, MOOR_RELAYER_DIR: posix(dir) },
+    encoding: 'utf8',
+  });
+  return { status, said: stdout + stderr };
+}
+const calls = () =>
+  existsSync(join(dir, 'docker.log')) ? text('..', 'docker.log').split('\n') : [];
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'moor-add-solana-'));
+  deploy = join(dir, 'deploy');
+  mkdirSync(at('secrets'), { recursive: true });
+  mkdirSync(join(dir, 'bin'));
+  const stand = (name: string, body: string) => {
+    writeFileSync(join(dir, 'bin', name), `#!/usr/bin/env bash\n${body}\n`);
+    chmodSync(join(dir, 'bin', name), 0o755);
+  };
+  stand('sudo', '"$@"');
+  stand('git', 'exit 0');
+  stand('chown', 'exit 0');
+  // Windows has no such modes; there it only makes the folder or the empty file.
+  if (process.platform === 'win32')
+    stand('install', 'if [ "$1" = -d ]; then mkdir -p "${@: -1}"; else : > "${@: -1}"; fi');
+  stand(
+    'docker',
+    `echo "$*" >> '${posix(dir)}/docker.log'
+case "$*" in *solana-address*) cd '${root}' && SOLANA_KEY_FILE='${posix(deploy)}/secrets/solana.key' node --import tsx src/cli/solana-address.ts ;; esac`,
+  );
+  writeFileSync(at('.env'), BEFORE);
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+describe('adding the relayer for Solana', { timeout: 30_000 }, () => {
+  it('makes a key, keeps it to itself and says which wallet needs SOL', () => {
+    const { status, said } = run();
+    expect(said).toContain('Send about 0.5 SOL');
+    expect(status).toBe(0);
+    expect(key()).toHaveLength(64);
+    const [secret, address] = [key().slice(0, 32), key().slice(32)].map((b) => Uint8Array.from(b));
+    expect(ed25519.getPublicKey(secret!)).toEqual(address);
+    expect(said).toContain(`Solana wallet: ${toBase58(bytesToHex(address!))}`);
+    expect(said).not.toContain(key().slice(0, 4).join(','));
+    expect(said).toContain('solana-relay.example.com with the service http://solana:8790');
+    if (process.platform !== 'win32')
+      for (const file of ['.env.solana', join('secrets', 'solana.key')])
+        expect(statSync(at(file)).mode & 0o777).toBe(0o600);
+  });
+
+  it('starts it beside the other one, whose settings stay as they were', () => {
+    run();
+    expect(text('.env')).toBe(`${BEFORE}COMPOSE_FILE=compose.yml:compose.solana.yml\n`);
+    expect(text('.env.solana')).toContain(
+      `MOOR_SOLANA_PROGRAM=${PROGRAM}\nMOOR_SOLANA_POOL=${POOL}\n`,
+    );
+    expect(calls()[0]).toBe('compose up -d --build');
+    expect(
+      existsSync(at('compose.solana.yml')) || existsSync(`${root}/deploy/compose.solana.yml`),
+    ).toBe(true);
+  });
+
+  it('only updates when it is run again', () => {
+    run();
+    const [first, settings, own] = [
+      text('secrets', 'solana.key'),
+      text('.env'),
+      text('.env.solana'),
+    ];
+    expect(run({}).status).toBe(0);
+    expect(text('secrets', 'solana.key')).toBe(first);
+    expect(text('.env')).toBe(settings);
+    expect(text('.env.solana')).toBe(own);
+  });
+
+  it.each([
+    ['there is no pool yet', BEFORE, {}, 'not deployed yet'],
+    [
+      'something other than the tunnel brings requests in',
+      `${BEFORE}COMPOSE_FILE=compose.yml:compose.local.yml\n`,
+      { MOOR_SOLANA_PROGRAM: PROGRAM, MOOR_SOLANA_POOL: POOL },
+      'does not use the Cloudflare Tunnel',
+    ],
+  ])('changes nothing when %s', (_, env, more, why) => {
+    writeFileSync(at('.env'), env);
+    const { status, said } = run(more);
+    expect(status).toBe(1);
+    expect(said).toContain(why);
+    expect(text('.env')).toBe(env);
+    expect(existsSync(at('.env.solana'))).toBe(false);
+    expect(calls()).toEqual([]);
+  });
+});

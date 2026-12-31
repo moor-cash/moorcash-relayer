@@ -133,3 +133,24 @@ wait_for
 [ "$(sudo sha256sum "$DIR/deploy/secrets/relayer.key")" = "$key" ] || fail 'a second run replaced the key'
 [ "$(compose ps -a --services | sort | paste -sd ' ')" = "$wanted" ] || fail 'a second run changed the services'
 pass 'updates in place'
+
+# The relayer for Solana beside it. No pool is named by these addresses, so it cannot answer; what is checked is what
+# add-solana.sh sets up.
+if [ "$WAY" = cloudflare ]; then
+  add_solana() {
+    MOOR_RELAYER_DIR=$DIR MOOR_SOLANA_PROGRAM=BhCgPNH6Q2EX4i2wBveA6AEUYWgvX8j82Lshvcx9nTgE \
+      MOOR_SOLANA_POOL=8w14gZeobo7piCkYpSi3JB2WLt2AYNjCartbaQje9H7U bash "$DIR/deploy/add-solana.sh"
+  }
+  add_solana | tee "$WORK/solana"
+  grep -Eq '^Solana wallet: [1-9A-HJ-NP-Za-km-z]{32,44}$' "$WORK/solana" || fail 'no Solana wallet was named'
+  [ "$(compose ps -a --services | sort | paste -sd ' ')" = 'relayer solana tunnel' ] || fail 'the Solana relayer is missing'
+  [ "$(sudo stat -c '%a %u' "$DIR/deploy/secrets/solana.key")" = '600 1000' ] || fail 'the Solana key can be read by others'
+  [ -z "$(sudo docker inspect -f '{{range $port, $to := .HostConfig.PortBindings}}{{$port}}{{end}}' "$(compose ps -aq solana)")" ] ||
+    fail 'the Solana relayer publishes a port'
+  solana=$(sudo sha256sum "$DIR/deploy/secrets/solana.key")
+  add_solana >/dev/null
+  [ "$(sudo sha256sum "$DIR/deploy/secrets/solana.key")" = "$solana" ] || fail 'a second run replaced the Solana key'
+  wait_for
+  [ "$(sudo sha256sum "$DIR/deploy/secrets/relayer.key")" = "$key" ] || fail 'the other relayer has a new key'
+  pass 'adds the relayer for Solana'
+fi

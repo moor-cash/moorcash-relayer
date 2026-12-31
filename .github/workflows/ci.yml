@@ -71,7 +71,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - run: shellcheck deploy/install.sh test/install.sh
+      - run: shellcheck deploy/install.sh deploy/add-solana.sh test/install.sh
       # install.sh updates its copy of the repository with a pull, which needs a branch to follow.
       - run: git switch -C install-test
       - run: bash test/install.sh ${{ matrix.way }}
