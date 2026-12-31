@@ -58,9 +58,11 @@ main() {
       as_root install -d -m 700 secrets
       as_root install -m 600 /dev/null secrets/solana.key
       new_key | as_root tee secrets/solana.key >/dev/null
-      as_root chown 1000:1000 secrets/solana.key
       say 'Created a new Solana key on this server.'
     fi
+    # The container runs as this user.
+    as_root chown 1000:1000 secrets/solana.key
+    as_root chmod 600 secrets/solana.key
     as_root install -m 600 /dev/null .env.solana.new
     as_root tee .env.solana.new >/dev/null <<EOF_SETTINGS
 # Written by add-solana.sh. Apply a change with: docker compose up -d
@@ -72,8 +74,10 @@ EOF_SETTINGS
     as_root mv .env.solana.new .env.solana
   fi
   if ! grep -q '^COMPOSE_FILE=' <<<"$settings"; then
+    # From here on both are built and started together, so one that cannot be built must not get this far.
+    as_root docker compose -f compose.yml -f compose.solana.yml build solana
     as_root cp -p .env .env.before
-    printf '%s\n' 'COMPOSE_FILE=compose.yml:compose.solana.yml' | as_root tee -a .env >/dev/null
+    printf '\n%s\n' 'COMPOSE_FILE=compose.yml:compose.solana.yml' | as_root tee -a .env >/dev/null
   fi
   as_root docker compose up -d --build
 

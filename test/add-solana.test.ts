@@ -55,13 +55,14 @@ beforeEach(() => {
   };
   stand('sudo', '"$@"');
   stand('git', 'exit 0');
-  stand('chown', 'exit 0');
+  stand('chown', `echo "$*" >> '${posix(dir)}/chown.log'`);
   // Windows has no such modes; there it only makes the folder or the empty file.
   if (process.platform === 'win32')
     stand('install', 'if [ "$1" = -d ]; then mkdir -p "${@: -1}"; else : > "${@: -1}"; fi');
   stand(
     'docker',
     `echo "$*" >> '${posix(dir)}/docker.log'
+if [ -n "\${NO_BUILD:-}" ]; then case "$*" in *build*) exit 17 ;; esac; fi
 case "$*" in *solana-address*) cd '${root}' && SOLANA_KEY_FILE='${posix(deploy)}/secrets/solana.key' node --import tsx src/cli/solana-address.ts ;; esac`,
   );
   writeFileSync(at('.env'), BEFORE);
@@ -86,14 +87,41 @@ describe('adding the relayer for Solana', { timeout: 30_000 }, () => {
 
   it('starts it beside the other one, whose settings stay as they were', () => {
     run();
-    expect(text('.env')).toBe(`${BEFORE}COMPOSE_FILE=compose.yml:compose.solana.yml\n`);
+    expect(text('.env')).toBe(`${BEFORE}\nCOMPOSE_FILE=compose.yml:compose.solana.yml\n`);
     expect(text('.env.solana')).toContain(
       `MOOR_SOLANA_PROGRAM=${PROGRAM}\nMOOR_SOLANA_POOL=${POOL}\n`,
     );
-    expect(calls()[0]).toBe('compose up -d --build');
+    expect(calls()).toContain('compose up -d --build');
     expect(
       existsSync(at('compose.solana.yml')) || existsSync(`${root}/deploy/compose.solana.yml`),
     ).toBe(true);
+  });
+
+  it('leaves the other one as it was when the new image cannot be built', () => {
+    const pool = { MOOR_SOLANA_PROGRAM: PROGRAM, MOOR_SOLANA_POOL: POOL };
+    expect(run({ ...pool, NO_BUILD: '1' }).status).not.toBe(0);
+    expect(text('.env')).toBe(BEFORE);
+    expect(calls().some((call) => / up /.test(call))).toBe(false);
+    expect(run(pool).status).toBe(0);
+    expect(text('.env')).toContain('COMPOSE_FILE=');
+  });
+
+  it('gives a key that is already there to the relayer too', () => {
+    writeFileSync(at('secrets', 'solana.key'), JSON.stringify(Array(64).fill(7)));
+    run();
+    expect(text('..', 'chown.log')).toContain('1000:1000 secrets/solana.key');
+    expect(key()).toEqual(Array(64).fill(7));
+  });
+
+  it('starts a line of its own in settings that end without one', () => {
+    writeFileSync(at('.env'), BEFORE.trimEnd());
+    run();
+    expect(text('.env').split('\n')).toEqual(
+      expect.arrayContaining([
+        'AGENT_PUBLIC_URL=https://relay.example.com',
+        'COMPOSE_FILE=compose.yml:compose.solana.yml',
+      ]),
+    );
   });
 
   it('only updates when it is run again', () => {
