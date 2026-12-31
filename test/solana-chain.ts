@@ -152,7 +152,10 @@ export class LocalChain {
     return account ? readTokenAmount(account.data) : 0n;
   }
 
-  /** A payload whose notes are made up. Only the program without the proof check takes it. */
+  /**
+   * A payload whose notes are made up. Only the program without the proof check takes it. A payment says that it names its
+   * relayer, which only the proof could show: this program takes it from anybody.
+   */
   async payload(terms: Partial<Payload> & Pick<Payload, 'kind'>): Promise<Uint8Array> {
     const { kind, amount = 0n } = terms;
     const bps = kind === KIND.swap ? 20n : 15n;
@@ -164,6 +167,7 @@ export class LocalChain {
       while (feeOf(amount + moorFee, bps) > moorFee) moorFee++;
     }
     return encodePayload({
+      bound: kind !== KIND.deposit,
       proof: random(192),
       root: await this.newestRoot(),
       nullifiers: Array.from({ length: 3 }, fieldElement),

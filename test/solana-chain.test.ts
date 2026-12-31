@@ -457,6 +457,8 @@ describe.skipIf(!hasLocalChain)(
         expect(await balance(someone)).toBe(SOL);
       });
 
+      // The program as it ships refuses a stranger that sends a payment naming this relayer (solana-honesty.test.ts). The
+      // next tests ask what it would cost if somebody could.
       it('have landed when a stranger was faster, for one lost fee', async () => {
         const rival = await chain.newKey('faster relayer', 10n * SOL);
         const payload = await withdrawal();

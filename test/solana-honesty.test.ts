@@ -22,6 +22,7 @@ import { proofCheck } from '../src/solana/proof';
 import { SolanaRelayer } from '../src/solana/relayer';
 import { LocalChain, SOL, hasLocalChain } from './solana-chain';
 import { keyOf, littleU64 } from './solana-node';
+import type { Key } from './solana-node';
 
 /** Offsets in a payload. */
 const AT = { commitment: 320, recipient: 512, relayerFee: 585, feeFromAmount: 617, minOut: 2_397 };
@@ -44,7 +45,7 @@ const NAMES = [
 describe.skipIf(!hasLocalChain)('real payments', { timeout: 120_000 }, () => {
   let chain: LocalChain;
   let relayer: SolanaRelayer;
-  let thief: Awaited<ReturnType<LocalChain['newKey']>>;
+  let thief: Key;
   const key = keyOf('relayer');
   const depositor = keyOf('depositor');
 
@@ -99,7 +100,26 @@ describe.skipIf(!hasLocalChain)('real payments', { timeout: 120_000 }, () => {
     await relayer.finish();
   }
 
-  /** As a relayer that cheats would send it: with its own key, and the accounts the new terms ask for. */
+  /** A payment as `sender` would send it: with its own key, and the accounts the terms ask for. */
+  function sending(name: string, payload: Uint8Array, sender: Key) {
+    const read = decodePayload(payload);
+    const { swap } = read;
+    const accounts = swap
+      ? swapAccounts(chain.pool, sender.address, read, {
+          mintOut: swap.mintOut,
+          program: swap.route.program,
+          accounts: routeOf(name).map((a, i) => ({ ...a, ...swap.route.flags[i]! })),
+        })
+      : transactAccounts(chain.pool, sender.address, read);
+    const before =
+      read.kind === KIND.withdraw && read.mint !== zeroAddress
+        ? [createTokenAccount(sender.address, read.recipient, read.mint)]
+        : [];
+    const payment = transact(chain.pool, accounts, payload, swap !== undefined);
+    return { at: before.length, sent: chain.send([...before, payment], sender) };
+  }
+
+  /** What a relayer gets that changes the terms and sends them itself. */
   async function cheat(
     name: string,
     original: Uint8Array,
@@ -108,29 +128,14 @@ describe.skipIf(!hasLocalChain)('real payments', { timeout: 120_000 }, () => {
   ) {
     const payload = original.slice();
     change(payload);
-    const read = decodePayload(payload);
-    const { swap } = read;
-    const accounts = swap
-      ? swapAccounts(chain.pool, key.address, read, {
-          mintOut: swap.mintOut,
-          program: swap.route.program,
-          accounts: routeOf(name).map((a, i) => ({ ...a, ...swap.route.flags[i]! })),
-        })
-      : transactAccounts(chain.pool, key.address, read);
-    const before =
-      read.kind === KIND.withdraw && read.mint !== zeroAddress
-        ? [createTokenAccount(key.address, read.recipient, read.mint)]
-        : [];
-    await expect(
-      chain.send([...before, transact(chain.pool, accounts, payload, swap !== undefined)], key),
-      `${name}, changed`,
-    ).rejects.toMatchObject({
-      data: { err: { InstructionError: [before.length, { Custom: reason }] } },
+    const { at, sent } = sending(name, payload, key);
+    await expect(sent, `${name}, changed`).rejects.toMatchObject({
+      data: { err: { InstructionError: [at, { Custom: reason }] } },
     });
   }
 
   async function pay(name: string, payload: Uint8Array) {
-    const { kind, recipient, amount, feeFromAmount, mint } = decodePayload(payload);
+    const { kind, recipient, amount, feeFromAmount, mint, bound } = decodePayload(payload);
     const set = (offset: number, bytes: Uint8Array) => (p: Uint8Array) => p.set(bytes, offset);
     await cheat(name, payload, set(AT.relayerFee, littleU64(90_000_000n)));
     if (kind !== KIND.send) {
@@ -146,16 +151,28 @@ describe.skipIf(!hasLocalChain)('real payments', { timeout: 120_000 }, () => {
 
     const had = await chain.rpc.balance(recipient);
     const accounts = kind === KIND.swap ? routeOf(name) : [];
-    const { id } = await relayer.relay({ payload, accounts });
-    const job = await vi.waitFor(
-      () => {
-        const now = relayer.job(id)!;
-        expect(now.status).not.toBe('sending');
-        return now;
-      },
-      { timeout: 10_000 },
-    );
-    expect(job, name).toMatchObject({ status: 'landed' });
+    if (bound) {
+      const { at, sent } = sending(name, payload, thief);
+      await expect(sent, `${name}, sent by a stranger`).rejects.toMatchObject({
+        data: { err: { InstructionError: [at, { Custom: 66 }] } },
+      });
+      const { id } = await relayer.relay({ payload, accounts });
+      const job = await vi.waitFor(
+        () => {
+          const now = relayer.job(id)!;
+          expect(now.status).not.toBe('sending');
+          return now;
+        },
+        { timeout: 10_000 },
+      );
+      expect(job, name).toMatchObject({ status: 'landed' });
+    } else {
+      // Whoever sends this one first is paid, so the relayer leaves it alone, and it goes in from outside.
+      await expect(relayer.relay({ payload, accounts }), name).rejects.toMatchObject({
+        code: 'bad_request',
+      });
+      await sending(name, payload, key).sent;
+    }
     await relayer.finish();
     if (recipient !== zeroAddress && mint === zeroAddress) {
       expect((await chain.rpc.balance(recipient)) - had).toBe(amount);
