@@ -12,7 +12,8 @@ DIR=${MOOR_RELAYER_DIR:-/opt/moor-relayer}
 # Filled in once the pool on Solana is deployed.
 PROGRAM=${MOOR_SOLANA_PROGRAM:-}
 POOL=${MOOR_SOLANA_POOL:-}
-NODES=https://solana-rpc.publicnode.com,https://solana-rpc.blockreq.com/v1/rpc/public,https://api.mainnet-beta.solana.com
+# The second reads but sends nothing, and Solana's own turns some servers away, so there are two more behind the first.
+NODES=https://solana-rpc.publicnode.com,https://solana-rpc.blockreq.com/v1/rpc/public,https://solana.api.pocket.network,https://api.mainnet-beta.solana.com
 # The ones above keep about a day of transactions. This one keeps them all.
 ARCHIVE=https://xrpc.sh/rpc/solana
 
