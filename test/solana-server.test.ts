@@ -147,7 +147,7 @@ describe('a coin by its address', () => {
       mint: toBase58(other),
       pools: [{ venue: 'cpmm', address: toBase58(POOL) }],
     });
-    expect(coin).toHaveBeenLastCalledWith(other);
+    expect(coin).toHaveBeenLastCalledWith(other, expect.stringContaining('127.0.0.1'));
   });
 
   it('is refused when it is no address, and unavailable when nobody can tell', async () => {

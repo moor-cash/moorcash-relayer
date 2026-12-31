@@ -66,6 +66,13 @@ addresses come from Raydium's list. A wallet reads from the chain what they hold
 out again with a loss of less than 10%, and the relayer may not hold more than half a SOL's worth of it already. Read
 at most once a minute for each token.
 
+Whoever makes a token can make it worthless again after a fee was paid in it. So payments that bring the relayer nothing
+but such tokens may cost it `SOLANA_COIN_BUDGET` lamports in 24 hours, all of them together. After that it takes its fee
+in SOL and in listed tokens only, and answers `unsupported_transaction` with the reason `fee_token` to the others.
+
+One visitor can ask for 20 tokens a minute that nobody asked for before, and all of them together for 100. One the
+relayer knows already is answered from memory when there is more to read than that.
+
 ## POST /v1/solana/relay
 
 Sends a private send, a withdrawal or a swap.
@@ -253,6 +260,7 @@ A wrong setting ends the start with exit code 2 and one line that says which.
 | `SOLANA_MARGIN_BPS`           | `2000`               | What it asks above its cost, in hundredths of a percent                                          |
 | `SOLANA_PRIORITY_FEE`         | `14000`              | Lamports for a place in the block, per transaction                                               |
 | `SOLANA_MIN_BALANCE`          | `20000000`           | Lamports it keeps for the tree's work. With less it takes no payment and no deposit on           |
+| `SOLANA_COIN_BUDGET`          | `200000000`          | Lamports a day it spends on payments whose fee is only in a token that is not listed             |
 | `SOLANA_TOKEN_PRICES`         |                      | Tokens it takes as a fee, as `mint=lamports:units,...`: what so many units are worth in lamports |
 | `SOLANA_TOKEN_PRICES_FILE`    |                      | A file with the same, one per line or comma separated, read every minute. It wins over the above |
 | `SOLANA_TOKEN_PRICES_MAX_AGE` | `86400`              | Seconds after which a file that nobody has written to no longer counts                           |

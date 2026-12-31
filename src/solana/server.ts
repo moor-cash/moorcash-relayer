@@ -23,7 +23,7 @@ export interface SolanaServerOptions {
   /** Tokens it takes its fee in now, besides SOL. */
   tokens: () => readonly SolanaAddress[];
   /** Any other token, looked up on the market. */
-  coin: (mint: SolanaAddress) => Promise<Pick<Coin, 'pools'>>;
+  coin: (mint: SolanaAddress, client: string) => Promise<Pick<Coin, 'pools'>>;
   /** What wallets read to find their notes. */
   history: Pick<History, 'page'>;
   /** Transactions and deposits per client per minute. */
@@ -73,7 +73,7 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
       if (path === '/health') return health();
       if (path === `${PREFIX}/history`) return options.history.page(leafOf(query.get('from')));
       const token = TOKEN.exec(path);
-      if (token) return coin(addressOf(token[1]));
+      if (token) return coin(addressOf(token[1]), client);
       const job = JOB.exec(path);
       const found = job && relayer.job(job[1]!);
       if (found) return shown(found);
@@ -122,8 +122,8 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
     };
   }
 
-  async function coin(mint: SolanaAddress) {
-    const { pools } = await options.coin(mint);
+  async function coin(mint: SolanaAddress, client: string) {
+    const { pools } = await options.coin(mint, client);
     const fees = await relayer.fees(mint);
     return {
       mint: toBase58(mint),

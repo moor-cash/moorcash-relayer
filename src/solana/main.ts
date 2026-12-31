@@ -76,6 +76,7 @@ async function main(): Promise<void> {
     read: (addresses) => rpc.accounts(addresses),
     usdc: usdc!,
     holder: (): SolanaAddress => relayer.address,
+    budget: config.coinBudget,
   });
   const relayer: SolanaRelayer = new SolanaRelayer({
     rpc,
@@ -83,10 +84,12 @@ async function main(): Promise<void> {
     secret: config.secret,
     // What its operator says goes before what the market does. A listed token whose price jumped has none for a while.
     price: async (mint) =>
-      prices.of(mint) ?? (isListed(mint) ? market.of(mint) : (await coins.look(mint)).price),
+      prices.of(mint) ?? (isListed(mint) ? market.of(mint) : await coins.price(mint)),
     marginBps: config.marginBps,
     priorityFee: config.priorityFee,
     minBalance: config.minBalance,
+    risk: (mint, lamports) =>
+      isListed(mint) || prices.of(mint) !== undefined || coins.spend(lamports),
     checkProof: proofCheck(state),
     // Only where there are pools to go through.
     middles: market.mints.length > 0 ? [WRAPPED_SOL, LISTED_TOKENS[0]!.mint] : [],
@@ -107,7 +110,7 @@ async function main(): Promise<void> {
     history,
     pool: ref.pool,
     chainId: Number(state.chainId),
-    coin: (mint) => coins.look(mint),
+    coin: (mint, client) => coins.look(mint, client),
     tokens: () => [...new Set([...prices.mints, ...market.mints])],
     relayRateLimit: config.relayRateLimit,
     readRateLimit: config.readRateLimit,

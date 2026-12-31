@@ -41,6 +41,7 @@ describe('the settings', () => {
       marginBps: 2_000n,
       priorityFee: 14_000n,
       minBalance: 20_000_000n,
+      coinBudget: 200_000_000n,
       host: '127.0.0.1',
       port: 8_790,
       relayRateLimit: 30,

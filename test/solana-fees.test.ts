@@ -1,3 +1,4 @@
+import { tokenAccountOf } from '@moor/shielded/solana';
 import type { SolanaRpc } from '@moor/shielded/solana';
 import { zeroAddress } from 'viem';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -5,7 +6,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { createLogger } from '../src/log';
 import { SolanaRelayer } from '../src/solana/relayer';
 import type { TokenPrice } from '../src/solana/fees';
-import { FakeNode, NOW, USDC, another, samplePool } from './solana-node';
+import { FakeNode, NOW, USDC, another, keyOf, samplePool } from './solana-node';
 
 /** What the Solana relayer asks: from the network's prices of now, and never nothing. */
 
@@ -79,6 +80,24 @@ describe('a fee that rises', () => {
     });
     clock += 16 * MINUTE;
     await expect(pay({ relayerFee: quoted })).rejects.toMatchObject({ code: 'fee_too_low' });
+  });
+});
+
+describe('a fee nobody has asked about for long', () => {
+  it('is not taken once the price has moved', async () => {
+    const recipient = keyOf('recipient').address;
+    node.holdTokens(tokenAccountOf(recipient, USDC), recipient);
+    const usdc = (feeFromAmount: bigint) =>
+      relayer.relay({
+        payload: another('withdraw-usdc-fee-from-amount', { recipient, feeFromAmount }),
+        accounts: [],
+      });
+    const quoted = (await inUsdc())!;
+    price = undefined;
+    clock += 60 * MINUTE;
+    price = { lamports: 1n, units: 1n };
+    expect(await inUsdc()).toBeGreaterThan(quoted);
+    await expect(usdc(quoted)).rejects.toMatchObject({ code: 'fee_too_low' });
   });
 });
 

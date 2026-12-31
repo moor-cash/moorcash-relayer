@@ -7,7 +7,7 @@ import {
 } from '@moor/shielded/solana';
 import type { SolanaRpc } from '@moor/shielded/solana';
 import { zeroAddress } from 'viem';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createLogger } from '../src/log';
 import { SolanaRelayer } from '../src/solana/relayer';
@@ -30,6 +30,8 @@ let node: FakeNode;
 let pool: PoolAccounts;
 let relayer: SolanaRelayer;
 
+const risk = vi.fn<(mint: string, lamports: bigint) => boolean>();
+
 function start(lamports = 9n) {
   const price = (mint: string): Promise<TokenPrice | undefined> =>
     Promise.resolve(mint === USDC ? { lamports, units: 1n } : undefined);
@@ -38,6 +40,7 @@ function start(lamports = 9n) {
     pool,
     secret: new Uint8Array(32).fill(9),
     price,
+    risk,
     checkProof: () => Promise.resolve(true),
     marginBps: 0n,
     priorityFee: 0n,
@@ -50,6 +53,7 @@ function start(lamports = 9n) {
 
 beforeEach(() => {
   node = new FakeNode();
+  risk.mockReset().mockReturnValue(true);
   // A pool of its own, since it keeps the addresses of tokens.
   pool = new PoolAccounts(samplePool().ref);
   start();
@@ -91,6 +95,55 @@ describe('a withdrawal of tokens', () => {
     node.present.delete(theirs);
     await expect(pay({ recipient })).rejects.toMatchObject({ code: 'fee_too_low' });
     expect(node.payments).toHaveLength(1);
+  });
+});
+
+describe('a payment whose fee is in a token', () => {
+  const recipient = keyOf('recipient').address;
+  const own = () => node.holdTokens(tokenAccountOf(relayer.address, USDC), relayer.address);
+
+  it('is only sent while the relayer still risks what it costs', async () => {
+    node.holdTokens(tokenAccountOf(recipient, USDC), recipient);
+    own();
+    await pay({ recipient });
+    const [mint, plain] = risk.mock.calls[0]!;
+    expect(mint).toBe(USDC);
+    expect(plain).toBe((await relayer.fees(zeroAddress))!.transaction);
+    risk.mockReturnValue(false);
+    await expect(pay({ recipient })).rejects.toMatchObject({
+      code: 'unsupported_transaction',
+      details: { reason: 'fee_token' },
+    });
+    expect(node.payments).toHaveLength(1);
+  });
+
+  it('costs it the accounts it makes too, its own among them', async () => {
+    start(100n);
+    node.holdTokens(tokenAccountOf(recipient, USDC), recipient);
+    own();
+    await pay({ recipient });
+    node.present.delete(tokenAccountOf(recipient, USDC));
+    await pay({ recipient });
+    node.present.delete(tokenAccountOf(relayer.address, USDC));
+    node.present.delete(tokenAccountOf(recipient, USDC));
+    await pay({ recipient });
+    const [plain, theirs, both] = risk.mock.calls.map(([, lamports]) => lamports) as [
+      bigint,
+      bigint,
+      bigint,
+    ];
+    const { tokenAccount } = (await relayer.fees(zeroAddress))!;
+    expect(theirs - plain).toBe(tokenAccount);
+    expect(both - theirs).toBe(tokenAccount);
+  });
+
+  it('costs nothing while it would fail, or when a fee in SOL covers it', async () => {
+    node.trial = () => 'InvalidAccountForFee';
+    await expect(pay({ recipient })).rejects.toBeDefined();
+    node.trial = () => null;
+    await pay({ recipient, relayerFee: 10_000_000n });
+    expect(node.payments).toHaveLength(1);
+    expect(risk).not.toHaveBeenCalled();
   });
 });
 

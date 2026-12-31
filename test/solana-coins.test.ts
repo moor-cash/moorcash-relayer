@@ -29,7 +29,11 @@ const [usdc, ray] = ['USDC', 'RAY'].map((s) => LISTED_TOKENS.find((t) => t.symbo
 const holder = solanaAddress(`0x${'77'.repeat(32)}`);
 
 /** A relayer's look at the market, with the pools of RAY standing for those of a coin that is not listed. */
-function look({ find = () => Promise.resolve([...ray.pools]), held = 0n } = {}) {
+function look({
+  find = () => Promise.resolve([...ray.pools]),
+  held = 0n,
+  budget = 10n ** 9n,
+} = {}) {
   let now = 0;
   const own = tokenAccountOf(holder, ray.mint, TOKEN_PROGRAM);
   const account = new Uint8Array(165);
@@ -44,7 +48,11 @@ function look({ find = () => Promise.resolve([...ray.pools]), held = 0n } = {}) 
     ),
   );
   const asked = vi.fn<(mint: SolanaAddress) => Promise<ListedPool[]>>(find);
-  const coins = new Coins({ find: asked, read, usdc, holder: () => holder, now: () => now });
+  const coins = new Coins({
+    ...{ find: asked, read, usdc, budget },
+    holder: () => holder,
+    now: () => now,
+  });
   return { coins, asked, read, wait: (ms: number) => (now += ms) };
 }
 
@@ -116,12 +124,71 @@ describe('a coin somebody asks about', () => {
 
   it('is asked about a hundred times a minute at the most, whoever asks', async () => {
     const { coins, asked } = look({ find: () => Promise.resolve([]) });
-
     for (let i = 1; i <= 100; i++) await coins.look(numbered(i));
     const refused = await coins.look(numbered(101)).catch((e: unknown) => e);
     expect(refused).toBeInstanceOf(RelayError);
     expect((refused as RelayError).code).toBe('rate_limited');
     expect(asked).toHaveBeenCalledTimes(100);
+  });
+});
+
+describe('somebody who asks about addresses that are no coins', () => {
+  const flood = async (coins: Coins, client: string, from: number, count: number) => {
+    const answers = [];
+    for (let i = from; i < from + count; i++)
+      answers.push(await coins.look(numbered(i), client).catch((e: RelayError) => e.code));
+    return answers.filter((a) => a === 'rate_limited').length;
+  };
+  const only = (mint: SolanaAddress) => Promise.resolve(mint === ray.mint ? [...ray.pools] : []);
+
+  it('is stopped before the others are', async () => {
+    const { coins } = look({ find: only as never });
+    expect(await flood(coins, '192.0.2.1', 1, 60)).toBe(40);
+    expect((await coins.look(ray.mint, '192.0.2.2')).price).toBeDefined();
+  });
+
+  it('takes nobody a coin that is known, whose price counts for ten minutes', async () => {
+    const { coins, wait } = look({ find: only as never });
+    await coins.look(ray.mint, '192.0.2.2');
+    wait(2 * MINUTE);
+    for (let c = 0; c < 10; c++) await flood(coins, `198.51.100.${c}`, 1_000 * (c + 1), 20);
+    const known = await coins.look(ray.mint, '198.51.100.1');
+    expect(known.pools).toEqual(ray.pools);
+    expect(known.price).toBeDefined();
+  });
+
+  it('pushes no real coin out of what is known', async () => {
+    const { coins, asked, wait } = look({ find: only as never });
+    await coins.look(ray.mint);
+    for (let i = 0; i < 6; i++) {
+      wait(MINUTE);
+      for (let c = 0; c < 5; c++)
+        await flood(coins, `198.51.100.${c}`, 1_000 * (5 * i + c + 1), 20);
+    }
+    asked.mockClear();
+    await coins.look(ray.mint);
+    expect(asked).not.toHaveBeenCalledWith(ray.mint);
+  });
+});
+
+describe('what the relayer risks for coins anybody could have made', () => {
+  const HOUR = 60 * MINUTE;
+
+  it('is so much a day, whichever coin it is and however it is priced', async () => {
+    const { coins, wait } = look({ budget: 30_000_000n });
+    expect(await coins.price(ray.mint)).toBeDefined();
+    expect(coins.spend(15_000_000n)).toBe(true);
+    wait(HOUR);
+    expect(coins.spend(16_000_000n)).toBe(false);
+    expect(coins.spend(6_000_000n)).toBe(true);
+    // What is left would not pay for every payment, so none is offered that is refused halfway.
+    expect(await coins.price(ray.mint)).toBeUndefined();
+    // Its pools are named all the same, so it can still be traded with the fee in SOL.
+    expect((await coins.look(ray.mint)).pools).toEqual(ray.pools);
+    wait(23 * HOUR);
+    expect(await coins.price(ray.mint)).toBeDefined();
+    expect(coins.spend(24_000_000n)).toBe(true);
+    expect(coins.spend(1n)).toBe(false);
   });
 });
 

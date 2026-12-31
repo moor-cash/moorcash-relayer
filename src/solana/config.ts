@@ -24,6 +24,8 @@ export interface SolanaConfig {
   priorityFee: bigint;
   /** Lamports it keeps for the tree's work: with less it takes nothing on. */
   minBalance: bigint;
+  /** Lamports it spends in a day on payments whose fee is in a coin anybody could have made. */
+  coinBudget: bigint;
   host: string;
   port: number;
   /** Payments and deposits per client per minute. */
@@ -52,6 +54,7 @@ const READS_PER_MINUTE = '240';
  *   SOLANA_POOL_LIST=https://...                optional: another server that answers like Raydium's list of pools
  *   SOLANA_HISTORY_FILE=/data/history.jsonl     optional: what it has read of the pool, for the next start
  *   SOLANA_MARGIN_BPS=2000, SOLANA_PRIORITY_FEE=14000, SOLANA_MIN_BALANCE=20000000
+ *   SOLANA_COIN_BUDGET=200000000                lamports a day for payments that bring only a coin that is not listed
  *
  * and, as for the relayer of the other chains, RELAYER_HOST, RELAYER_PORT, RELAYER_RATE_LIMIT,
  * RELAYER_READ_RATE_LIMIT, RELAYER_TRUST_PROXY_HOPS, RELAYER_LOG_LEVEL and RELAYER_PAUSE_FILE. The names this one had
@@ -86,6 +89,7 @@ export function loadSolanaConfig(env: Env = process.env): SolanaConfig {
     marginBps: whole('SOLANA_MARGIN_BPS', '2000', 1_000_000),
     priorityFee: whole('SOLANA_PRIORITY_FEE', '14000'),
     minBalance: whole('SOLANA_MIN_BALANCE', '20000000'),
+    coinBudget: whole('SOLANA_COIN_BUDGET', '200000000'),
     host: env.RELAYER_HOST ?? env.HOST ?? '127.0.0.1',
     port: count('RELAYER_PORT', 'PORT', '8790', 0, 65_535),
     relayRateLimit: count('RELAYER_RATE_LIMIT', 'RELAY_RATE_LIMIT', '30', 1, 10_000),

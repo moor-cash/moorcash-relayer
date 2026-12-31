@@ -60,6 +60,11 @@ export interface SolanaRelayerOptions {
   minBalance: bigint;
   /** For a swap that has to be written down before the network can try it. */
   checkProof: ProofCheck;
+  /**
+   * Asked right before a payment is sent whose fee is only in a token: whether so many lamports may still be spent on that
+   * token's word. Without it they always may.
+   */
+  risk?: (mint: SolanaAddress, lamports: bigint) => boolean;
   /** Tokens it keeps an account for, so that swaps can go through them. */
   middles?: readonly SolanaAddress[];
   log: Logger;
@@ -114,6 +119,8 @@ interface Prepared {
   /** Where the pool's own instruction stands among them. */
   position: number;
   envelope: PreparedEnvelope | undefined;
+  /** What it costs the relayer when all it gets for that is a token, 0 when it is paid in SOL. */
+  onTrust: bigint;
 }
 
 export interface DepositRequest {
@@ -253,6 +260,7 @@ export class SolanaRelayer {
       const prepared = await this.prepare(request, payload, client);
       envelope = prepared.envelope;
       const blockhash = await this.tryOut(prepared);
+      this.takeRisk(payload.mint, prepared.onTrust);
       const { signature, landing } = this.sender.launch(prepared.instructions, blockhash);
       job.signature = signature;
       this.keep(payment);
@@ -307,22 +315,26 @@ export class SolanaRelayer {
       payload.swap && this.missingVault(pool, payload.swap.mintOut, tokenProgramOut),
     ]);
     const before = [...accountsBefore.before, ...(vault ?? [])];
-    await this.checkFee(payload, {
+    const isPaidInSol = await this.checkFee(payload, {
       tokenAccount: accountsBefore.paidByUser,
       vault: !!vault?.length,
     });
+    const vaults = vault?.length ?? 0;
+    const onTrust = isPaidInSol
+      ? 0n
+      : await this.prices.costWith({ tokenAccounts: accountsBefore.made, vaults });
     const accounts = this.accountsOf(pool, request, payload, tokenProgram, tokenProgramOut);
     const position = before.length;
     const isSwap = payload.swap !== undefined;
     const whole = transact(pool, accounts, request.payload, isSwap);
     if (this.sender.fits([...before, whole])) {
-      return { instructions: [...before, whole], position, envelope: undefined };
+      return { instructions: [...before, whole], position, envelope: undefined, onTrust };
     }
     // A long route leaves no room for the payload, so that is written down first.
     const envelope = await this.writeSwap(request, payload, client);
     const pointing = { ...envelope, payload: request.payload };
     const short = transactEnvelope(pool, accounts, pointing, isSwap);
-    return { instructions: [...before, short], position, envelope };
+    return { instructions: [...before, short], position, envelope, onTrust };
   }
 
   /** The last moment to refuse: a payment that would fail, or that the relayer cannot pay for, is not sent. */
@@ -577,21 +589,25 @@ export class SolanaRelayer {
     return known ? pool : new PoolAccounts(pool.ref);
   }
 
-  /** The fee has to cover the cost, wherever the transaction takes it from. */
-  private async checkFee(payload: DecodedPayload, extras: Extras): Promise<void> {
+  /** A fee in a token may turn out to be worth nothing, so what that can cost has an end. */
+  private takeRisk(mint: SolanaAddress, lamports: bigint): void {
+    if (lamports === 0n || (this.options.risk?.(mint, lamports) ?? true)) return;
+    throw noFeeIn();
+  }
+
+  /** The fee has to cover the cost, wherever the transaction takes it from. True when what is paid in SOL does. */
+  private async checkFee(payload: DecodedPayload, extras: Extras): Promise<boolean> {
     const [inSol, inToken] = await Promise.all([
       this.fees(zeroAddress),
       payload.feeFromAmount > 0n ? this.fees(payload.mint) : undefined,
     ]);
     if (payload.feeFromAmount > 0n && !inToken) {
       // Taking even one unit of it would need an account of its own, which no fee pays for.
-      throw new RelayError('unsupported_transaction', 'this relayer takes no fee in this token', {
-        reason: 'fee_token',
-      });
+      throw noFeeIn();
     }
     // Refunds go to the recipient out of what the relayer is not paid, so they do not count.
-    if (payload.relayerFee >= this.prices.least(zeroAddress, extras)) return;
-    if (inToken && payload.feeFromAmount >= this.prices.least(payload.mint, extras)) return;
+    if (payload.relayerFee >= this.prices.least(zeroAddress, extras)) return true;
+    if (inToken && payload.feeFromAmount >= this.prices.least(payload.mint, extras)) return false;
     throw new RelayError('fee_too_low', 'the fee does not cover what this costs', {
       requiredFee: totalOf((inToken ?? inSol)!, extras),
     });
@@ -609,7 +625,8 @@ export class SolanaRelayer {
     const { mint, recipient } = payload;
     const paysOut = payload.kind === KIND.withdraw && recipient !== zeroAddress;
     const takesFee = payload.feeFromAmount > 0n;
-    if (mint === zeroAddress || !(paysOut || takesFee)) return { before: [], paidByUser: false };
+    if (mint === zeroAddress || !(paysOut || takesFee))
+      return { before: [], paidByUser: false, made: 0 };
     if (paysOut && !isOnCurve(recipient)) {
       throw new RelayError('unsupported_transaction', 'the recipient is no wallet');
     }
@@ -621,6 +638,7 @@ export class SolanaRelayer {
     return {
       before: owners.map((owner) => createTokenAccount(this.address, owner, mint, tokenProgram)),
       paidByUser: paysOut && !theirs,
+      made: Number(paysOut && !theirs) + Number(takesFee && !own),
     };
   }
 
@@ -733,6 +751,11 @@ export class SolanaRelayer {
     void this.between.refresh();
   }
 }
+
+const noFeeIn = () =>
+  new RelayError('unsupported_transaction', 'this relayer takes no fee in this token', {
+    reason: 'fee_token',
+  });
 
 const shownError = ({ code, message, details: { reason } }: RelayError) => ({
   code,

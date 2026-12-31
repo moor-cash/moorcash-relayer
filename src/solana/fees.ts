@@ -47,6 +47,7 @@ interface Rents {
 
 interface Quote {
   fees: SolanaFees;
+  /** Counted from when it was last asked for. */
   until: number;
 }
 
@@ -101,6 +102,16 @@ export class Fees {
     return 3n * empty + this.options.sending * (1n + ADVANCES);
   }
 
+  /** The same with what is made in front of it. A vault comes with a token account of its own. */
+  async costWith(made: { tokenAccounts: number; vaults: number }): Promise<bigint> {
+    const { tokenAccount } = await this.currentRents();
+    return (
+      (await this.cost()) +
+      BigInt(made.tokenAccounts + made.vaults) * tokenAccount +
+      BigInt(made.vaults) * (await this.rentOf(VAULT_BYTES))
+    );
+  }
+
   async rentOf(bytes: number): Promise<bigint> {
     const { empty, tokenAccount } = await this.currentRents();
     return empty + ((tokenAccount - empty) / BigInt(TOKEN_ACCOUNT_BYTES)) * BigInt(bytes);
@@ -143,12 +154,14 @@ export class Fees {
 
   private remember(mint: SolanaAddress, fees: SolanaFees): void {
     const now = this.options.now();
-    const known = (this.quotes.get(mint) ?? []).filter(({ until }) => until > now);
+    const until = now + QUOTE_GRACE_MS;
+    const known = (this.quotes.get(mint) ?? []).filter((quote) => quote.until > now);
     const last = known.at(-1);
-    if (last?.fees.transaction === fees.transaction && last.fees.tokenAccount === fees.tokenAccount)
-      return;
-    if (last) last.until = now + QUOTE_GRACE_MS;
-    this.quotes.set(mint, [...known, { fees, until: Infinity }]);
+    const isSame =
+      last?.fees.transaction === fees.transaction && last.fees.tokenAccount === fees.tokenAccount;
+    if (isSame) last.until = until;
+    else known.push({ fees, until });
+    this.quotes.set(mint, known);
   }
 }
 
