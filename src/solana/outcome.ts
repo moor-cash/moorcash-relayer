@@ -11,7 +11,7 @@ export type Outcome =
 const LOOKED_AT = 3;
 
 /**
- * What became of a payment, whoever sent it: a payload names no relayer, so anybody who sees one can run it. Throws when
+ * What became of a payment, as the pool has it: this relayer may have sent it before it was started again. Throws when
  * the nodes do not say, which is not the same as `unspent`.
  */
 export async function outcomeOf(

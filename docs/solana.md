@@ -86,6 +86,11 @@ Sends a private send, a withdrawal or a swap.
 }
 ```
 
+The payload has to name this relayer, by the `address` of [its status](#get-v1solanastatus): bit 7 of the byte for the
+kind is set, and the proof was made for that address. The pool then takes the payment from this relayer and from nobody
+else, so its fee cannot be taken by someone who saw the payment on its way. A payload that names nobody is refused with
+`bad_request`, one that names another relayer with `simulation_failed` and `66`.
+
 `accounts` are those of a swap's route, in the order of its flags. The two programs are optional, for tokens of the newer
 token program.
 
@@ -97,9 +102,8 @@ The answer is a job, usually within two seconds and with the payment already on 
 
 **An error means that this relayer has not sent the payment. A job means that it is out, whatever its status.** The
 relayer tries every payment on its node before it sends it, so an error costs nobody anything. Before it refuses one it
-looks for its notes on chain: a payload names no relayer, so somebody else may have sent the same payment, or this
-relayer before it was started again. Then the answer is a job that has `landed`, with the signature of whoever was
-faster. Answers about the relayer rather than the payment can come without that look: `paused`, `conflict`, `rate_limited`
+looks for its notes on chain: it may have sent the same payment before it was started again. Then the answer is a job
+that has `landed`, with the signature from then. Answers about the relayer rather than the payment can come without that look: `paused`, `conflict`, `rate_limited`
 without a `reason`, and `unavailable` or `insufficient_relayer_balance` while no node answers. A wallet that already got
 a job for the same payment, or no answer at all, then looks for its notes itself.
 
@@ -107,15 +111,15 @@ The same request has one job for an hour, however often it is posted, also while
 the answer can post the same body again without a risk. A payment that failed for good can be posted again too, and is
 sent anew.
 
-Until its deadline, a payment in a job can still be sent by anyone who saw its payload. A wallet that wants to be sure
-that it is over waits for the deadline, or spends one of its notes in another payment.
+Until its deadline, this relayer can still send a payment it was given. A wallet that wants to be sure that it is over
+waits for the deadline, or spends one of its notes in another payment.
 
 ## GET /v1/solana/jobs/:id
 
 | `status`  | Meaning                                                                                                  | More fields                 |
 | --------- | -------------------------------------------------------------------------------------------------------- | --------------------------- |
 | `sending` | On its way. Ask again in a second                                                                        | `signature`                 |
-| `landed`  | On chain. `signature` is of whoever sent it                                                              | `signature`, `slot`         |
+| `landed`  | On chain                                                                                                 | `signature`, `slot`         |
 | `failed`  | Not on chain, and this relayer sends it no more                                                          | `error`, mostly `signature` |
 | `unknown` | It may be on chain and no node can tell. The relayer goes on asking, and it becomes `landed` or `failed` | `error`, mostly `signature` |
 

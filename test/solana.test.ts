@@ -15,6 +15,7 @@ import {
   NOW,
   USDC,
   another,
+  changed,
   customError,
   sample,
   samplePool,
@@ -145,6 +146,15 @@ describe('relaying', () => {
     await expect(relayer.relay({ payload: payload.slice(1), accounts: [] })).rejects.toMatchObject({
       code: 'bad_request',
     });
+  });
+
+  it('sends nothing that others could send first and be paid for', async () => {
+    const payload = changed('withdraw-sol-fee-lane', { bound: false });
+    await expect(relayer.relay({ payload, accounts: [] })).rejects.toMatchObject({
+      code: 'bad_request',
+      message: 'the payload does not name this relayer',
+    });
+    expect(node.sent).toEqual([]);
   });
 
   it('says why the pool refused, and lets the notes go again', async () => {

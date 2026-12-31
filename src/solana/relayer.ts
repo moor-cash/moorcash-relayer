@@ -88,7 +88,7 @@ export interface SolanaJob {
    * `failed` later.
    */
   status: 'sending' | 'landed' | 'failed' | 'unknown';
-  /** Of the relayer's own transaction, or of whoever else sent the same payment. */
+  /** Of the relayer's transaction, which may be from before it was started again. */
   signature?: string;
   slot?: number;
   error?: { code: string; message: string; reason?: string };
@@ -242,6 +242,10 @@ export class SolanaRelayer {
         'a deposit is sent by the wallet that pays it',
       );
     }
+    // The pool pays whoever submits, and what is written down is there for all to run.
+    if (!payload.bound) {
+      throw new RelayError('bad_request', 'the payload does not name this relayer');
+    }
     const notes = payload.nullifiers.map(String);
     if (notes.some((n) => this.spending.has(n))) {
       throw new RelayError('conflict', 'a transaction that spends the same notes is on its way');
@@ -269,7 +273,7 @@ export class SolanaRelayer {
     } catch (error) {
       const refusal = this.refusal(error, 0);
       if (envelope || error instanceof NotWrittenError) {
-        // Whoever saw what was written down can still run it, so this is no plain refusal.
+        // It has been written down for all to see, so the one who asked is told how it ends, not that it never was.
         this.keep(payment);
         if (envelope) this.envelopes.giveUp(envelope);
         this.failures.add(notes);
@@ -486,7 +490,7 @@ export class SolanaRelayer {
       const [knowsRoot, spent, holds] = await Promise.all([
         this.tree.knows(payload.root),
         this.spentOf(payload),
-        checkProof(payload, accounts),
+        checkProof(payload, accounts, this.address),
       ]);
       const reason = !knowsRoot
         ? UNKNOWN_ROOT

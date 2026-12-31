@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 
 import { proofCheck } from '../src/solana/proof';
 import samples from './fixtures/solana.json';
-import { RECIPIENT, sample, sampleSwap } from './solana-node';
+import { RECIPIENT, keyOf, sample, sampleSwap } from './solana-node';
 import type { Sample } from './solana-node';
 
 /** What the program keeps about the pool of the samples, worked out as `initialize` does. */
@@ -28,7 +28,11 @@ const pool = {
   ),
   feeAsset: tokenAssetId(chain, zeroAddress),
 };
-const check = proofCheck(pool);
+const checkFor = proofCheck(pool);
+/** The one the samples were proved for. */
+const RELAYER = keyOf('relayer').address;
+const check = (payload: DecodedPayload, route: Parameters<typeof checkFor>[1]) =>
+  checkFor(payload, route, RELAYER);
 const swap = sampleSwap();
 const swapRoute = swap.accounts;
 
@@ -55,6 +59,15 @@ describe('the proof check', () => {
     ['the proof of another payment', { proof: decodePayload(sample('deposit-sol')).proof }],
   ])('refuses a swap with %s', async (_what, terms) => {
     expect(await check({ ...decodePayload(swap.payload), ...terms }, swapRoute)).toBe(false);
+  });
+
+  it('refuses a payment made for another relayer, and one that no longer says so', async () => {
+    const payment = decodePayload(sample('withdraw-sol-fee-lane'));
+    expect(payment.bound).toBe(true);
+    expect(await checkFor(payment, [], keyOf('another relayer').address)).toBe(false);
+    expect(await check({ ...payment, bound: false }, [])).toBe(false);
+    const deposit = decodePayload(sample('deposit-sol'));
+    expect(await checkFor(deposit, [], keyOf('anybody').address), 'names nobody').toBe(true);
   });
 
   it('refuses a swap whose route goes somewhere else', async () => {

@@ -3,7 +3,7 @@ import { setImmediate as breathe } from 'node:timers/promises';
 
 import { ciphertextHash, dialectOf, solanaChain } from '@moor/shielded';
 import { KIND, encodeRoute } from '@moor/shielded/solana';
-import type { DecodedPayload, PoolState, RouteAccount } from '@moor/shielded/solana';
+import type { DecodedPayload, PoolState, RouteAccount, SolanaAddress } from '@moor/shielded/solana';
 import { bls12_381 } from '@noble/curves/bls12-381';
 
 /** The key the program checks proofs with, as it holds it: alpha, beta, gamma, delta, then a point per public input. */
@@ -21,6 +21,7 @@ type G1Point = typeof G1.ProjectivePoint.BASE;
 export type ProofCheck = (
   payload: DecodedPayload,
   route: readonly Pick<RouteAccount, 'address' | 'writable'>[],
+  submitter: SolanaAddress,
 ) => Promise<boolean>;
 
 function readKey(file: string | URL) {
@@ -50,7 +51,7 @@ export function proofCheck(
 ): ProofCheck {
   let key: ReturnType<typeof readKey> | undefined;
   let last: Promise<unknown> = Promise.resolve();
-  const check: ProofCheck = async (payload, route) => {
+  const check: ProofCheck = async (payload, route, submitter) => {
     key ??= readKey(file);
     let points: [G1Point, InstanceType<typeof G2.ProjectivePoint>, G1Point];
     try {
@@ -64,7 +65,7 @@ export function proofCheck(
     } catch {
       return false;
     }
-    const inputs = publicInputs(pool, payload, route);
+    const inputs = publicInputs(pool, payload, route, submitter);
     if (inputs.some((input) => input >= Fr.ORDER)) return false;
     await breathe();
     const sum = key.constant.add(G1.ProjectivePoint.msm(key.inputs, inputs));
@@ -78,8 +79,8 @@ export function proofCheck(
     ]);
     return Fp12.eql(result, Fp12.ONE);
   };
-  return (payload, route) => {
-    const turn = last.then(() => check(payload, route));
+  return (...asked) => {
+    const turn = last.then(() => check(...asked));
     last = turn.catch(() => undefined);
     return turn;
   };
@@ -90,6 +91,7 @@ export function publicInputs(
   pool: Pick<PoolState, 'chainId' | 'domain' | 'feeAsset'>,
   payload: DecodedPayload,
   accounts: readonly Pick<RouteAccount, 'address' | 'writable'>[],
+  submitter: SolanaAddress,
 ): bigint[] {
   const chain = solanaChain(pool.chainId);
   const dialect = dialectOf(chain);
@@ -109,7 +111,7 @@ export function publicInputs(
     });
   const extDataHash = dialect.extDataHash({
     recipient: dialect.toInt(payload.recipient),
-    relayer: 0n,
+    relayer: payload.bound ? dialect.toInt(submitter) : 0n,
     extAmount: kind === KIND.deposit ? amount : isSend ? 0n : -amount,
     relayerFee: payload.relayerFee,
     refund: payload.refund,
