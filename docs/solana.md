@@ -24,18 +24,47 @@ What this relayer serves and asks.
   "pool": "7xDF...",
   "relayer": "B7b7...",
   "fees": {
-    "11111111111111111111111111111111": { "transaction": "1346160", "tokenAccount": "905370" },
-    "EPjF...": { "transaction": "80770", "tokenAccount": "54323" }
-  }
+    "11111111111111111111111111111111": {
+      "transaction": "2500464",
+      "tokenAccount": "1786050",
+      "vault": "3492900"
+    },
+    "EPjF...": { "transaction": "150585", "tokenAccount": "107561", "vault": "210353" }
+  },
+  "middles": { "So11...": ["9xQe..."], "EPjF...": ["4Nd1..."] }
 }
 ```
 
 `tokenAccount` comes on top of `transaction` when a withdrawal pays a token to a wallet that has no account for it. A
-wallet that has one never pays it.
+wallet that has one never pays it. `vault` comes on top when a swap is the first to bring a token into the pool: the
+relayer opens the pool's account for it in the same transaction.
+
+`middles` are token accounts of the pool's swap authority, by token. A swap through two pools needs one of them for what
+passes from the first to the second. They are empty between swaps, and a wallet checks that each belongs to that
+authority and holds nothing (`canPassThrough`).
 
 The fees follow the network's price for an account, which is read every ten minutes, and the prices of the tokens. A fee
 that was replaced by a higher one is honoured for another 15 minutes. A token that is missing here is not taken as a fee,
 which can change at any time; SOL is always here.
+
+## GET /v1/solana/tokens/:mint
+
+Where a token trades that is not in Moor's list, so that a wallet has to ask no other server about it.
+
+```json
+{
+  "mint": "7GCi...",
+  "pools": [{ "venue": "amm4", "address": "FRhB..." }],
+  "fees": { "transaction": "5964842135", "tokenAccount": "4260797817", "vault": "8332549997" }
+}
+```
+
+`pools` are Raydium pools of the token with SOL or USDC, at most three of each, and none when there are none. Only their
+addresses come from Raydium's list. A wallet reads from the chain what they hold, and decides on that.
+
+`fees` is there when the relayer takes its fee in this token: its pools have to be deep enough for $1,000 to go in and
+out again with a loss of less than 10%, and the relayer may not hold more than half a SOL's worth of it already. Read
+at most once a minute for each token.
 
 ## POST /v1/solana/relay
 
@@ -227,6 +256,7 @@ A wrong setting ends the start with exit code 2 and one line that says which.
 | `SOLANA_TOKEN_PRICES`         |                      | Tokens it takes as a fee, as `mint=lamports:units,...`: what so many units are worth in lamports |
 | `SOLANA_TOKEN_PRICES_FILE`    |                      | A file with the same, one per line or comma separated, read every minute. It wins over the above |
 | `SOLANA_TOKEN_PRICES_MAX_AGE` | `86400`              | Seconds after which a file that nobody has written to no longer counts                           |
+| `SOLANA_POOL_LIST`            | Raydium's own        | Where to ask for the pools of a token that is not listed                                         |
 | `SOLANA_HISTORY_FILE`         |                      | Where to keep what it has read of the pool, so a restart does not read it from the node again    |
 | `RELAYER_HOST` / `_PORT`      | `127.0.0.1` / `8790` | Listen address                                                                                   |
 | `RELAYER_RATE_LIMIT`          | `30`                 | Payments and deposits per client per minute                                                      |
@@ -238,7 +268,9 @@ A wrong setting ends the start with exit code 2 and one line that says which.
 The names this relayer had before (`HOST`, `PORT`, `RELAY_RATE_LIMIT`, `READ_RATE_LIMIT`, `TRUST_PROXY_HOPS`) still work
 where the new ones are not set.
 
-**Prices.** With `SOLANA_TOKEN_PRICES` alone they stay as they were at the start, so a token that falls costs the relayer
+**Prices.** The tokens of Moor's list are priced from their Raydium pools, read from the node every minute, and others
+the same way when somebody asks. There is nothing to set for that. A price set here goes before the one of the market.
+With `SOLANA_TOKEN_PRICES` alone they stay as they were at the start, so a token that falls costs the relayer
 money. Let something you trust write the file instead. A file that is missing or half written changes nothing until it is
 too old, and then its tokens are no longer taken; payments in SOL go on. A price that more than doubles or halves between
 two reads takes that token out until the file is back in range or the relayer is started again.
@@ -250,6 +282,7 @@ two reads takes that token out until the file is back in range or the relayer is
 | `it is short of SOL and takes nothing on`               | Send it SOL                                                                                  |
 | `a proxy is in front: ...`                              | Set `RELAYER_TRUST_PROXY_HOPS`                                                               |
 | `the history cannot be read`, `... cannot be saved`     | Look at its node, or at the folder of `SOLANA_HISTORY_FILE`. Wallets read the node meanwhile |
+| `the market cannot be read`, often                      | Its node is behind or refuses large requests. The last prices count until it can be read     |
 | `the tree does not move`                                | Its node is behind or wrong. It tries again by itself, more slowly each time                 |
 | `relay failed`, many in a row                           | Somebody may be making payments fail on purpose, or the priority fee is too low              |
 | `a price moved too far at once; ...`                    | Look at the file. Start the relayer again if the price is right                              |

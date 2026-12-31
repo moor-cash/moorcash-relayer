@@ -62,11 +62,14 @@ async function main(): Promise<void> {
   const pool = new PoolAccounts(ref);
   const market = new MarketPrices();
   const lookAtMarket = () =>
-    readMarket(LISTED_TOKENS, (addresses) => rpc.accounts(addresses)).then(
-      (list) => market.take(list),
-      (error: unknown) => log.warn('the market cannot be read', { error: nameOf(error) }),
+    readMarket(LISTED_TOKENS, (addresses) => rpc.accounts(addresses)).then((list) =>
+      market.take(list),
     );
-  await lookAtMarket();
+  // What it finds now also decides whether swaps can go through two pools, so it does not start without.
+  await lookAtMarket().catch((error: unknown) => {
+    log.error('the market cannot be read', { error: nameOf(error) });
+    process.exit(1);
+  });
   const [usdc] = LISTED_TOKENS;
   const coins = new Coins({
     find: raydiumPools(config.poolList, usdc!.mint),
@@ -114,7 +117,9 @@ async function main(): Promise<void> {
   });
   setInterval(() => {
     prices.refresh();
-    void lookAtMarket();
+    lookAtMarket().catch((error: unknown) =>
+      log.warn('the market cannot be read', { error: nameOf(error) }),
+    );
   }, PRICES_EVERY_MS).unref();
   void lookAfter(relayer);
   void follow(history, log);
