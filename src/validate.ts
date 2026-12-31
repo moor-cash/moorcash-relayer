@@ -70,6 +70,8 @@ export interface SolanaOrderTerms {
   /** The least native coin the contract pays the relayer, in wei. */
   fee: bigint;
   maxBridgeFee: bigint;
+  /** The most the bridge may keep of the amount, in hundredths of a per cent. */
+  maxBridgeBps: bigint;
   /** How much of `token` is sold for both fees; 0 for the native and the wrapped native coin. */
   soldForNative: bigint;
   nativePath: Hex;
@@ -198,7 +200,11 @@ export function parseRelayRequest(input: unknown): RelayRequest {
       throw new ValidationError('extData.swapDataHash must be zero without swapData');
     }
     if (hasTerms) return { ...request, terms: feeTerms(body.terms) };
-    return hasOrder ? { ...request, solanaOrder: solanaOrder(body.solanaOrder) } : request;
+    if (!hasOrder) return request;
+    if (request.extData.relayerFee !== 0n) {
+      throw new ValidationError('extData.relayerFee must be zero with solanaOrder');
+    }
+    return { ...request, solanaOrder: solanaOrder(body.solanaOrder) };
   }
   const swap = object(body.swapData, 'swapData', [
     'tokenOut',
@@ -257,6 +263,7 @@ function solanaOrder(value: unknown): NonNullable<RelayRequest['solanaOrder']> {
     'token',
     'fee',
     'maxBridgeFee',
+    'maxBridgeBps',
     'soldForNative',
     'nativePath',
     'stablePath',
@@ -277,6 +284,7 @@ function solanaOrder(value: unknown): NonNullable<RelayRequest['solanaOrder']> {
       token: address(terms.token, `${at}.token`),
       fee: uint(terms.fee, `${at}.fee`),
       maxBridgeFee: uint(terms.maxBridgeFee, `${at}.maxBridgeFee`),
+      maxBridgeBps: uint(terms.maxBridgeBps, `${at}.maxBridgeBps`),
       soldForNative: uint(terms.soldForNative, `${at}.soldForNative`),
       nativePath: bytes(terms.nativePath, `${at}.nativePath`, 0, MAX_PATH_BYTES),
       stablePath: bytes(terms.stablePath, `${at}.stablePath`, 0, MAX_PATH_BYTES),

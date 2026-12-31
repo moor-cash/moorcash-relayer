@@ -160,6 +160,7 @@ export function solanaOrderBody(
         token: TOKEN_IN,
         fee: FEE.toString(),
         maxBridgeFee: '1000',
+        maxBridgeBps: '4',
         soldForNative: '40',
         nativePath: `0x${TOKEN_IN.slice(2)}000bb8${TOKEN_OUT.slice(2)}`.toLowerCase(),
         stablePath: `0x${TOKEN_IN.slice(2)}0001f4${RECIPIENT.slice(2)}`.toLowerCase(),

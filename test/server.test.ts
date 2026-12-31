@@ -826,6 +826,7 @@ describe('a withdrawal that ends on Solana', () => {
     expect(args[1].recipient).toBe(ONE_TIME);
     expect(args[3]).toMatchObject({
       fee: FEE,
+      maxBridgeBps: 4n,
       minTake: 5000n,
       receiver: `0x${'5b'.repeat(32)}`,
       deadline: 1_900_000_600n,
@@ -855,6 +856,17 @@ describe('a withdrawal that ends on Solana', () => {
     expect((await post(solanaOrderBody(plain))).status).toBe(200);
   });
 
+  it('refuses a fee outside the terms, which the contract would not take', async () => {
+    const { chain, post } = await startServing();
+    const body = solanaOrderBody();
+    body.extData.relayerFee = '1';
+    expect(await errorOf(await post(body))).toMatchObject({
+      code: 'bad_request',
+      message: 'extData.relayerFee must be zero with solanaOrder',
+    });
+    expect(chain.sent).toEqual([]);
+  });
+
   it('refuses malformed terms, and an order on a swap', async () => {
     const { post } = await startServing();
     for (const terms of [
@@ -863,6 +875,7 @@ describe('a withdrawal that ends on Solana', () => {
       { extra: '1' },
       { receiver: '0x' },
       { deadline: 1_900_000_600 },
+      { maxBridgeBps: undefined },
     ]) {
       expect(await errorOf(await post(solanaOrderBody(terms)))).toMatchObject({
         code: 'bad_request',

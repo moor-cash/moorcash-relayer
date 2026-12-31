@@ -225,6 +225,7 @@ A withdrawal that ends as a token in a Solana wallet carries `solanaOrder` inste
       "token": "0x...",
       "fee": "200000000000000",
       "maxBridgeFee": "1000000000000000",
+      "maxBridgeBps": "4",
       "soldForNative": "61000000",
       "nativePath": "0x...",
       "stablePath": "0x...",
@@ -243,8 +244,9 @@ A withdrawal that ends as a token in a Solana wallet carries `solanaOrder` inste
 
 These are the terms of the chain's `MoorSolanaOrders`, and `extData.recipient` is their one-time address. `takeToken`,
 `receiver` and `orderKey` are 32-byte Solana keys. `terms.deadline` is the last second in which the order can be placed,
-as Unix time. `terms.fee` is native coin for the relayer and has to meet the
-`/fees` quote like any other fee. The relayer submits `MoorSolanaOrders.relay(txn, extData, ciphertexts, terms, minFee)`,
+as Unix time. `terms.fee` is native coin for the relayer and has to meet the `/fees` quote like any other fee;
+`extData.relayerFee` has to be zero. `terms.maxBridgeFee` is the most of the native coin the bridge may charge, and
+`terms.maxBridgeBps` the most it may keep of the amount, in hundredths of a per cent. The relayer submits `MoorSolanaOrders.relay(txn, extData, ciphertexts, terms, minFee)`,
 which withdraws, sells what the terms say, places the order and pays the fee, or reverts as a whole. The contract is the
 one in `RELAYER_<chainId>_SOLANA_ORDERS`; without it, or for another `contract`, the relayer refuses with
 `unsupported_transaction`, reason `solana_orders_required`. Where a part is sold for the stablecoin or for the fees, the
