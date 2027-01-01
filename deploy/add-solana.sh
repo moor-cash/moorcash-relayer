@@ -4,8 +4,8 @@
 #   bash /opt/moor-relayer/deploy/add-solana.sh
 #
 # It is a process of its own with a key of its own, made on this server and never shown. The relayer of the other chains
-# keeps its settings and its key, and is told the contracts that let it send swaps to Solana. Run again, it only updates
-# both. docs/solana.md has the settings.
+# keeps its settings and its key, and is told the contracts that let it send swaps to Solana and between all its chains.
+# Run again, it only updates both. docs/solana.md has the settings.
 set -euo pipefail
 
 DIR=${MOOR_RELAYER_DIR:-/opt/moor-relayer}
@@ -25,6 +25,9 @@ ORDERS='
 8453 0x6dc3b88789d9A49AB94a68B4eDAD1ea72F4e498E
 56 0xa7002DEb8969F9e269c6B044d90Ea4a7856Bc8bf
 '
+
+# MoorAccounts, which has one address on all of those chains. Empty until it is deployed.
+ACCOUNTS=${MOOR_ACCOUNTS:-}
 
 say() { printf '%s\n' "$*"; }
 die() {
@@ -81,14 +84,17 @@ EOF_SETTINGS
     as_root mv .env.solana.new .env.solana
   fi
 
-  local listed id orders added=''
+  local listed id orders setting value added=''
   listed=$(sed -n 's/^RELAYER_CHAINS=//p' <<<"$settings")
   while read -r id orders; do
-    [ -n "$id" ] || continue
-    if [[ ",${listed// /}," == *",$id,"* ]] && ! grep -q "^RELAYER_${id}_SOLANA_ORDERS=" <<<"$settings"; then
-      added="$added
-RELAYER_${id}_SOLANA_ORDERS=$orders"
-    fi
+    [[ -n $id && ",${listed// /}," == *",$id,"* ]] || continue
+    while read -r setting value; do
+      if [ -n "$value" ] && ! grep -q "^RELAYER_${id}_$setting=" <<<"$settings"; then
+        added="$added
+RELAYER_${id}_$setting=$value"
+      fi
+    done <<<"SOLANA_ORDERS $orders
+ACCOUNTS $ACCOUNTS"
   done <<<"$ORDERS"
   if ! grep -q '^COMPOSE_FILE=' <<<"$settings"; then
     # From here on both are built and started together, so one that cannot be built must not get this far.

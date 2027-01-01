@@ -93,6 +93,18 @@ describe('adding the relayer for Solana', { timeout: 30_000 }, () => {
         expect(statSync(at(file)).mode & 0o777).toBe(0o600);
   });
 
+  it('tells the relayer of the other chains the contract of swaps between chains, once there is one', () => {
+    expect(run().status).toBe(0);
+    expect(text('.env')).not.toContain('_ACCOUNTS=');
+    const MOOR_ACCOUNTS = `0x${'ac'.repeat(20)}`;
+    expect(run({ MOOR_ACCOUNTS }).status).toBe(0);
+    expect(run({ MOOR_ACCOUNTS }).status).toBe(0);
+    expect(text('.env').match(/^RELAYER_\d+_ACCOUNTS=.*$/gm)).toEqual([
+      `RELAYER_4663_ACCOUNTS=${MOOR_ACCOUNTS}`,
+      `RELAYER_8453_ACCOUNTS=${MOOR_ACCOUNTS}`,
+    ]);
+  });
+
   it('lets each of the two ask the other whether a swap between chains left there', () => {
     const compose = (name: string) => readFileSync(join(root, 'deploy', name), 'utf8');
     const both = compose('compose.solana.yml');

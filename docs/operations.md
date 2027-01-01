@@ -164,7 +164,7 @@ Fill in `.env`:
 - `RELAYER_4663_SOLANA_ORDERS`, the chain's `MoorSolanaOrders`, to send swaps to Solana as well. `deploy/add-solana.sh`
   has the addresses and fills them in.
 - `RELAYER_4663_ACCOUNTS`, the chain's `MoorAccounts`, to send the orders of swaps between two chains. It has the same
-  address on every chain.
+  address on every chain, and `deploy/add-solana.sh` fills it in where that address is known.
 - `RELAYER_4663_RPC_URL` takes several endpoints, best first. With only one, an outage of that endpoint is an outage of
   your relayer.
 - `RELAYER_4663_FEE_MIN` and `RELAYER_4663_FEE_MAX`: the range the agent sets the fee in. The relayer starts at what gas
