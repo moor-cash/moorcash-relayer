@@ -272,6 +272,24 @@ One order of a key is sent at a time; another one is refused with `conflict` unt
 contract is the one in `RELAYER_<chainId>_ACCOUNTS`. Without it, or for another `contract`, the answer is
 `unsupported_transaction`, reason `accounts_required`; for an order that pays somebody else the reason is `fee_to_another`.
 
+The last step of such a swap can be handed in before its money is there, so that nobody has to keep a page open:
+
+```json
+{
+  "chainId": 8453,
+  "run": { "contract": "0x...", "data": "0x..." },
+  "waitsFor": { "job": "5f0c1c8e9b7a4d2e8f6a1b3c4d5e6f70", "token": "0x...", "amount": "78708647" }
+}
+```
+
+`job` is the `id` this relayer gave the swap's first transaction; a step for any other is refused with
+`unsupported_transaction`, reason `no_departure`. The answer is the `id` alone and its `status` is `waiting`. Once `amount`
+of `token` (the zero address is the native coin) is at the account of the order's key, the order is sent under the rules
+above. The same step may be handed in at several fees, up to twelve orders for one swap (`too_many`): the lowest fee that
+pays for the gas of that moment goes, and the rest are dropped. A step that is refused is tried again with growing pauses,
+until the order's deadline or for eight days. Where `RELAYER_PAUSE_FILE` is set, waiting steps are kept beside it in
+`waiting.json` and outlive a restart.
+
 Unknown fields are refused, at every level. The body is at most **32 KiB** (a real request is about 6 KB).
 
 What the relayer does, in order: checks the shape; checks the chain and pool; checks `extData.relayer == 0`, that the

@@ -8,12 +8,12 @@ import type { Logger } from './log';
 import { isPaused } from './pause';
 import { RateLimiter } from './rate-limit';
 import { HTTP_STATUS, RelayError } from './relayer';
-import type { ChainRuntime, Job, Relayer } from './relayer';
+import type { ChainRuntime, Relayer } from './relayer';
 import type { Forwarder } from './forwarder';
 import { MAX_SEALED_BODY_BYTES, SEALED_TYPES, UnknownKeyError } from './sealing';
 import type { OpenedRequest, Sealing, SignedDocument } from './sealing';
 import { MAX_BODY_BYTES, ValidationError, parseRelayRequest } from './validate';
-import type { RelayRequest, RunRequest } from './validate';
+import type { RelayRequest, RunRequest, WaitingRequest } from './validate';
 import { within } from './within';
 
 export const API_VERSION = 'v1';
@@ -258,7 +258,7 @@ export function createRelayServer(options: ServerOptions): Server {
     return accept(parseRelay(inner.relay), hold);
   }
 
-  function parseRelay(body: unknown): RelayRequest | RunRequest {
+  function parseRelay(body: unknown): RelayRequest | RunRequest | WaitingRequest {
     try {
       return parseRelayRequest(body);
     } catch (error) {
@@ -267,7 +267,7 @@ export function createRelayServer(options: ServerOptions): Server {
     }
   }
 
-  async function accept(request: RelayRequest | RunRequest, holdSeconds = 0) {
+  async function accept(request: RelayRequest | RunRequest | WaitingRequest, holdSeconds = 0) {
     try {
       const job = await options.relayer.relay(request, holdSeconds * 1000);
       return {
@@ -313,7 +313,7 @@ export function createRelayServer(options: ServerOptions): Server {
   return server;
 }
 
-function statusOf(job: Job) {
+function statusOf(job: NonNullable<ReturnType<Relayer['job']>>) {
   return {
     id: job.id,
     status: job.status,

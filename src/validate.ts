@@ -131,6 +131,17 @@ export interface RunRequest {
   run: AccountRun;
 }
 
+/** The same for money that is still on its way: it goes out by itself once `amount` of `token` is at the account. */
+export interface WaitingRequest extends RunRequest {
+  waitsFor: {
+    /** The job of the transaction that sent the money. */
+    job: string;
+    /** The zero address is the native coin. */
+    token: Address;
+    amount: bigint;
+  };
+}
+
 const SWAP_DATA_TYPE = [
   {
     type: 'tuple',
@@ -159,10 +170,12 @@ type Json = Record<string, unknown>;
  * Checks the shape of a relay request field by field and refuses anything extra, so nothing unexpected reaches the
  * chain call. Numbers are decimal strings (JSON numbers lose precision past 2^53), byte strings are 0x hex.
  */
-export function parseRelayRequest(input: unknown): RelayRequest | RunRequest {
+export function parseRelayRequest(input: unknown): RelayRequest | RunRequest | WaitingRequest {
   if (has(input, 'run') && !has(input, 'transaction')) {
-    const body = object(input, 'body', ['chainId', 'run']);
-    return { chainId: chainIdOf(body), run: accountRun(body.run) };
+    const waits = has(input, 'waitsFor');
+    const body = object(input, 'body', ['chainId', 'run', ...(waits ? ['waitsFor'] : [])]);
+    const request = { chainId: chainIdOf(body), run: accountRun(body.run) };
+    return waits ? { ...request, waitsFor: waitsFor(body.waitsFor) } : request;
   }
   const isSwap = has(input, 'swapData');
   const hasOrder = !isSwap && has(input, 'solanaOrder');
@@ -359,6 +372,15 @@ function accountRun(value: unknown): AccountRun {
     // Said below, as for a call of anything else.
   }
   throw new ValidationError('run.data must be a call of MoorAccounts.run');
+}
+
+function waitsFor(value: unknown): WaitingRequest['waitsFor'] {
+  const { job, token, amount } = object(value, 'waitsFor', ['job', 'token', 'amount']);
+  if (typeof job !== 'string' || !/^[0-9a-f]{32}$/.test(job))
+    throw new ValidationError('waitsFor.job must be the id of a job');
+  const least = uint(amount, 'waitsFor.amount');
+  if (least === 0n) throw new ValidationError('waitsFor.amount must not be zero');
+  return { job, token: address(token, 'waitsFor.token'), amount: least };
 }
 
 function has(value: unknown, key: string): boolean {

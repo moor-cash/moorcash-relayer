@@ -11,7 +11,12 @@ import type { ChainConfig } from './config';
 import { GAS_HEADROOM, RELAY_GAS, clampFee } from './fee';
 import { Lanes } from './lanes';
 import type { Logger } from './log';
-import type { AccountRun, RelayRequest, RunRequest } from './validate';
+import { RelayError } from './relay-error';
+import type { AccountRun, RelayRequest, RunRequest, WaitingRequest } from './validate';
+import { WaitingSteps } from './waiting';
+
+export { HTTP_STATUS, RelayError } from './relay-error';
+export type { ErrorCode } from './relay-error';
 
 /** Key of the native coin in the fee document, as the app and @moor/shielded read it. */
 export const NATIVE_FEE_KEY = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
@@ -45,69 +50,8 @@ const MAX_RELAY_GAS = 6_000_000n;
  */
 const BURN_ROOM = 2n;
 
-export type ErrorCode =
-  | 'bad_request'
-  | 'payload_too_large'
-  | 'unsupported_media_type'
-  | 'unsupported_chain'
-  | 'unsupported_pool'
-  | 'relayer_must_be_zero'
-  | 'unsupported_transaction'
-  | 'fee_too_low'
-  | 'deadline_too_soon'
-  | 'ciphertext_mismatch'
-  | 'simulation_failed'
-  | 'conflict'
-  | 'rate_limited'
-  | 'gas_price_too_high'
-  | 'insufficient_relayer_balance'
-  | 'unavailable'
-  | 'paused'
-  | 'not_found'
-  | 'unknown_key'
-  | 'unknown_relayer'
-  | 'relayer_unreachable'
-  | 'method_not_allowed'
-  | 'internal';
-
-export const HTTP_STATUS: Record<ErrorCode, number> = {
-  bad_request: 400,
-  payload_too_large: 413,
-  unsupported_media_type: 415,
-  unsupported_chain: 400,
-  unsupported_pool: 400,
-  relayer_must_be_zero: 400,
-  unsupported_transaction: 400,
-  fee_too_low: 400,
-  deadline_too_soon: 400,
-  ciphertext_mismatch: 400,
-  simulation_failed: 422,
-  conflict: 409,
-  rate_limited: 429,
-  gas_price_too_high: 503,
-  insufficient_relayer_balance: 503,
-  unavailable: 503,
-  paused: 503,
-  not_found: 404,
-  unknown_key: 422,
-  unknown_relayer: 404,
-  relayer_unreachable: 502,
-  method_not_allowed: 405,
-  internal: 500,
-};
-
-export class RelayError extends Error {
-  override name = 'RelayError';
-  constructor(
-    readonly code: ErrorCode,
-    message: string,
-    readonly details: { reason?: string; requiredFee?: bigint; retryAfter?: number } = {},
-  ) {
-    super(message);
-  }
-}
-
-export type JobStatus = 'pending' | 'submitted' | 'confirmed' | 'failed';
+/** `waiting`: a signed step whose money has not arrived yet. */
+export type JobStatus = 'waiting' | 'pending' | 'submitted' | 'confirmed' | 'failed';
 
 export interface Job {
   id: string;
@@ -125,6 +69,8 @@ export interface Job {
   nullifiers: readonly bigint[];
   /** The key of the one-time account whose order it carries. */
   key?: Address;
+  /** Whether it took money out of a pool and sent it on to another chain. */
+  departs?: boolean;
   /** Whether it runs code outside the pool, which can make it revert once mined after the simulation passed. */
   exposed?: boolean;
   /** Settles once the transaction is sent (or refused); a repeated POST waits on it while the job is pending. */
@@ -159,6 +105,9 @@ export interface RelayerOptions {
   confirmations: number;
   log: Logger;
   now?: () => number;
+  /** Where signed steps that wait for their money are kept across a restart. */
+  waitingFile?: string | null;
+  isPaused?: () => boolean;
 }
 
 /** An answer several checks can use: the one on its way, and a moment later still the one that came. */
@@ -190,6 +139,7 @@ export class Relayer {
     earned: 0n,
     gasPaid: 0n,
   };
+  readonly waiting: WaitingSteps;
   /** Fees quoted on each chain, the current one first; the others with the time they stop being honoured. */
   private readonly quotes = new Map<number, { fee: bigint; until: number }[]>();
 
@@ -199,6 +149,19 @@ export class Relayer {
       this.checks.set(chainId, new Lanes(CHECKS_AT_ONCE));
       this.onTheWay.set(chainId, 0n);
     }
+    this.waiting = new WaitingSteps({
+      file: options.waitingFile ?? null,
+      now: () => this.now(),
+      log: options.log,
+      send: (request) => this.relay(request),
+      statusOf: (job) => this.jobs.get(job)?.status,
+      isDeparture: (id) => {
+        const job = this.jobs.get(id);
+        return job?.departs === true && job.status !== 'failed';
+      },
+      held: (chainId, owner, token) => options.chains.get(chainId)!.backend.held(owner, token),
+      isPaused: options.isPaused ?? (() => false),
+    });
   }
 
   /** Quotes `fee` from now on, kept within the operator's range whatever is asked for. */
@@ -242,9 +205,14 @@ export class Relayer {
     return { ...this.counters };
   }
 
-  job(id: string): Job | undefined {
+  job(
+    id: string,
+  ): Pick<Job, 'id' | 'status' | 'txHash' | 'blockNumber' | 'code' | 'reason'> | undefined {
     this.sweep();
-    return this.jobs.get(id);
+    const step = this.waiting.find(id);
+    if (!step) return this.jobs.get(id);
+    const job = 'job' in step ? this.jobs.get(step.job) : undefined;
+    return job ? { ...job, id } : { id, status: 'waiting' };
   }
 
   /**
@@ -252,13 +220,17 @@ export class Relayer {
    * arrival with a transaction seconds later (ADR-0050 D8). It is checked in full both when it arrives and when it is
    * due. The job is returned at once, without a hash.
    */
-  async relay(request: AnyRequest, holdMs = 0): Promise<Job> {
+  async relay(
+    request: AnyRequest | WaitingRequest,
+    holdMs = 0,
+  ): Promise<Pick<Job, 'id' | 'status' | 'txHash' | 'heldUntil'>> {
     const chain = this.options.chains.get(request.chainId);
     if (!chain)
       throw new RelayError('unsupported_chain', `chain ${request.chainId} is not served here`);
     const { config } = chain;
     if ('pool' in request) this.assertServed(request, config);
     if (request.run) this.assertPaid(request.run, chain);
+    if ('waitsFor' in request) return { ...this.waiting.add(request), status: 'waiting' };
 
     // The transaction itself, without the limits this relayer adds: they follow prices and would tell a retry apart.
     const calldataHash = keccak256(
@@ -319,6 +291,7 @@ export class Relayer {
       calldataHash,
       nullifiers,
       ...(key && { key }),
+      ...(key && 'pool' in request && { departs: true }),
     };
     this.jobs.set(job.id, job);
     try {

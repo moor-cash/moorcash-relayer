@@ -202,6 +202,7 @@ export class FakeChain implements ChainBackend {
   };
   /** Deployed code by lowercase address; anything not listed is a plain account. */
   codes = new Map<string, Hex>();
+  private readonly holdings = new Map<string, bigint>();
   /** The gas fees each simulation and estimate ran with. */
   simulatedWith: GasFees[] = [];
   sent: { call: Call; gas: bigint; maxFeePerGas: bigint }[] = [];
@@ -214,6 +215,12 @@ export class FakeChain implements ChainBackend {
   }
   code(address: Address) {
     return Promise.resolve(this.codes.get(address.toLowerCase()));
+  }
+  holds(owner: Address, token: Address, amount: bigint) {
+    this.holdings.set(`${owner}:${token}`, amount);
+  }
+  held(owner: Address, token: Address) {
+    return Promise.resolve(this.holdings.get(`${owner}:${token}`) ?? 0n);
   }
   simulate(_call: Call, gasFees: GasFees) {
     this.simulatedWith.push(gasFees);

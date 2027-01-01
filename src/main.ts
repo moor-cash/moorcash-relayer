@@ -11,6 +11,7 @@ import { ListKeeper } from './list/keeper';
 import { createLogger } from './log';
 import { openingFees } from './opening';
 import { carryOut } from './orders';
+import { isPaused } from './pause';
 import { connect } from './registry';
 import { Relayer } from './relayer';
 import type { ChainRuntime } from './relayer';
@@ -44,7 +45,10 @@ async function main(): Promise<void> {
     minDeadlineSeconds: config.minDeadlineSeconds,
     confirmations: config.confirmations,
     log,
+    waitingFile: config.pauseFile && join(dirname(config.pauseFile), 'waiting.json'),
+    isPaused: () => isPaused(config.pauseFile),
   });
+  relayer.waiting.start();
   // Only a process started by the agent has a channel to it, and only the agent moves the fee afterwards. Fees quoted
   // before a restart stay good, since the configured one is honoured for a while longer.
   if (process.send) {
@@ -144,6 +148,7 @@ async function main(): Promise<void> {
     log.info('stopping', { signal });
     directory?.stop();
     for (const keeper of lists.values()) keeper.stop();
+    relayer.waiting.stop();
     stats?.close();
     server.close(() => process.exit(0));
     server.closeIdleConnections();

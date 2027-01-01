@@ -11,8 +11,10 @@ import {
   createPublicClient,
   decodeErrorResult,
   defineChain,
+  erc20Abi,
   isAddressEqual,
   parseEventLogs,
+  zeroAddress,
 } from 'viem';
 import type { Address, Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
@@ -70,6 +72,8 @@ export interface ChainBackend {
   blockTimestamp(): Promise<bigint>;
   /** Deployed code at `address`, `undefined` or `0x` for a plain account. */
   code(address: Address): Promise<Hex | undefined>;
+  /** What `owner` has of a token; the zero address is the native coin. */
+  held(owner: Address, token: Address): Promise<bigint>;
   /**
    * eth_call from the hot wallet at the gas price the transaction will pay, so a contract that checks
    * `tx.gasprice` sees what it will see once mined; throws SimulationError when it reverts. `gas` is always named: some
@@ -127,6 +131,13 @@ export function viemBackend(
     },
     code(address) {
       return client.getCode({ address });
+    },
+    held(owner, token) {
+      if (token === zeroAddress) return client.getBalance({ address: owner });
+      return client.readContract({
+        ...{ address: token, abi: erc20Abi },
+        ...{ functionName: 'balanceOf', args: [owner] },
+      });
     },
     async simulate(call, gasFees, gas) {
       try {
