@@ -36,6 +36,10 @@ interface Waiting {
   job?: string;
 }
 
+/** Steps for the same coin of the same account are one step at several fees. */
+const moneyOf = ({ request: { chainId, run, waitsFor } }: Waiting) =>
+  `${chainId}:${run.key}:${waitsFor.token}`;
+
 export interface WaitingOptions {
   /** Where they are kept across a restart; null keeps them in memory only. */
   file: string | null;
@@ -111,13 +115,12 @@ export class WaitingSteps {
     this.forget(now);
     if (this.options.isPaused()) return;
     const due = [...this.all.values()].filter((w) => !w.job && w.lookAt <= now);
-    const byKey = new Map<string, Waiting[]>();
+    const byMoney = new Map<string, Waiting[]>();
     for (const one of due) {
       one.lookAt = now + paceFor(now - one.at);
-      const key = `${one.request.chainId}:${one.request.run.key}`;
-      byKey.set(key, [...(byKey.get(key) ?? []), one]);
+      byMoney.set(moneyOf(one), [...(byMoney.get(moneyOf(one)) ?? []), one]);
     }
-    await Promise.all([...byKey.values()].map((steps) => this.tryOne(steps, now)));
+    await Promise.all([...byMoney.values()].map((steps) => this.tryOne(steps, now)));
   }
 
   private async tryOne(steps: Waiting[], now: number): Promise<void> {
@@ -141,21 +144,14 @@ export class WaitingSteps {
   }
 
   private async withMoney(steps: Waiting[]): Promise<Waiting[]> {
-    const balances = new Map<Address, Promise<bigint | null>>();
-    const ready: Waiting[] = [];
-    for (const step of steps) {
-      const { chainId, waitsFor } = step.request;
-      const held =
-        balances.get(waitsFor.token) ??
-        this.options.held(chainId, step.account, waitsFor.token).catch(() => null);
-      balances.set(waitsFor.token, held);
-      const amount = await held;
-      if (amount !== null && amount >= waitsFor.amount) ready.push(step);
-    }
-    return ready;
+    const { account, request } = steps[0]!;
+    const held = await this.options
+      .held(request.chainId, account, request.waitsFor.token)
+      .catch(() => null);
+    return held === null ? [] : steps.filter((step) => held >= step.request.waitsFor.amount);
   }
 
-  /** Lets go of what is through, of whatever else its key had signed for the same money, and of what ran out of time. */
+  /** Lets go of what is through, of whatever else was signed for the same money, and of what ran out of time. */
   private forget(now: number): void {
     const before = this.all.size;
     for (const one of [...this.all.values()]) {
@@ -167,11 +163,8 @@ export class WaitingSteps {
       } else if (one.job && status === undefined) {
         this.all.delete(one.id);
       } else if (status === 'confirmed') {
-        const { chainId, run } = one.request;
-        for (const other of [...this.all.values()]) {
-          const isSame = other.request.chainId === chainId && other.request.run.key === run.key;
-          if (isSame && other !== one) this.all.delete(other.id);
-        }
+        for (const other of [...this.all.values()])
+          if (other !== one && moneyOf(other) === moneyOf(one)) this.all.delete(other.id);
       }
       const isLate = one.request.run.deadline * 1_000n <= BigInt(now) || now - one.at > KEPT_MS;
       if (!one.job && isLate) this.all.delete(one.id);

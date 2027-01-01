@@ -145,6 +145,24 @@ describe('the signed last step of a swap to another chain', () => {
     expect(sentRuns()).toEqual([body.run.data]);
   });
 
+  it('goes out for each coin that came back, one after the other', async () => {
+    const relayer = open();
+    const { id } = await leave(relayer);
+    const coin = await last(id, signed(ARRIVING));
+    const native = await last(id, signed(ARRIVING, PRICE, 2_000_000_000n, '6b'));
+    await ask(relayer, coin);
+    await ask(relayer, { ...native, waitsFor: { ...native.waitsFor, token: zeroAddress } });
+    arrive(500n);
+    arrive(500n, ARRIVING, zeroAddress);
+    await relayer.waiting.look();
+    expect(sentRuns()).toHaveLength(1);
+    chain.mine();
+    await settle();
+    time += 10_000;
+    await relayer.waiting.look();
+    expect(new Set(sentRuns())).toEqual(new Set([coin.run.data, native.run.data]));
+  });
+
   it('is kept only for a swap this relayer sent, and not without end', async () => {
     const relayer = open();
     const refused = async (body: unknown) =>
