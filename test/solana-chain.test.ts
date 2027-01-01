@@ -289,6 +289,8 @@ describe.skipIf(!hasLocalChain)(
       });
 
       it('give their rent back as soon as they go through', async () => {
+        // What the tests before left to hash is not part of what this one costs.
+        await relayer.finish();
         const payload = await deposit();
         const before = await balance(relayer.address);
         const envelope = await relayer.prepareDeposit(payload);

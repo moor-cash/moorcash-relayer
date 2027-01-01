@@ -10,7 +10,7 @@ import {
   readMessage,
   tokenAccountOf,
 } from '@moor/shielded/solana';
-import type { ReadMessage, SolanaAddress, SolanaRpc } from '@moor/shielded/solana';
+import type { Nonce, ReadMessage, SolanaAddress, SolanaRpc } from '@moor/shielded/solana';
 import { ed25519 } from '@noble/curves/ed25519';
 import { hexToBytes, zeroAddress } from 'viem';
 
@@ -40,12 +40,6 @@ export interface SponsorOptions {
   bridges: ReadonlySet<SolanaAddress>;
   /** Whether a fee in this token may stand for so many lamports. */
   risk: (mint: SolanaAddress, lamports: bigint) => boolean;
-}
-
-/** A nonce account of the relayer's, and the value it has now. */
-export interface Nonce {
-  nonce: SolanaAddress;
-  value: Uint8Array;
 }
 
 interface Sponsored {
@@ -107,11 +101,12 @@ export class Sponsor {
     return this.sendNew(transaction, digestOf(transaction), nonce);
   }
 
-  /** Whose it is. Throws when it is none of a key's, or asks for more than the relayer pays. */
-  check(transaction: Uint8Array, nonce: Nonce): SolanaAddress {
+  /** Whose it is and what it pays. Throws when it is none of a key's, or has the relayer sign for anything else. */
+  check(transaction: Uint8Array, nonce: Nonce): { key: SolanaAddress; pays: bigint } {
     const { message, key } = this.read(transaction, nonce);
-    booksOf(message, this.options.programs);
-    return key;
+    const { paid, lent, givenBack } = booksOf(message, this.options.programs);
+    const [inToken] = paid.values();
+    return { key, pays: inToken?.amount ?? givenBack - lent };
   }
 
   private async sendNew(

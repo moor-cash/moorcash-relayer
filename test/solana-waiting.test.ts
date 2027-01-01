@@ -90,7 +90,7 @@ describe('a signed deposit whose money is still on its way to Solana', () => {
   it('goes out by itself once the money is there, long after its blocks', async () => {
     const relayer = open();
     const lent = await lend(relayer);
-    const { id } = await keep(relayer, lent);
+    const { id } = keep(relayer, lent);
     expect(relayer.job(id)).toMatchObject({ id, status: 'waiting' });
     await look(relayer);
     arrive(49);
@@ -108,15 +108,38 @@ describe('a signed deposit whose money is still on its way to Solana', () => {
   it('goes at the lowest of its fees that pays for it', async () => {
     const relayer = open();
     const lent = await lend(relayer);
-    const low = await keep(relayer, lent, PRICE - 1n);
-    const high = await keep(relayer, lent, PRICE + 7n);
-    await keep(relayer, lent, PRICE + 9n);
+    const low = keep(relayer, lent, PRICE - 1n);
+    const high = keep(relayer, lent, PRICE + 7n);
+    keep(relayer, lent, PRICE + 9n);
     arrive(50);
     await look(relayer);
     expect(sent().map(messageOf)).toEqual([messageOf(signed(relayer, lent, PRICE + 7n))]);
     expect(relayer.job(high.id)).toMatchObject({ status: 'landed' });
     await look(relayer);
     expect(relayer.job(low.id)).toBeUndefined();
+  });
+
+  it('goes for the most that is there at the lowest fee, in whatever order they came', async () => {
+    const relayer = open();
+    const lent = await lend(relayer);
+    const dear = keep(relayer, lent, PRICE + 9n, 50n);
+    const most = keep(relayer, lent, PRICE + 1n, 90n);
+    const least = keep(relayer, lent, PRICE + 2n, 50n);
+    const fits = keep(relayer, lent, PRICE + 3n, 60n);
+    arrive(70);
+    await look(relayer);
+    const states = [dear, most, least, fits].map(({ id }) => relayer.job(id)?.status);
+    expect(states).toEqual([undefined, undefined, 'landed', undefined]);
+  });
+
+  it('waits for one account with each nonce', async () => {
+    const relayer = open();
+    const lent = await lend(relayer);
+    keep(relayer, lent);
+    const waitsFor = { account: KEY, amount: 50n };
+    const transaction = signed(relayer, lent, PRICE + 1n);
+    const ask = () => relayer.waiting.add({ nonce: lent.nonce, transaction, waitsFor });
+    expect(ask).toThrow('one account');
   });
 
   it('gets a nonce only for a swap that left through this operator', async () => {
@@ -157,7 +180,7 @@ describe('a signed deposit whose money is still on its way to Solana', () => {
   it('lends the same nonce again once the transaction is through or nobody used it', async () => {
     const relayer = open();
     const first = await lend(relayer);
-    await keep(relayer, first);
+    keep(relayer, first);
     arrive(50);
     await look(relayer);
     await look(relayer);
@@ -173,7 +196,7 @@ describe('a signed deposit whose money is still on its way to Solana', () => {
 
   it('is given up when it failed on chain, since its nonce has moved on', async () => {
     const relayer = open();
-    const { id } = await keep(relayer, await lend(relayer));
+    const { id } = keep(relayer, await lend(relayer));
     arrive(50);
     node.fails = true;
     await look(relayer);
@@ -187,7 +210,7 @@ describe('a signed deposit whose money is still on its way to Solana', () => {
     const waitingFile = join(mkdtempSync(join(tmpdir(), 'moor-')), 'solana-waiting.json');
     const before = open({ waitingFile });
     const lent = await lend(before);
-    const { id } = await keep(before, lent);
+    const { id } = keep(before, lent);
     const after = open({ waitingFile });
     expect(after.job(id)).toMatchObject({ status: 'waiting' });
     expect((await lend(after)).nonce).not.toBe(lent.nonce);
@@ -199,7 +222,7 @@ describe('a signed deposit whose money is still on its way to Solana', () => {
 
   it('goes again when the network lost it, for it is as good as before', async () => {
     const relayer = open();
-    const { id } = await keep(relayer, await lend(relayer));
+    const { id } = keep(relayer, await lend(relayer));
     arrive(50);
     [node.loses, node.height] = [true, 10_000n];
     await look(relayer);
@@ -213,7 +236,7 @@ describe('a signed deposit whose money is still on its way to Solana', () => {
   it('is known to be through after a restart in the middle of sending it', async () => {
     const waitingFile = join(mkdtempSync(join(tmpdir(), 'moor-')), 'solana-waiting.json');
     const before = open({ waitingFile });
-    const { id } = await keep(before, await lend(before));
+    const { id } = keep(before, await lend(before));
     arrive(50);
     let kept = '';
     const { statuses } = node;
@@ -235,11 +258,11 @@ describe('a signed deposit whose money is still on its way to Solana', () => {
   it('gives way to a newer swap only when all are in use and it waited long', async () => {
     const relayer = open({ departed: () => Promise.resolve(true) });
     const first = await lend(relayer, 'the first');
-    const { id } = await keep(relayer, first);
+    const { id } = keep(relayer, first);
     clock += 60_000;
     for (let i = 1; i < 50; i++) {
       const lent = await lend(relayer, `swap ${i}`);
-      await keep(relayer, lent, PRICE, BigInt(50 + i));
+      keep(relayer, lent, PRICE, BigInt(50 + i));
     }
     expect(await reasonOf(lend(relayer, 'one more'))).toBe('unavailable');
     clock += 30 * 60_000;

@@ -10,7 +10,7 @@ import {
   openNonce,
   readNonce,
 } from '@moor/shielded/solana';
-import type { AccountInfo, SolanaAddress, SolanaRpc } from '@moor/shielded/solana';
+import type { AccountInfo, Nonce, SolanaAddress, SolanaRpc } from '@moor/shielded/solana';
 
 import type { Logger } from '../log';
 import { RelayError } from '../relay-error';
@@ -19,7 +19,6 @@ import type { Fees } from './fees';
 import { nameOf } from './refusal';
 import type { SolanaJob } from './relayer';
 import type { Sender } from './sender';
-import type { Nonce } from './sponsor';
 
 /** What a swap may sign for ahead: money that arrives, or the two coins a bridge gives back. */
 const PER_SWAP = 2;
@@ -60,6 +59,10 @@ export interface WaitingDeposit {
 interface Step {
   id: string;
   transaction: Uint8Array;
+  /** What has to be there. */
+  amount: bigint;
+  /** What is in it for the relayer, in the coin it is paid in. */
+  pays: bigint;
   /** What became of it once it was sent. */
   job?: SolanaJob;
 }
@@ -71,7 +74,8 @@ interface Use {
   at: number;
   /** Whose transactions they are. The first one decides. */
   key?: SolanaAddress;
-  waitsFor?: WaitingDeposit['waitsFor'];
+  /** Where the money comes to. */
+  account?: SolanaAddress;
   steps: Step[];
   lookAt: number;
   refusals: number;
@@ -87,14 +91,17 @@ export interface WaitingOptions {
   file: string | null;
   requireFunds: (lamports: bigint) => Promise<unknown>;
   hasDeparted: (departure: Departure) => Promise<boolean>;
-  /** Whose transaction it is. Throws when it could not be sent as it is. */
-  check: (transaction: Uint8Array, nonce: Nonce) => SolanaAddress;
+  /** Whose transaction it is, and what it pays. Throws when it could not be sent as it is. */
+  check: (transaction: Uint8Array, nonce: Nonce) => { key: SolanaAddress; pays: bigint };
   send: (transaction: Uint8Array, nonce: Nonce) => Promise<SolanaJob>;
   isPaused: () => boolean;
 }
 
 const NAMES = Array.from({ length: MAX_NONCES }, (_, i) => `moor:${i}`);
 const swapOf = ({ from, job }: Departure) => `${from ?? ''}:${job}`;
+/** The lowest fee first, and of one fee the step that puts in the most. */
+const byFeeThenAmount = (a: Step, b: Step) =>
+  Number(a.pays - b.pays) || Number(b.amount - a.amount);
 const sameValue = (a: Uint8Array, b: Uint8Array) => Buffer.from(a).equals(b);
 
 /**
@@ -171,25 +178,28 @@ export class WaitingDeposits {
   }
 
   /** Keeps a transaction signed with a nonce that was lent, until its money is there. */
-  add({ nonce, transaction, waitsFor }: WaitingDeposit): { id: string } {
+  add({ nonce, transaction, waitsFor: { account, amount } }: WaitingDeposit): { id: string } {
     const use = [...this.uses.values()].find((u) => u.nonce.nonce === nonce);
     const gone = () =>
       new RelayError('unsupported_transaction', 'this nonce is not lent to you', {
         reason: 'no_nonce',
       });
     if (!use) throw gone();
-    const key = this.options.check(transaction, use.nonce);
+    const { key, pays } = this.options.check(transaction, use.nonce);
     if (use.key && use.key !== key) throw gone();
     const same = use.steps.find((step) => sameValue(step.transaction, transaction));
     if (same) return { id: same.id };
+    if (use.account && use.account !== account)
+      throw new RelayError('bad_request', 'all steps of a nonce wait for one account');
     if (use.steps.length >= PER_NONCE) {
       throw new RelayError('unsupported_transaction', 'this step is here at enough fees', {
         reason: 'too_many',
       });
     }
     const id = randomBytes(16).toString('hex');
-    use.steps.push({ id, transaction });
-    Object.assign(use, { key, waitsFor, lookAt: 0 });
+    use.steps.push({ id, transaction, amount, pays });
+    use.steps.sort(byFeeThenAmount);
+    Object.assign(use, { key, account, lookAt: 0 });
     this.write();
     return { id };
   }
@@ -199,12 +209,12 @@ export class WaitingDeposits {
     const now = this.options.now();
     this.forget();
     if (this.options.isPaused()) return;
-    const due = [...this.uses.values()].filter((use) => use.waitsFor && use.lookAt <= now);
+    const due = [...this.uses.values()].filter((use) => use.account && use.lookAt <= now);
     if (due.length === 0) return;
     for (const use of due) use.lookAt = now + paceFor(now - use.at);
     // One question for all of them: the accounts with the money, then the nonces.
     const accounts = await this.accounts([
-      ...due.map((use) => use.waitsFor!.account),
+      ...due.map((use) => use.account!),
       ...due.map((use) => use.nonce.nonce),
     ]).catch(() => null);
     if (!accounts) return;
@@ -213,16 +223,16 @@ export class WaitingDeposits {
         const value = this.valueOf(accounts[due.length + i]);
         const isOver = value && !sameValue(value, use.nonce.value);
         if (isOver) return this.settle(use);
-        return heldIn(accounts[i]) >= use.waitsFor!.amount ? this.tryOne(use, now) : undefined;
+        return this.tryOne(use, heldIn(accounts[i]), now);
       }),
     );
   }
 
-  private async tryOne(use: Use, now: number): Promise<void> {
+  private async tryOne(use: Use, held: bigint, now: number): Promise<void> {
     // One that is on its way goes on. One that ran out of time can be sent again, for it is as good as before.
     if (use.steps.some(({ job }) => job?.status === 'sending')) return;
     let refused = false;
-    for (const step of use.steps) {
+    for (const step of use.steps.filter(({ amount }) => held >= amount)) {
       try {
         step.job = await this.options.send(step.transaction, use.nonce);
         this.write();
@@ -279,7 +289,7 @@ export class WaitingDeposits {
     for (const use of [...this.uses.values()]) {
       const [over] = use.steps.filter(({ job }) => job && isOver(job));
       if (over) this.end(use, over);
-      else if (now - use.at > (use.waitsFor ? KEPT_MS : LENT_MS)) this.release(use);
+      else if (now - use.at > (use.account ? KEPT_MS : LENT_MS)) this.release(use);
     }
     for (const [id, { endedAt }] of this.ended) if (now - endedAt > ENDED_MS) this.ended.delete(id);
   }
@@ -350,13 +360,13 @@ export class WaitingDeposits {
         log.error('waiting deposits cannot be read', { file });
       return;
     }
-    for (const { name, value, swap, at, key, account, amount, steps } of kept) {
+    for (const { name, value, swap, at, key, account, steps } of kept) {
       this.uses.set(name, {
-        ...{ name, swap, at, key, lookAt: 0, refusals: 0 },
+        ...{ name, swap, at, key, account, lookAt: 0, refusals: 0 },
         nonce: { nonce: this.addressOf(name), value: fromBase64(value) },
-        waitsFor: { account, amount: BigInt(amount) },
-        steps: steps.map(({ id, transaction, job }) => ({
+        steps: steps.map(({ id, transaction, amount, pays, job }) => ({
           ...{ id, transaction: fromBase64(transaction) },
+          ...{ amount: BigInt(amount), pays: BigInt(pays) },
           // Nobody follows it any more. Whether it is through is read from the nonce.
           ...(job && { job: { ...job, status: 'unknown' as const } }),
         })),
@@ -368,13 +378,15 @@ export class WaitingDeposits {
     const { file, log } = this.options;
     if (!file) return;
     const kept = [...this.uses.values()].flatMap((use): Kept[] =>
-      use.key && use.waitsFor
+      use.key && use.account
         ? [
             {
               ...{ name: use.name, value: toBase64(use.nonce.value), swap: use.swap, at: use.at },
-              ...{ key: use.key, account: use.waitsFor.account },
-              amount: use.waitsFor.amount.toString(),
-              steps: use.steps.map((s) => ({ ...s, transaction: toBase64(s.transaction) })),
+              ...{ key: use.key, account: use.account },
+              steps: use.steps.map(({ transaction, amount, pays, ...step }) => ({
+                ...{ ...step, transaction: toBase64(transaction) },
+                ...{ amount: amount.toString(), pays: pays.toString() },
+              })),
             },
           ]
         : [],
@@ -395,8 +407,7 @@ interface Kept {
   at: number;
   key: SolanaAddress;
   account: SolanaAddress;
-  amount: string;
-  steps: { id: string; transaction: string; job?: SolanaJob }[];
+  steps: { id: string; transaction: string; amount: string; pays: string; job?: SolanaJob }[];
 }
 
 const toBase64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');

@@ -199,7 +199,8 @@ with the relayer as its authority. It goes to `POST /v1/solana/sponsor` with wha
 
 `account` is the key itself for SOL, or its account of a token. The answer is an `id` with the `status` `waiting`. Once
 `amount` is there, the transaction is sent under the rules above. Up to four with the same nonce may be handed in, signed
-by the same key for a rising fee: the first that pays for the moment goes, and the others can never land after it.
+by the same key for the same account at several fees and amounts. Of those whose `amount` is there, the one with the lowest
+fee that pays for the moment goes, and the others can never land after it.
 
 The relayer keeps them for eight days. It has fifty of these accounts at most, each made when it is first needed and worth
 about 0.0015 SOL. With all of them in use, a swap that has waited longer than half an hour makes room for a new one. Where
