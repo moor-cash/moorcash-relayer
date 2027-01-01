@@ -10,8 +10,10 @@ import {
   accountKeys,
   createTokenAccount,
   decodePayload,
+  depositInstructions,
   keyBytes,
   solanaSource,
+  sponsoredTransaction,
   swapAccounts,
   toBase58,
   tokenAccountOf,
@@ -25,12 +27,13 @@ import { bytesToHex, concatBytes, zeroAddress } from 'viem';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createLogger } from '../src/log';
+import type { RelayError } from '../src/relayer';
 import type { History } from '../src/solana/history';
 import { SolanaRelayer } from '../src/solana/relayer';
 import type { SolanaFees } from '../src/solana/fees';
 import type { SolanaRelayRequest, SolanaRelayerOptions } from '../src/solana/relayer';
 import { LocalChain, SOL, hasLocalChain } from './solana-chain';
-import { keyOf, signatureOf, startRelayer } from './solana-node';
+import { keyOf, littleU64, signatureOf, startRelayer } from './solana-node';
 import type { Key } from './solana-node';
 
 /** The Solana relayer against the pool's own program on a chain on this computer: what it can be made to pay. */
@@ -131,6 +134,122 @@ describe.skipIf(!hasLocalChain)(
 
     const deposit = (terms: object = {}) =>
       chain.payload({ kind: KIND.deposit, amount: SOL, ...terms });
+
+    describe('a one-time key that holds a token and no SOL', () => {
+      const AMOUNT = 5_000_000n;
+      const PAID = 200_000n;
+      const coin = () => ({ mint: chain.usdc, decimals: 6 });
+      let made = 0;
+      /** What a deposit takes: it is measured on one that somebody makes with their own SOL. */
+      let takes: { tokens: bigint; lamports: bigint };
+
+      beforeAll(async () => {
+        const before = [await chain.tokens(depositor.address), await balance(depositor.address)];
+        await chain.deposit(AMOUNT, chain.usdc);
+        takes = {
+          tokens: before[0]! - (await chain.tokens(depositor.address)),
+          lamports: before[1]! - (await balance(depositor.address)) - 5_000n,
+        };
+        expect(takes.tokens).toBeGreaterThanOrEqual(AMOUNT);
+      });
+
+      async function arrived(paid = PAID): Promise<Key> {
+        const key = keyOf(`one-time key ${made++}`);
+        const move = {
+          program: TOKEN_PROGRAM,
+          accounts: [
+            { address: tokenAccountOf(depositor.address, chain.usdc), writable: true },
+            { address: tokenAccountOf(key.address, chain.usdc), writable: true },
+            { address: depositor.address, signer: true },
+          ],
+          data: concatBytes([Uint8Array.of(3), littleU64(takes.tokens + paid)]),
+        };
+        await chain.send(
+          [createTokenAccount(depositor.address, key.address, chain.usdc), move],
+          depositor,
+        );
+        return key;
+      }
+
+      async function arrival(key: Key, payer: SolanaAddress, paid = PAID, lent = takes.lamports) {
+        const payload = await deposit({ mint: chain.usdc, amount: AMOUNT });
+        const accounts = transactAccounts(chain.pool, key.address, decodePayload(payload));
+        return sponsoredTransaction({
+          ...{ secret: key.secret, payer },
+          instructions: depositInstructions({
+            ...{ key: key.address, payer, fee: paid, token: coin() },
+            ...{ held: takes.tokens + paid, lent, spent: takes.lamports },
+            deposit: transact(chain.pool, accounts, payload),
+          }),
+          blockhash: (await chain.rpc.blockhash()).blockhash,
+          limits: { units: 1_400_000, loadedBytes: 8 << 20 },
+        });
+      }
+
+      const sponsored = async (by: SolanaRelayer, transaction: Uint8Array) => {
+        const { id } = await by.sponsor(transaction);
+        return vi.waitFor(
+          () => {
+            const job = by.job(id)!;
+            expect(job.status).not.toBe('sending');
+            return job;
+          },
+          { timeout: 10_000 },
+        );
+      };
+
+      it('puts all of it into the pool, and the relayer earns on it', async () => {
+        const key = await arrived();
+        const [sol, usdc] = [await balance(relayer.address), await chain.tokens(relayer.address)];
+        const { queued } = await chain.tree();
+        const job = await sponsored(relayer, await arrival(key, relayer.address, PAID, SOL / 100n));
+        expect(job.status).toBe('landed');
+        expect((await chain.tree()).queued).toBeGreaterThan(queued);
+        expect(await isThere(key.address)).toBe(false);
+        expect(await isThere(tokenAccountOf(key.address, chain.usdc))).toBe(false);
+        expect((await chain.tokens(relayer.address)) - usdc).toBe(PAID);
+        const spent = sol - (await balance(relayer.address));
+        expect((PAID * USDC_PRICE.lamports) / USDC_PRICE.units).toBeGreaterThan(spent);
+      });
+
+      it('is told what it has to pay before anything is sent', async () => {
+        const before = await balance(relayer.address);
+        const low = await arrival(await arrived(1n), relayer.address, 1n);
+        const { details } = await relayer.sponsor(low).then(
+          () => expect.unreachable(),
+          (error: RelayError) => error,
+        );
+        const fee = details.requiredFee!;
+        expect(fee).toBeGreaterThan(1n);
+        expect(await balance(relayer.address)).toBe(before);
+        const short = await arrival(await arrived(fee - 1n), relayer.address, fee - 1n);
+        await expect(relayer.sponsor(short)).rejects.toMatchObject({ code: 'fee_too_low' });
+        const exact = await arrival(await arrived(fee), relayer.address, fee);
+        expect((await sponsored(relayer, exact)).status).toBe('landed');
+      });
+
+      it('costs the network’s fee alone when it takes the money away at the last moment', async () => {
+        const thief = await chain.newKey('thief’s relayer', SOL);
+        const key = await arrived();
+        const away = {
+          program: TOKEN_PROGRAM,
+          accounts: [
+            { address: tokenAccountOf(key.address, chain.usdc), writable: true },
+            { address: tokenAccountOf(depositor.address, chain.usdc), writable: true },
+            { address: key.address, signer: true },
+          ],
+          data: concatBytes([Uint8Array.of(3), littleU64(takes.tokens + PAID)]),
+        };
+        await chain.send([createTokenAccount(thief.address, thief.address, chain.usdc)], thief);
+        const { rpc, failed } = racing(() => chain.send([away], depositor, key));
+        const victim = relayerOf(thief, { rpc });
+        const before = await balance(thief.address);
+        const job = await sponsored(victim, await arrival(key, thief.address));
+        expect(job).toMatchObject({ status: 'failed', error: { code: 'simulation_failed' } });
+        expect(failed.size).toBe(1);
+        expect(await balance(thief.address)).toBe(before);
+      });
+    });
 
     describe('deposits it is asked to write down', () => {
       it('cost nothing when the pool would refuse them', async () => {

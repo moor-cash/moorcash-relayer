@@ -1,7 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 
+import { BRIDGE_SOURCES } from '@moor/shielded/bridges';
 import {
+  VENUE_PROGRAMS,
   KIND,
   PoolAccounts,
   SolanaNodeError,
@@ -42,6 +44,7 @@ import { outcomeOf } from './outcome';
 import type { ProofCheck } from './proof';
 import { lacksMoney, nameOf, refusalOf, transactionError } from './refusal';
 import { Sender } from './sender';
+import { Sponsor } from './sponsor';
 import type { Blockhash } from './sender';
 import { Tree } from './tree';
 
@@ -142,6 +145,7 @@ const ANSWER_MS = 1_500;
 /** Payments without a known end that one round asks about. */
 const SETTLED_AT_ONCE = 20;
 const MAX_JOBS = 10_000;
+const LAMPORTS_PER_SOL = 1_000_000_000n;
 const LEAST_DEADLINE_SECONDS = 15;
 /** What the pool answers to these, for a swap that has to be right before it is written down. */
 const UNKNOWN_ROOT = '55';
@@ -175,6 +179,7 @@ export class SolanaRelayer {
   private readonly failures: Failures;
   private readonly sender: Sender;
   private readonly envelopes: Envelopes;
+  private readonly sponsored: Sponsor;
   private readonly now: () => number;
   private readonly prices: Fees;
   private readonly tree: Tree;
@@ -194,6 +199,13 @@ export class SolanaRelayer {
     this.prices = new Fees({ ...options, sending: this.sender.cost, now: this.now });
     const shared = { rpc, pool, log, sender: this.sender, now: this.now };
     this.envelopes = new Envelopes(shared);
+    this.sponsored = new Sponsor({
+      ...shared,
+      prices: this.prices,
+      requireFunds: (lamports) => this.requireFunds(lamports),
+      risk: options.risk ?? (() => true),
+      programs: new Set([...BRIDGE_SOURCES, ...VENUE_PROGRAMS, options.pool.ref.program]),
+    });
     this.tree = new Tree({ ...shared, retryMs: options.retryMs ?? 1_000 });
     this.between = new Middles({
       ...shared,
@@ -207,13 +219,28 @@ export class SolanaRelayer {
     return this.prices.in(mint);
   }
 
+  /** What it asks in `mint` for every SOL of cost, or undefined when it takes no fee in it. */
+  perSol(mint: SolanaAddress): Promise<bigint | undefined> {
+    return this.prices.priceOf(mint, LAMPORTS_PER_SOL);
+  }
+
+  /** What it pays for a place in the block. */
+  get priorityFee(): bigint {
+    return this.options.priorityFee;
+  }
+
+  /** Pays for a transaction that a one-time key has signed and that pays the relayer back. */
+  sponsor(transaction: Uint8Array): Promise<SolanaJob> {
+    return this.sponsored.send(transaction);
+  }
+
   /** By token, the accounts a swap can go through it with. */
   get middles(): ReadonlyMap<SolanaAddress, readonly SolanaAddress[]> {
     return this.between.usable;
   }
 
   job(id: string): SolanaJob | undefined {
-    return this.jobs.get(id)?.job;
+    return this.jobs.get(id)?.job ?? this.sponsored.job(id);
   }
 
   /**

@@ -1,7 +1,13 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 
-import { SolanaNodeError, SolanaRpcError, solanaAddress, toBase58 } from '@moor/shielded/solana';
+import {
+  LARGE_TRANSACTION_BYTES,
+  SolanaNodeError,
+  SolanaRpcError,
+  solanaAddress,
+  toBase58,
+} from '@moor/shielded/solana';
 import type { SolanaAddress } from '@moor/shielded/solana';
 import { hexToBytes, zeroAddress } from 'viem';
 
@@ -86,6 +92,9 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
     if (paused()) throw new RelayError('paused', 'this relayer is paused; try another');
     if (path === `${PREFIX}/relay`)
       return shown(await relayer.relay(relayRequest(await json(req)), client));
+    if (path === `${PREFIX}/sponsor`) {
+      return shown(await relayer.sponsor(transactionOf(await json(req))));
+    }
     if (path === `${PREFIX}/deposit`) {
       const body = await json(req);
       const { address, writer } = await relayer.prepareDeposit(
@@ -106,9 +115,11 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
 
   async function terms() {
     const fees: Record<string, SolanaFees> = {};
+    const perSol: Record<string, bigint> = {};
     for (const mint of [zeroAddress, ...options.tokens()]) {
-      const asked = await relayer.fees(mint);
+      const [asked, rate] = await Promise.all([relayer.fees(mint), relayer.perSol(mint)]);
       if (asked) fees[toBase58(mint)] = asked;
+      if (rate) perSol[toBase58(mint)] = rate;
     }
     return {
       version: 1,
@@ -116,6 +127,7 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
       pool: toBase58(options.pool),
       relayer: toBase58(relayer.address),
       fees,
+      sponsor: { perSol, priorityFee: relayer.priorityFee },
       middles: Object.fromEntries(
         [...relayer.middles].map(([mint, addresses]) => [toBase58(mint), addresses.map(toBase58)]),
       ),
@@ -245,6 +257,15 @@ function payloadOf({ payload }: Record<string, unknown>): Uint8Array {
     return hexToBytes(payload as `0x${string}`);
   }
   throw new RelayError('bad_request', 'payload is lower-case hex');
+}
+
+/** A transaction as Solana's nodes take it. */
+function transactionOf({ transaction }: Record<string, unknown>): Uint8Array {
+  if (typeof transaction === 'string' && /^[A-Za-z0-9+/]+={0,2}$/.test(transaction)) {
+    const bytes = Buffer.from(transaction, 'base64');
+    if (bytes.length <= LARGE_TRANSACTION_BYTES) return new Uint8Array(bytes);
+  }
+  throw new RelayError('bad_request', 'transaction is base64');
 }
 
 function relayRequest(body: Record<string, unknown>): SolanaRelayRequest {

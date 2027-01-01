@@ -158,6 +158,8 @@ export class FakeNode implements Partial<SolanaRpc> {
   trial: (transaction: Uint8Array) => unknown = () => null;
   /** What becomes of a payment once it is sent. */
   outcome: 'lands' | 'fails' | 'never' = 'lands';
+  /** Which transactions that goes for. */
+  concerns: (transaction: Uint8Array) => boolean = isPayment;
   /** Answers nothing about accounts. */
   silent = false;
   /** What it says to every transaction and every trial instead of taking it. */
@@ -218,8 +220,8 @@ export class FakeNode implements Partial<SolanaRpc> {
     Promise.resolve(
       signatures.map((signature) => {
         const sent = this.sent.find((t) => signatureOf(t) === signature);
-        if (!sent || (this.outcome === 'never' && isPayment(sent))) return null;
-        const err = this.outcome === 'fails' && isPayment(sent) ? customError(98) : null;
+        if (!sent || (this.outcome === 'never' && this.concerns(sent))) return null;
+        const err = this.outcome === 'fails' && this.concerns(sent) ? customError(98) : null;
         return { slot: 7, err, confirmationStatus: 'confirmed' as const };
       }),
     );

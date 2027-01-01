@@ -6,9 +6,16 @@ import type { AddressInfo, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { SolanaNodeError, SolanaRpcError, toBase58 } from '@moor/shielded/solana';
+import {
+  SolanaNodeError,
+  SolanaRpcError,
+  sponsoredTransaction,
+  toBase58,
+  transferSol,
+} from '@moor/shielded/solana';
 import type { SolanaRpc } from '@moor/shielded/solana';
-import { bytesToHex, hexToBytes } from 'viem';
+import { ed25519 } from '@noble/curves/ed25519';
+import { bytesToHex, hexToBytes, zeroAddress } from 'viem';
 import type { Hex } from 'viem';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -119,6 +126,53 @@ describe('what an app reads first', () => {
     expect(await (await read()).json()).toMatchObject({
       middles: { [toBase58(USDC)]: [toBase58(account)] },
     });
+  });
+});
+
+describe('a transaction of a one-time key', () => {
+  const KEY_SECRET = new Uint8Array(32).fill(7);
+  const transaction = (fee: bigint) =>
+    sponsoredTransaction({
+      ...{ secret: KEY_SECRET, payer: relayer.address, blockhash: new Uint8Array(32).fill(3) },
+      instructions: [
+        transferSol(bytesToHex(ed25519.getPublicKey(KEY_SECRET)), relayer.address, fee),
+      ],
+      limits: { units: 10_000 },
+    });
+  const base64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
+
+  it('is paid for, at the price the relayer names', async () => {
+    await listen();
+    const { sponsor } = (await (await read()).json()) as {
+      sponsor: { perSol: Record<string, string>; priorityFee: string };
+    };
+    expect(sponsor).toEqual({
+      priorityFee: '0',
+      perSol: { [toBase58(zeroAddress)]: '1000000000', [toBase58(USDC)]: '111111112' },
+    });
+    const answer = await post('sponsor', { transaction: base64(transaction(10_000n)) });
+    expect(answer.status).toBe(200);
+    const job = (await answer.json()) as { id: string };
+    await settled(job.id);
+    expect(await (await read(`/v1/solana/jobs/${job.id}`)).json()).toMatchObject({
+      status: 'landed',
+    });
+    const low = await post('sponsor', { transaction: base64(transaction(9_999n)) });
+    expect(await low.json()).toMatchObject({
+      error: { code: 'fee_too_low', requiredFee: '10000' },
+    });
+  });
+
+  it('may be anything a stranger sends', async () => {
+    await listen();
+    const whole = base64(transaction(10_000n));
+    const junk = [undefined, null, 7, '', '%%', 'A'.repeat(6_000), whole.slice(0, 200), [whole]];
+    for (const one of junk) {
+      const answer = await post('sponsor', { transaction: one });
+      expect(answer.status).toBe(400);
+      expect(await codeOf(answer)).toBe('bad_request');
+    }
+    expect(node.sent).toEqual([]);
   });
 });
 
@@ -346,7 +400,7 @@ describe('the operator', () => {
     await listen({ pauseFile });
     const { id } = (await (await post('relay', withdrawal())).json()) as { id: string };
     writeFileSync(pauseFile, '');
-    for (const path of ['relay', 'deposit']) {
+    for (const path of ['relay', 'deposit', 'sponsor']) {
       const answer = await post(path, withdrawal());
       expect(answer.status).toBe(503);
       expect(await codeOf(answer)).toBe('paused');

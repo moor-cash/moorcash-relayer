@@ -74,11 +74,7 @@ export class Fees {
     const worth = await this.worth(mint);
     if (!worth) return undefined;
     const { tokenAccount } = await this.currentRents();
-    const inToken = (lamports: bigint) => {
-      const asked = lamports * (10_000n + this.options.marginBps) * worth.units;
-      const per = 10_000n * worth.lamports;
-      return (asked + per - 1n) / per;
-    };
+    const inToken = (lamports: bigint) => this.withMargin(lamports, worth);
     const fees = {
       transaction: inToken(await this.cost()),
       tokenAccount: inToken(tokenAccount),
@@ -86,6 +82,22 @@ export class Fees {
     };
     this.remember(mint, fees);
     return fees;
+  }
+
+  /** What it asks in `mint` for costs of so many lamports, or undefined when it takes no fee in it. */
+  async priceOf(mint: SolanaAddress, lamports: bigint): Promise<bigint | undefined> {
+    const worth = await this.worth(mint);
+    return worth && (lamports > 0n ? this.withMargin(lamports, worth) : 0n);
+  }
+
+  async tokenAccountRent(): Promise<bigint> {
+    return (await this.currentRents()).tokenAccount;
+  }
+
+  private withMargin(lamports: bigint, worth: TokenPrice): bigint {
+    const asked = lamports * (10_000n + this.options.marginBps) * worth.units;
+    const per = 10_000n * worth.lamports;
+    return (asked + per - 1n) / per;
   }
 
   /** The least of what it asked in the last minutes. `in` has to be asked first. */

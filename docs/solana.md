@@ -31,6 +31,10 @@ What this relayer serves and asks.
     },
     "EPjF...": { "transaction": "150585", "tokenAccount": "107561", "vault": "210353" }
   },
+  "sponsor": {
+    "perSol": { "1111...": "1200000000", "EPjF...": "72270000" },
+    "priorityFee": "14000"
+  },
   "middles": { "So11...": ["9xQe..."], "EPjF...": ["4Nd1..."] }
 }
 ```
@@ -38,6 +42,9 @@ What this relayer serves and asks.
 `tokenAccount` comes on top of `transaction` when a withdrawal pays a token to a wallet that has no account for it. A
 wallet that has one never pays it. `vault` comes on top when a swap is the first to bring a token into the pool: the
 relayer opens the pool's account for it in the same transaction.
+
+`sponsor` is for [transactions of one-time keys](#post-v1solanasponsor): what it asks for each SOL they cost it, by token and
+with its margin in it, and what it pays itself for a place in a block.
 
 `middles` are token accounts of the pool's swap authority, by token. A swap through two pools needs one of them for what
 passes from the first to the second. They are empty between swaps, and a wallet checks that each belongs to that
@@ -113,6 +120,52 @@ sent anew.
 
 Until its deadline, this relayer can still send a payment it was given. A wallet that wants to be sure that it is over
 waits for the deadline, or spends one of its notes in another payment.
+
+## POST /v1/solana/sponsor
+
+Pays the network for a transaction of a one-time key, which is how a swap between chains leaves Solana and arrives there. Such
+a key holds a token and no SOL. It signs a transaction that names this relayer as the one who pays, and that pays the relayer
+back.
+
+```json
+{ "transaction": "AgAAAA..." }
+```
+
+`transaction` is base64, in the small format or the large one, with the key's signature in the second place and zeros in the
+first. The answer is a job, followed like one of a payment. An error means that nothing was sent and that the relayer's
+signature has left it for no one but its own node.
+
+The relayer adds up what the transaction costs it from the instructions, not from a trial of it:
+
+| Counted               | As                                                                               |
+| --------------------- | -------------------------------------------------------------------------------- |
+| Signatures            | 5,000 lamports for each of the two                                               |
+| Priority fee          | In full, and no more than about four times its own                               |
+| SOL it sends          | In full, less what the same transaction sends back to it                         |
+| Token accounts        | The rent of each one it is named to pay for, whether or not there is one already |
+| Accounts closed to it | Taken off, at today's rent                                                       |
+
+The fee has to be worth that times the margin: a `transferChecked` into the relayer's own account for one token it has a
+price for, or more SOL sent back than it lent. `fee_too_low` comes with the `requiredFee`.
+
+It signs only when its address appears where one of Solana's own programs does a known thing with it: paying for a token
+account of the classic token program, owning one, sending or getting SOL, or getting the rent of a closed account. Other
+refusals, all `unsupported_transaction`:
+
+| `reason`          | Meaning                                                                                                         |
+| ----------------- | --------------------------------------------------------------------------------------------------------------- |
+| `touches_relayer` | Its address is somewhere else, or the transaction uses a nonce, with which it could be held back and sent later |
+| `program`         | It calls a program other than Solana's own, the pool's, those of the bridges and Raydium's                      |
+| `cost`            | It costs more than 0.03 SOL. A bridge's dearest order takes half of that                                        |
+| `priority_fee`    | It outbids everybody                                                                                            |
+| `fee_token`       | This relayer takes no fee in that token                                                                         |
+
+Transactions that take addresses from a lookup table are refused with `bad_request`. `simulation_failed` has the number of the
+instruction and the error of its program as its `reason`, such as `3:1`, or `blockhash` for one that is too old.
+
+One transaction of a key is on its way at a time (`conflict`). A key whose transactions failed on chain three times waits
+before the next one (`rate_limited`, `failed_before`). Each of those costs the relayer its signatures and the priority fee: a
+key can move its money away between the trial and the block. The rate limit for each client is what bounds that.
 
 ## GET /v1/solana/jobs/:id
 

@@ -4,6 +4,7 @@ import {
   TransactionExpiredError,
   firstSignature,
   largeMessage,
+  messageOf,
   sendAndConfirm,
   signatureText,
   signedTransaction,
@@ -17,6 +18,7 @@ export const SIGNATURE_LAMPORTS = 5_000n;
 const MAX_UNITS = 1_400_000;
 const LOADED_BYTES = 8 << 20;
 const SIGNATURE_BYTES = 64;
+const LARGE_FORMAT = 0x81;
 const SEND_TRIES = 3;
 
 export type Blockhash = Awaited<ReturnType<SolanaRpc['blockhash']>>;
@@ -49,18 +51,25 @@ export class Sender {
    * What the network would say to these instructions: the transaction's error, or null when they work. Nothing is
    * signed or sent, so `payer` can be somebody else, and the answer costs nothing.
    */
-  async trial(instructions: readonly Instruction[], payer = this.address): Promise<unknown> {
+  trial(instructions: readonly Instruction[], payer = this.address): Promise<unknown> {
     const message = this.message(instructions, new Uint8Array(32), payer);
     // A large message counts its signers in its second byte.
     const unsigned = Array.from({ length: message[1]! }, () => new Uint8Array(SIGNATURE_BYTES));
+    return this.simulate(signedTransaction(message, unsigned), {
+      sigVerify: false,
+      replaceRecentBlockhash: true,
+    });
+  }
+
+  /** The same for a transaction that is signed already, which is tried with its own blockhash. */
+  trialOf(transaction: Uint8Array): Promise<unknown> {
+    return this.simulate(transaction, { sigVerify: true });
+  }
+
+  private async simulate(transaction: Uint8Array, how: Record<string, boolean>): Promise<unknown> {
     const { value } = await this.rpc.call<{ value: { err: unknown } }>('simulateTransaction', [
-      base64(signedTransaction(message, unsigned)),
-      {
-        encoding: 'base64',
-        commitment: 'confirmed',
-        sigVerify: false,
-        replaceRecentBlockhash: true,
-      },
+      base64(transaction),
+      { encoding: 'base64', commitment: 'confirmed', ...how },
     ]);
     return value.err;
   }
@@ -87,7 +96,13 @@ export class Sender {
     instructions: readonly Instruction[],
     { blockhash, lastValidBlockHeight }: Blockhash,
   ): { signature: string; landing: ReturnType<typeof sendAndConfirm> } {
-    const transaction = this.sign(instructions, blockhash);
+    return this.launchSigned(this.sign(instructions, blockhash), lastValidBlockHeight);
+  }
+
+  launchSigned(
+    transaction: Uint8Array,
+    lastValidBlockHeight: bigint,
+  ): { signature: string; landing: ReturnType<typeof sendAndConfirm> } {
     const send = (bytes: Uint8Array) =>
       this.rpc
         .call<string>('sendTransaction', [
@@ -121,9 +136,26 @@ export class Sender {
     });
   }
 
+  /** Somebody else's transaction with the relayer's signature in front of theirs. Whoever calls this has read all of it. */
+  cosign(transaction: Uint8Array): Uint8Array {
+    const message = messageOf(transaction);
+    return signedTransaction(message, [
+      ed25519.sign(message, this.secret),
+      keySignatureOf(transaction),
+    ]);
+  }
+
   private sign(instructions: readonly Instruction[], blockhash: Uint8Array): Uint8Array {
     this.signed += 1;
     const message = this.message(instructions, blockhash, this.address);
     return signedTransaction(message, [ed25519.sign(message, this.secret)]);
   }
+}
+
+/** The second of a transaction's two signatures. */
+export function keySignatureOf(transaction: Uint8Array): Uint8Array {
+  const { length } = messageOf(transaction);
+  // The large format has its signatures after the message, and the small one before it.
+  const both = transaction[0] === LARGE_FORMAT ? transaction.slice(length) : transaction.slice(1);
+  return both.slice(SIGNATURE_BYTES, 2 * SIGNATURE_BYTES);
 }
