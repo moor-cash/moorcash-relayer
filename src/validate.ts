@@ -1,4 +1,12 @@
-import { encodeAbiParameters, getAddress, isAddress, keccak256 } from 'viem';
+import { moorAccountsAbi } from '@moor/contracts';
+import {
+  decodeFunctionData,
+  encodeAbiParameters,
+  encodeFunctionData,
+  getAddress,
+  isAddress,
+  keccak256,
+} from 'viem';
 import type { Address, Hex } from 'viem';
 
 /** Limits of docs/api.md. A real request is about 6 KB, a swap a little more. */
@@ -7,6 +15,8 @@ export const PROOF_BYTES = 512;
 export const MAX_CIPHERTEXT_BYTES = 1024;
 /** A swap route: a plain v3 path is tens of bytes, a route of encoded calls a few kilobytes. The chain checks it. */
 export const MAX_PATH_BYTES = 8 * 1024;
+/** A signed order of a one-time account: the calls of a bridge are a few kilobytes at most. */
+export const MAX_RUN_BYTES = 12 * 1024;
 /** Outputs of a proof: four main outputs and the fee output (ADR-0030 P3). */
 export const OUTPUTS = 5;
 const ZERO_WORD = `0x${'00'.repeat(32)}` as const;
@@ -100,6 +110,25 @@ export interface RelayRequest {
   terms?: FeeTerms;
   /** Comes with a withdrawal that `contract` turns into an order for a token on Solana. */
   solanaOrder?: { contract: Address; terms: SolanaOrderTerms };
+  /** Comes with a withdrawal into a one-time account: the order that sends the money on, in the same transaction. */
+  run?: AccountRun;
+}
+
+/** A call of MoorAccounts.run (ADR-0072), with what this relayer looks at of the order in it. */
+export interface AccountRun {
+  contract: Address;
+  data: Hex;
+  key: Address;
+  /** Native coin the account pays `feeTo` once everything else has worked. */
+  fee: bigint;
+  feeTo: Address;
+  deadline: bigint;
+}
+
+/** An order of a one-time account on its own: its money is there already. */
+export interface RunRequest {
+  chainId: number;
+  run: AccountRun;
 }
 
 const SWAP_DATA_TYPE = [
@@ -130,10 +159,15 @@ type Json = Record<string, unknown>;
  * Checks the shape of a relay request field by field and refuses anything extra, so nothing unexpected reaches the
  * chain call. Numbers are decimal strings (JSON numbers lose precision past 2^53), byte strings are 0x hex.
  */
-export function parseRelayRequest(input: unknown): RelayRequest {
+export function parseRelayRequest(input: unknown): RelayRequest | RunRequest {
+  if (has(input, 'run') && !has(input, 'transaction')) {
+    const body = object(input, 'body', ['chainId', 'run']);
+    return { chainId: chainIdOf(body), run: accountRun(body.run) };
+  }
   const isSwap = has(input, 'swapData');
   const hasOrder = !isSwap && has(input, 'solanaOrder');
-  const hasTerms = !isSwap && !hasOrder && has(input, 'terms');
+  const hasRun = !isSwap && !hasOrder && has(input, 'run');
+  const hasTerms = !isSwap && !hasOrder && !hasRun && has(input, 'terms');
   const body = object(input, 'body', [
     'chainId',
     'pool',
@@ -143,11 +177,8 @@ export function parseRelayRequest(input: unknown): RelayRequest {
     ...(isSwap ? ['swapData', 'surplusCiphertext'] : []),
     ...(hasTerms ? ['terms'] : []),
     ...(hasOrder ? ['solanaOrder'] : []),
+    ...(hasRun ? ['run'] : []),
   ]);
-  const chainId = body.chainId;
-  if (typeof chainId !== 'number' || !Number.isSafeInteger(chainId) || chainId <= 0) {
-    throw new ValidationError('chainId must be a positive integer');
-  }
   const txn = object(body.transaction, 'transaction', [
     'proof',
     'root',
@@ -168,7 +199,7 @@ export function parseRelayRequest(input: unknown): RelayRequest {
     'swapDataHash',
   ]);
   const request: RelayRequest = {
-    chainId,
+    chainId: chainIdOf(body),
     pool: address(body.pool, 'pool'),
     transaction: {
       proof: bytes(txn.proof, 'transaction.proof', PROOF_BYTES, PROOF_BYTES),
@@ -200,10 +231,13 @@ export function parseRelayRequest(input: unknown): RelayRequest {
       throw new ValidationError('extData.swapDataHash must be zero without swapData');
     }
     if (hasTerms) return { ...request, terms: feeTerms(body.terms) };
-    if (!hasOrder) return request;
+    if (!hasOrder && !hasRun) return request;
     if (request.extData.relayerFee !== 0n) {
-      throw new ValidationError('extData.relayerFee must be zero with solanaOrder');
+      throw new ValidationError(
+        `extData.relayerFee must be zero with ${hasOrder ? 'solanaOrder' : 'run'}`,
+      );
     }
+    if (hasRun) return { ...request, run: accountRun(body.run) };
     return { ...request, solanaOrder: solanaOrder(body.solanaOrder) };
   }
   const swap = object(body.swapData, 'swapData', [
@@ -298,6 +332,33 @@ function solanaOrder(value: unknown): NonNullable<RelayRequest['solanaOrder']> {
       salt: word('salt'),
     },
   };
+}
+
+function chainIdOf({ chainId }: Json): number {
+  if (typeof chainId !== 'number' || !Number.isSafeInteger(chainId) || chainId <= 0) {
+    throw new ValidationError('chainId must be a positive integer');
+  }
+  return chainId;
+}
+
+/** Reads the order out of the call. The call has to be exactly what the order encodes to, so it has only one form. */
+function accountRun(value: unknown): AccountRun {
+  const run = object(value, 'run', ['contract', 'data']);
+  const contract = address(run.contract, 'run.contract');
+  const data = bytes(run.data, 'run.data', 4, MAX_RUN_BYTES);
+  try {
+    const call = decodeFunctionData({ abi: moorAccountsAbi, data });
+    if (
+      call.functionName === 'run' &&
+      encodeFunctionData({ abi: moorAccountsAbi, ...call }) === data
+    ) {
+      const { key, fee, feeTo, deadline } = call.args[0];
+      return { contract, data, key, fee, feeTo, deadline };
+    }
+  } catch {
+    // Said below, as for a call of anything else.
+  }
+  throw new ValidationError('run.data must be a call of MoorAccounts.run');
 }
 
 function has(value: unknown, key: string): boolean {

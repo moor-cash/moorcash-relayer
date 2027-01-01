@@ -90,6 +90,7 @@ describe('loadConfig', () => {
       pools: [POOL],
       router: null,
       solanaOrders: null,
+      accounts: null,
       fee: 3_000_000_000_000_000n,
       minFee: 3_000_000_000_000_000n,
       maxFee: 3_000_000_000_000_000n,
@@ -140,6 +141,7 @@ describe('parseRelayRequest', () => {
   it('turns decimal strings into bigints and lowercases bytes', () => {
     const body = relayBody({ extAmount: '-5', recipient: POOL.toLowerCase() });
     const request = parseRelayRequest(body);
+    if (!('pool' in request)) throw new Error('not a transaction of the Pool');
     expect(request.extData.extAmount).toBe(-5n);
     expect(request.extData.recipient).toBe(POOL);
     expect(request.transaction.nullifiers).toEqual([11n, 12n, 13n]);

@@ -22,6 +22,7 @@ export const chainConfig: ChainConfig = {
   pools: [POOL],
   router: null,
   solanaOrders: null,
+  accounts: null,
   fee: FEE,
   minFee: FEE,
   maxFee: FEE,

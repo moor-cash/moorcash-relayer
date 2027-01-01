@@ -1,8 +1,9 @@
 import { randomBytes } from 'node:crypto';
 
 import { moorPoolAbi, moorRelayAbi, moorSolanaOrdersAbi } from '@moor/contracts';
-import { encodeFunctionData, keccak256 } from 'viem';
-import type { Hex } from 'viem';
+import { sentTogether } from '@moor/shielded/crossing-steps';
+import { encodeFunctionData, isAddressEqual, keccak256 } from 'viem';
+import type { Address, Hex } from 'viem';
 
 import { SimulationError } from './chain';
 import type { Call, ChainBackend, FeeQuote, GasFees } from './chain';
@@ -10,7 +11,7 @@ import type { ChainConfig } from './config';
 import { GAS_HEADROOM, RELAY_GAS, clampFee } from './fee';
 import { Lanes } from './lanes';
 import type { Logger } from './log';
-import type { RelayRequest } from './validate';
+import type { AccountRun, RelayRequest, RunRequest } from './validate';
 
 /** Key of the native coin in the fee document, as the app and @moor/shielded read it. */
 export const NATIVE_FEE_KEY = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
@@ -122,6 +123,8 @@ export interface Job {
   heldUntil?: number;
   calldataHash: Hex;
   nullifiers: readonly bigint[];
+  /** The key of the one-time account whose order it carries. */
+  key?: Address;
   /** Whether it runs code outside the pool, which can make it revert once mined after the simulation passed. */
   exposed?: boolean;
   /** Settles once the transaction is sent (or refused); a repeated POST waits on it while the job is pending. */
@@ -249,11 +252,94 @@ export class Relayer {
    * arrival with a transaction seconds later (ADR-0050 D8). It is checked in full both when it arrives and when it is
    * due. The job is returned at once, without a hash.
    */
-  async relay(request: RelayRequest, holdMs = 0): Promise<Job> {
+  async relay(request: AnyRequest, holdMs = 0): Promise<Job> {
     const chain = this.options.chains.get(request.chainId);
     if (!chain)
       throw new RelayError('unsupported_chain', `chain ${request.chainId} is not served here`);
     const { config } = chain;
+    if ('pool' in request) this.assertServed(request, config);
+    if (request.run) this.assertPaid(request.run, chain);
+
+    // The transaction itself, without the limits this relayer adds: they follow prices and would tell a retry apart.
+    const calldataHash = keccak256(
+      carriesRun(request)
+        ? runCall(request).data
+        : request.solanaOrder
+          ? solanaOrderCalldata(request, 0n)
+          : config.router
+            ? routerCalldata(request, 0n, 0n)
+            : calldata(request),
+    );
+    // Before anything that changes with prices or the node: a refusal tells the sender that it was never sent.
+    const known = this.jobOf(calldataHash);
+    if (known) {
+      await known.submission;
+      return known;
+    }
+    const lowestFee = this.lowestFee(request.chainId);
+    // An order of an account pays for the gas it takes, which the check finds out.
+    if (!request.run && !feeInRoute(request, config) && statedFee(request) < lowestFee) {
+      throw new RelayError('fee_too_low', "the relayer fee is below this relayer's quote", {
+        requiredFee: this.fee(request.chainId),
+      });
+    }
+    const minFee = max(lowestFee, statedFee(request));
+    // Read before the jobs are looked through: from there to the queue nothing may wait, or a retry would slip in.
+    const call = await this.callFor(chain, request, minFee);
+    this.sweep();
+    // Looked up again, since the same transaction may have come in twice while the call was made.
+    const twin = this.jobOf(calldataHash);
+    if (twin) {
+      await twin.submission;
+      return twin;
+    }
+    const nullifiers: readonly bigint[] = 'pool' in request ? request.transaction.nullifiers : [];
+    const key = request.run?.key;
+    for (const job of this.jobs.values()) {
+      if (job.status === 'failed') continue;
+      if (job.nullifiers.some((n) => nullifiers.includes(n))) {
+        throw new RelayError(
+          'conflict',
+          'another transaction spending the same notes is in flight',
+        );
+      }
+      // The next order of a key is made for what the one before it left.
+      if (key && job.key === key && job.status !== 'confirmed') {
+        throw new RelayError('conflict', 'another order of the same account is in flight');
+      }
+    }
+    if (this.jobs.size >= MAX_JOBS)
+      throw new RelayError('unavailable', 'too many transactions in flight');
+
+    const job: Job = {
+      id: randomBytes(16).toString('hex'),
+      chainId: request.chainId,
+      status: 'pending',
+      createdAt: this.now(),
+      calldataHash,
+      nullifiers,
+      ...(key && { key }),
+    };
+    this.jobs.set(job.id, job);
+    try {
+      if (holdMs > 0) {
+        await this.checks
+          .get(job.chainId)!
+          .run(() => this.check(chain, call, request, lowestFee, holdMs));
+        job.heldUntil = this.now() + holdMs;
+        setTimeout(() => void this.sendHeld(chain, call, request, job, lowestFee), holdMs);
+      } else {
+        await this.send(chain, call, request, job, lowestFee);
+      }
+    } catch (error) {
+      this.jobs.delete(job.id);
+      throw error;
+    }
+    return job;
+  }
+
+  /** Refuses what this relayer does not do, and what does not hold together, of a transaction of the Pool. */
+  private assertServed(request: RelayRequest, config: ChainConfig): void {
     if (!config.pools.includes(request.pool)) {
       throw new RelayError('unsupported_pool', 'this pool is not served here');
     }
@@ -292,73 +378,25 @@ export class Relayer {
     ) {
       throw new RelayError('ciphertext_mismatch', 'surplusCiphertext does not match its hash');
     }
+  }
 
-    // The transaction itself, without the limits this relayer adds: they follow prices and would tell a retry apart.
-    const calldataHash = keccak256(
-      request.solanaOrder
-        ? solanaOrderCalldata(request, 0n)
-        : config.router
-          ? routerCalldata(request, 0n, 0n)
-          : calldata(request),
-    );
-    // Before anything that changes with prices or the node: a refusal tells the sender that it was never sent.
-    const known = this.jobOf(calldataHash);
-    if (known) {
-      await known.submission;
-      return known;
+  /** An order names whom it pays. Only one that names this relayer pays for the gas. */
+  private assertPaid(
+    { contract, fee, feeTo }: AccountRun,
+    { config, backend }: ChainRuntime,
+  ): void {
+    if (contract !== config.accounts) {
+      throw new RelayError(
+        'unsupported_transaction',
+        'orders of one-time accounts are not served here through this contract',
+        { reason: 'accounts_required' },
+      );
     }
-    const lowestFee = this.lowestFee(request.chainId);
-    if (!feeInRoute(request, config) && statedFee(request) < lowestFee) {
-      throw new RelayError('fee_too_low', "the relayer fee is below this relayer's quote", {
-        requiredFee: this.fee(request.chainId),
+    if (fee === 0n || !isAddressEqual(feeTo, backend.relayerAddress)) {
+      throw new RelayError('unsupported_transaction', 'the order does not pay this relayer', {
+        reason: 'fee_to_another',
       });
     }
-    const minFee = max(lowestFee, statedFee(request));
-    // Read before the jobs are looked through: from there to the queue nothing may wait, or a retry would slip in.
-    const call = await this.callFor(chain, request, minFee);
-    this.sweep();
-    // Looked up again, since the same transaction may have come in twice while the call was made.
-    const twin = this.jobOf(calldataHash);
-    if (twin) {
-      await twin.submission;
-      return twin;
-    }
-    for (const job of this.jobs.values()) {
-      if (job.status === 'failed') continue;
-      if (job.nullifiers.some((n) => request.transaction.nullifiers.includes(n))) {
-        throw new RelayError(
-          'conflict',
-          'another transaction spending the same notes is in flight',
-        );
-      }
-    }
-    if (this.jobs.size >= MAX_JOBS)
-      throw new RelayError('unavailable', 'too many transactions in flight');
-
-    const job: Job = {
-      id: randomBytes(16).toString('hex'),
-      chainId: request.chainId,
-      status: 'pending',
-      createdAt: this.now(),
-      calldataHash,
-      nullifiers: request.transaction.nullifiers,
-    };
-    this.jobs.set(job.id, job);
-    try {
-      if (holdMs > 0) {
-        await this.checks
-          .get(job.chainId)!
-          .run(() => this.check(chain, call, request, lowestFee, holdMs));
-        job.heldUntil = this.now() + holdMs;
-        setTimeout(() => void this.sendHeld(chain, call, request, job, lowestFee), holdMs);
-      } else {
-        await this.send(chain, call, request, job, lowestFee);
-      }
-    } catch (error) {
-      this.jobs.delete(job.id);
-      throw error;
-    }
-    return job;
   }
 
   /** The job of this very transaction: a client that lost the answer sends it again, and gets the same one back. */
@@ -372,9 +410,10 @@ export class Relayer {
   /** The call this relayer sends for `request`: through the relay router where the chain has one. */
   private async callFor(
     { config, backend }: ChainRuntime,
-    request: RelayRequest,
+    request: AnyRequest,
     minFee: bigint,
   ): Promise<Call> {
+    if (carriesRun(request)) return runCall(request);
     const { pool, solanaOrder } = request;
     if (solanaOrder) {
       return { to: solanaOrder.contract, data: solanaOrderCalldata(request, minFee), pool };
@@ -395,7 +434,7 @@ export class Relayer {
   private async send(
     chain: ChainRuntime,
     call: Call,
-    request: RelayRequest,
+    request: AnyRequest,
     job: Job,
     lowestFee: bigint,
   ): Promise<void> {
@@ -414,7 +453,7 @@ export class Relayer {
   private async sendHeld(
     chain: ChainRuntime,
     call: Call,
-    request: RelayRequest,
+    request: AnyRequest,
     job: Job,
     lowestFee: bigint,
   ): Promise<void> {
@@ -435,7 +474,7 @@ export class Relayer {
   private async submit(
     chain: ChainRuntime,
     call: Call,
-    request: RelayRequest,
+    request: AnyRequest,
     job: Job,
     lowestFee: bigint,
   ): Promise<{ hash: Hex; fee: bigint; cost: bigint }> {
@@ -489,7 +528,7 @@ export class Relayer {
   private async check(
     chain: ChainRuntime,
     call: Call,
-    request: RelayRequest,
+    request: AnyRequest,
     lowestFee: bigint,
     holdMs = 0,
   ): Promise<{
@@ -501,7 +540,6 @@ export class Relayer {
     balance: bigint;
   }> {
     const { config, backend } = chain;
-    const { extData } = request;
     try {
       const { chainId } = config;
       const [[now, fees], balance] = await Promise.all([
@@ -512,7 +550,7 @@ export class Relayer {
         this.shared(this.balances, chainId, 0, () => backend.balance()),
       ]);
       const ahead = this.options.minDeadlineSeconds + Math.ceil(holdMs / 1000);
-      if (extData.deadline < now + BigInt(ahead)) {
+      if (deadlineOf(request) < now + BigInt(ahead)) {
         throw new RelayError('deadline_too_soon', `the deadline must be at least ${ahead} s ahead`);
       }
       if (fees.gasPrice > config.maxGasPrice) {
@@ -538,7 +576,7 @@ export class Relayer {
         lowestFee,
         simulationGas,
       );
-      if (fee < lowestFee) {
+      if (!request.run && fee < lowestFee) {
         throw new RelayError('fee_too_low', "the relayer fee is below this relayer's quote", {
           requiredFee: this.fee(config.chainId),
         });
@@ -555,7 +593,13 @@ export class Relayer {
       // a transaction left waiting would hold up everyone behind it.
       const cost = gas * fees.gasPrice;
       let checked = call;
-      if (cost > max(lowestFee, statedFee(request))) {
+      if (request.run) {
+        if (fee < max(cost, feeFor(gas, lowestFee))) {
+          throw new RelayError('fee_too_low', 'the order does not pay for the gas it takes', {
+            requiredFee: max(cost, feeFor(gas, this.fee(chainId))),
+          });
+        }
+      } else if (cost > max(lowestFee, statedFee(request))) {
         // A swap names no fee, so its call insists on the lowest quote still honoured, which after a rise is the old one.
         // Where the route pays enough, the call insists on the gas instead: the route decides the fee again once mined.
         const required = withMargin(cost, config.swapMarginBps);
@@ -597,7 +641,7 @@ export class Relayer {
     );
   }
 
-  private asRelayError(error: unknown, config: ChainConfig, request: RelayRequest): RelayError {
+  private asRelayError(error: unknown, config: ChainConfig, request: AnyRequest): RelayError {
     if (error instanceof RelayError) return error;
     if (error instanceof SimulationError && error.reason === 'FeeBelowMinimum') {
       return new RelayError('fee_too_low', "the relayer fee is below this relayer's quote", {
@@ -622,7 +666,7 @@ export class Relayer {
   private async simulatedFee(
     backend: ChainBackend,
     call: Call,
-    request: RelayRequest,
+    request: AnyRequest,
     gasFees: GasFees,
     { swapMarginBps: marginBps }: ChainConfig,
     lowestFee: bigint,
@@ -630,7 +674,8 @@ export class Relayer {
   ): Promise<bigint> {
     const stated = statedFee(request);
     const minimum = max(lowestFee, stated);
-    if (!trades(request)) {
+    // An order of an account pays its fee to the wei or fails.
+    if (carriesRun(request) || !trades(request)) {
       await backend.simulate(call, gasFees, simulationGas);
       return stated;
     }
@@ -738,6 +783,37 @@ export class Relayer {
   }
 }
 
+type AnyRequest = RelayRequest | RunRequest;
+type WithRun = RunRequest | (RelayRequest & { run: AccountRun });
+const carriesRun = (request: AnyRequest): request is WithRun => request.run !== undefined;
+
+/** The order as it was signed, in one transaction with the withdrawal it is for when there is one. */
+function runCall(request: WithRun): Call {
+  const { contract: to, data } = request.run;
+  if (!('pool' in request)) return { to, data };
+  const { pool } = request;
+  return {
+    ...sentTogether([
+      { to: pool, data: calldata(request) },
+      { to, data },
+    ]),
+    pool,
+  };
+}
+
+/** The share of the quoted fee, which is for RELAY_GAS and the room above it, that a transaction of this gas limit pays. */
+function feeFor(gas: bigint, quoted: bigint): bigint {
+  const whole = RELAY_GAS * GAS_HEADROOM;
+  return (quoted * gas * 100n + whole - 1n) / whole;
+}
+
+const deadlineOf = (request: AnyRequest): bigint => {
+  const order = request.run?.deadline;
+  if (!('pool' in request)) return request.run.deadline;
+  const { deadline } = request.extData;
+  return order === undefined ? deadline : min(order, deadline);
+};
+
 /** Pool.transact, or Pool.swap when the request carries swap data. */
 export function calldata(request: RelayRequest): Hex {
   const { txnArg, extArg, ciphertextArgs } = callArgs(request);
@@ -810,15 +886,16 @@ function callArgs(request: RelayRequest) {
 }
 
 /** The fee the request itself names: from the fee lane, out of the amount withdrawn, or both. */
-function statedFee(request: RelayRequest): bigint {
+function statedFee(request: AnyRequest): bigint {
+  if (carriesRun(request)) return request.run.fee;
   return (
     request.extData.relayerFee + (request.terms?.fee ?? 0n) + (request.solanaOrder?.terms.fee ?? 0n)
   );
 }
 
 /** A swap's route may pay the router a fee of its own, which only the simulation shows. */
-function feeInRoute(request: RelayRequest, config: ChainConfig): boolean {
-  return request.swap !== undefined && config.router !== null;
+function feeInRoute(request: AnyRequest, config: ChainConfig): boolean {
+  return 'swap' in request && request.swap !== undefined && config.router !== null;
 }
 
 /**
@@ -826,7 +903,8 @@ function feeInRoute(request: RelayRequest, config: ChainConfig): boolean {
  * contract, or a wallet delegated under EIP-7702) when it is sent native coin. A withdrawal with terms pays the
  * recipient its terms name, and one that names none is a private send.
  */
-async function runsForeignCode(backend: ChainBackend, request: RelayRequest): Promise<boolean> {
+async function runsForeignCode(backend: ChainBackend, request: AnyRequest): Promise<boolean> {
+  if (carriesRun(request)) return true;
   const { extData, terms } = request;
   const withdraws = extData.extAmount < 0n;
   if (trades(request) || (withdraws && BigInt(extData.token) !== 0n)) return true;

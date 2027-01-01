@@ -25,7 +25,7 @@ export interface Call {
   to: Address;
   data: Hex;
   /** The Pool the transaction lands in: `to` itself, or the Pool behind the relay router. */
-  pool: Address;
+  pool?: Address;
 }
 
 export interface FeeQuote {
@@ -163,7 +163,7 @@ export function viemBackend(
       // Only the pool's and the router's own events count: a route can pass through contracts that copy them.
       const logs = result.logs ?? [];
       const swaps = parseEventLogs({ abi: moorPoolAbi, eventName: 'SwapExecuted', logs }).filter(
-        (log) => isAddressEqual(log.address, call.pool),
+        (log) => call.pool !== undefined && isAddressEqual(log.address, call.pool),
       );
       const relays = parseEventLogs({ abi: moorRelayAbi, eventName: 'Relayed', logs }).filter(
         (log) => isAddressEqual(log.address, call.to),

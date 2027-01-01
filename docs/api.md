@@ -252,6 +252,26 @@ one in `RELAYER_<chainId>_SOLANA_ORDERS`; without it, or for another `contract`,
 `unsupported_transaction`, reason `solana_orders_required`. Where a part is sold for the stablecoin or for the fees, the
 sale must raise the swap margin above `terms.minStable` or `terms.fee` in the simulation.
 
+A swap between two chains keeps its money in one-time accounts of the chain's `MoorAccounts` on the way (ADR-0072). Whoever
+holds an account's key signs an order for it, and the relayer sends the order:
+
+```json
+{ "chainId": 8453, "run": { "contract": "0x...", "data": "0x..." } }
+```
+
+`data` is the call `MoorAccounts.run(order, signature)`, at most 12 KiB. With the fields of a withdrawal in front of
+`run`, the withdrawal and the order go out as one transaction, through Multicall3: both happen or neither does.
+`extData.relayerFee` has to be zero then, since the order pays. `order.feeTo` has to be this relayer's address (`relayer`
+in the signed document of `/fees`), and `order.fee` is the native coin the account pays it after everything else worked.
+
+These orders differ a lot in size, so the fee follows the gas: the order has to pay the share of the `/fees` quote that
+its gas limit is of 2,400,000, and at least the gas limit at the current gas price. A lower one is refused with
+`fee_too_low`, and `requiredFee` says what this very order costs. Signing it again with that fee needs no new proof.
+
+One order of a key is sent at a time; another one is refused with `conflict` until the first is confirmed or has failed. The
+contract is the one in `RELAYER_<chainId>_ACCOUNTS`. Without it, or for another `contract`, the answer is
+`unsupported_transaction`, reason `accounts_required`; for an order that pays somebody else the reason is `fee_to_another`.
+
 Unknown fields are refused, at every level. The body is at most **32 KiB** (a real request is about 6 KB).
 
 What the relayer does, in order: checks the shape; checks the chain and pool; checks `extData.relayer == 0`, that the
