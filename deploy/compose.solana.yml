@@ -5,6 +5,12 @@
 #   COMPOSE_FILE=compose.yml:compose.solana.yml
 
 services:
+  # Either relayer keeps the last steps of a swap that left through the other one, and asks it whether that is so.
+  relayer:
+    environment:
+      RELAYER_HOST: 0.0.0.0
+      RELAYER_SOLANA_URL: http://solana:8790
+
   solana:
     build:
       context: ..
@@ -21,6 +27,7 @@ services:
       # Inside the container, where only the others of this project can reach it.
       RELAYER_HOST: 0.0.0.0
       RELAYER_PORT: '8790'
+      RELAYER_EVM_URL: http://relayer:8080
       RELAYER_TRUST_PROXY_HOPS: '1'
       RELAYER_LOG_LEVEL: warn
     volumes:

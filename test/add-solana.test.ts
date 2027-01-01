@@ -93,6 +93,17 @@ describe('adding the relayer for Solana', { timeout: 30_000 }, () => {
         expect(statSync(at(file)).mode & 0o777).toBe(0o600);
   });
 
+  it('lets each of the two ask the other whether a swap between chains left there', () => {
+    const compose = (name: string) => readFileSync(join(root, 'deploy', name), 'utf8');
+    const both = compose('compose.solana.yml');
+    const portOf = (file: string) => / RELAYER_PORT: '(\d+)'/.exec(file)![1];
+    expect(both).toContain(`RELAYER_SOLANA_URL: http://solana:${portOf(both)}\n`);
+    expect(both).toContain(`RELAYER_EVM_URL: http://relayer:${portOf(compose('compose.yml'))}\n`);
+    // Each has to be reachable from the other's container.
+    const [relayer, solana] = both.split(/^ {2}solana:$/m);
+    for (const service of [relayer, solana]) expect(service).toContain('RELAYER_HOST: 0.0.0.0\n');
+  });
+
   it('starts it beside the other one, whose settings stay as they were', () => {
     run();
     expect(text('.env').startsWith(BEFORE)).toBe(true);
