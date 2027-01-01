@@ -26,8 +26,8 @@ ORDERS='
 56 0xa7002DEb8969F9e269c6B044d90Ea4a7856Bc8bf
 '
 
-# MoorAccounts, which has one address on all of those chains. Empty until it is deployed.
-ACCOUNTS=${MOOR_ACCOUNTS:-}
+# MoorAccounts, which has one address on all of those chains.
+ACCOUNTS=0x2F6BB5A9aC905E238D2B6f9DB3dddF4b077e0497
 
 say() { printf '%s\n' "$*"; }
 die() {
