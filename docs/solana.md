@@ -240,7 +240,8 @@ bash /opt/moor-relayer/deploy/add-solana.sh
 ```
 
 It makes a key in `deploy/secrets/solana.key`, writes the settings to `deploy/.env.solana` and starts a second container
-beside the first, which keeps its own settings and key. Then it prints the wallet that needs SOL. In the tunnel, add a
+beside the first, which keeps its own settings and key. To the first one's settings it adds each chain's
+`MoorSolanaOrders`, so that it sends swaps to Solana too. Then it prints the wallet that needs SOL. In the tunnel, add a
 hostname of its own for it with the service `http://solana:8790`. Run it again to update both. Its log is
 `docker compose logs solana`, and `docker compose exec solana touch /var/lib/moor-relayer/paused` pauses it.
 

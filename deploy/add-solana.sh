@@ -4,7 +4,8 @@
 #   bash /opt/moor-relayer/deploy/add-solana.sh
 #
 # It is a process of its own with a key of its own, made on this server and never shown. The relayer of the other chains
-# keeps its settings and its key. Run again, it only updates both. docs/solana.md has the settings.
+# keeps its settings and its key, and is told the contracts that let it send swaps to Solana. Run again, it only updates
+# both. docs/solana.md has the settings.
 set -euo pipefail
 
 DIR=${MOOR_RELAYER_DIR:-/opt/moor-relayer}
@@ -16,6 +17,14 @@ POOL=${MOOR_SOLANA_POOL:-DybdQEuY6G7R1P4tE5tmGYinRkjzcUWDzoJvTeRNRjQj}
 NODES=https://solana-rpc.publicnode.com,https://solana-rpc.blockreq.com/v1/rpc/public,https://solana.api.pocket.network,https://api.mainnet-beta.solana.com
 # The ones above keep about a day of transactions. This one keeps them all.
 ARCHIVE=https://xrpc.sh/rpc/solana
+
+# chain id, its MoorSolanaOrders
+ORDERS='
+4663 0x619a585738763a89D064AC30b3B7Fd7afc9C9342
+1 0xecB7fECda6e78bA073956b4520a9cf98ddAC0D96
+8453 0x6dc3b88789d9A49AB94a68B4eDAD1ea72F4e498E
+56 0xa7002DEb8969F9e269c6B044d90Ea4a7856Bc8bf
+'
 
 say() { printf '%s\n' "$*"; }
 die() {
@@ -71,11 +80,25 @@ MOOR_SOLANA_POOL=$POOL
 EOF_SETTINGS
     as_root mv .env.solana.new .env.solana
   fi
+
+  local listed id orders added=''
+  listed=$(sed -n 's/^RELAYER_CHAINS=//p' <<<"$settings")
+  while read -r id orders; do
+    [ -n "$id" ] || continue
+    if [[ ",${listed// /}," == *",$id,"* ]] && ! grep -q "^RELAYER_${id}_SOLANA_ORDERS=" <<<"$settings"; then
+      added="$added
+RELAYER_${id}_SOLANA_ORDERS=$orders"
+    fi
+  done <<<"$ORDERS"
   if ! grep -q '^COMPOSE_FILE=' <<<"$settings"; then
     # From here on both are built and started together, so one that cannot be built must not get this far.
     as_root docker compose -f compose.yml -f compose.solana.yml build solana
+    added="$added
+COMPOSE_FILE=compose.yml:compose.solana.yml"
+  fi
+  if [ -n "$added" ]; then
     as_root cp -p .env .env.before
-    printf '\n%s\n' 'COMPOSE_FILE=compose.yml:compose.solana.yml' | as_root tee -a .env >/dev/null
+    printf '%s\n' "$added" | as_root tee -a .env >/dev/null
   fi
   as_root docker compose up -d --build
 

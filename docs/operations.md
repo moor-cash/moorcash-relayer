@@ -161,7 +161,8 @@ chmod 600 .env
 Fill in `.env`:
 
 - `RELAYER_4663_RPC_URL`, `RELAYER_4663_POOLS`, `RELAYER_4663_ROUTER` for Robinhood Chain.
-- `RELAYER_4663_SOLANA_ORDERS` once that chain has a `MoorSolanaOrders`, to send swaps to Solana as well.
+- `RELAYER_4663_SOLANA_ORDERS`, the chain's `MoorSolanaOrders`, to send swaps to Solana as well. `deploy/add-solana.sh`
+  has the addresses and fills them in.
 - `RELAYER_4663_RPC_URL` takes several endpoints, best first. With only one, an outage of that endpoint is an outage of
   your relayer.
 - `RELAYER_4663_FEE_MIN` and `RELAYER_4663_FEE_MAX`: the range the agent sets the fee in. The relayer starts at what gas

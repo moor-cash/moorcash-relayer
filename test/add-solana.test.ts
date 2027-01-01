@@ -17,6 +17,8 @@ import { toBase58 } from '@moor/shielded/solana';
 import { bytesToHex } from 'viem';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { loadChains } from '../src/config';
+
 /** deploy/add-solana.sh as an owner runs it, with stand-ins for Docker, git and root. CI runs it with the real ones. */
 
 const posix = (path: string) => path.replaceAll('\\', '/');
@@ -24,6 +26,12 @@ const root = posix(resolve(import.meta.dirname, '..'));
 const POOL = '8w14gZeobo7piCkYpSi3JB2WLt2AYNjCartbaQje9H7U';
 const PROGRAM = 'BhCgPNH6Q2EX4i2wBveA6AEUYWgvX8j82Lshvcx9nTgE';
 const BEFORE = 'RELAYER_CHAINS=4663,8453\nAGENT_PUBLIC_URL=https://relay.example.com\n';
+/** The settings of a chain that loadChains asks for besides. */
+const SERVED = (id: number) =>
+  `RELAYER_${id}_RPC_URL=https://node.example.com
+RELAYER_${id}_POOLS=0x00000000333a85a114daE0eC29c4A626caEcd1bd
+RELAYER_${id}_FEE=1
+RELAYER_${id}_MAX_GAS_PRICE=1`;
 let dir: string;
 let deploy: string;
 
@@ -87,7 +95,8 @@ describe('adding the relayer for Solana', { timeout: 30_000 }, () => {
 
   it('starts it beside the other one, whose settings stay as they were', () => {
     run();
-    expect(text('.env')).toBe(`${BEFORE}\nCOMPOSE_FILE=compose.yml:compose.solana.yml\n`);
+    expect(text('.env').startsWith(BEFORE)).toBe(true);
+    expect(text('.env')).toContain('\nCOMPOSE_FILE=compose.yml:compose.solana.yml\n');
     expect(text('.env.solana')).toContain(
       `MOOR_SOLANA_PROGRAM=${PROGRAM}\nMOOR_SOLANA_POOL=${POOL}\n`,
     );
@@ -95,6 +104,35 @@ describe('adding the relayer for Solana', { timeout: 30_000 }, () => {
     expect(
       existsSync(at('compose.solana.yml')) || existsSync(`${root}/deploy/compose.solana.yml`),
     ).toBe(true);
+  });
+
+  it('lets the other one send swaps to Solana, on the chains it serves', () => {
+    run();
+    expect(text('.env').match(/^RELAYER_\d+_SOLANA_ORDERS=.*$/gm)).toEqual([
+      'RELAYER_4663_SOLANA_ORDERS=0x619a585738763a89D064AC30b3B7Fd7afc9C9342',
+      'RELAYER_8453_SOLANA_ORDERS=0x6dc3b88789d9A49AB94a68B4eDAD1ea72F4e498E',
+    ]);
+    const chains = (env: string) => [
+      ...loadChains(
+        Object.fromEntries(
+          `${env}\n${[4663, 8453].map(SERVED).join('\n')}`
+            .split('\n')
+            .filter((line) => line.includes('='))
+            .map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]),
+        ),
+      ).values(),
+    ];
+    expect(chains(BEFORE).some((chain) => chain.solanaOrders)).toBe(false);
+    expect(chains(text('.env')).every((chain) => chain.solanaOrders)).toBe(true);
+  });
+
+  it('adds them to a server that has the relayer for Solana already, and keeps one that is set', () => {
+    const own = 'RELAYER_4663_SOLANA_ORDERS=0x000000000000000000000000000000000000dEaD\n';
+    writeFileSync(at('.env'), `${BEFORE}${own}COMPOSE_FILE=compose.yml:compose.solana.yml\n`);
+    expect(run().status).toBe(0);
+    expect(text('.env').match(/^RELAYER_4663_SOLANA_ORDERS=.*\n/gm)).toEqual([own]);
+    expect(text('.env')).toContain('\nRELAYER_8453_SOLANA_ORDERS=0x6dc3');
+    expect(text('.env').match(/^COMPOSE_FILE=/gm)).toHaveLength(1);
   });
 
   it('leaves the other one as it was when the new image cannot be built', () => {
