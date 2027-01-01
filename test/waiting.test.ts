@@ -52,11 +52,15 @@ beforeEach(() => {
   chain.feeQuote = { ...chain.feeQuote, gasPrice: GWEI };
   time = 1_900_000_000_000;
 });
-const open = (waitingFile: string | null = null, departed?: RelayerOptions['departed']) =>
+const open = (
+  waitingFile: string | null = null,
+  departed?: RelayerOptions['departed'],
+  chainId = CHAIN_ID,
+) =>
   new Relayer({
     ...(departed && { departed }),
     chains: new Map([
-      [CHAIN_ID, { config: { ...chainConfig, accounts: ACCOUNTS }, backend: chain }],
+      [chainId, { config: { ...chainConfig, chainId, accounts: ACCOUNTS }, backend: chain }],
     ]),
     ...{ minDeadlineSeconds: 60, confirmations: 1, waitingFile, now: () => time },
     log: createLogger('debug', () => undefined),
@@ -275,5 +279,17 @@ describe('the signed last step of a swap to another chain', () => {
     await settle();
     await second.waiting.look();
     expect(open(file).job(id)).toBeUndefined();
+  });
+
+  it('stays where it is while the relayer does not serve its chain', async () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'moor-waiting-')), 'waiting.json');
+    const first = open(file);
+    const { id } = await ask(first, await last((await leave(first)).id));
+    arrive(500n);
+    const elsewhere = open(file, undefined, CHAIN_ID + 1);
+    await elsewhere.waiting.look();
+    expect(elsewhere.job(id)).toMatchObject({ status: 'waiting' });
+    await open(file).waiting.look();
+    expect(sentRuns()).toHaveLength(1);
   });
 });

@@ -162,7 +162,12 @@ export class Relayer {
         const job = this.jobs.get(id);
         return job?.departs === true && job.status !== 'failed';
       },
-      held: (chainId, owner, token) => options.chains.get(chainId)!.backend.held(owner, token),
+      // A step can be older than the operator's list of chains. It is kept in case the chain comes back.
+      held: async (chainId, owner, token) => {
+        const chain = options.chains.get(chainId);
+        if (!chain) throw new RelayError('unavailable', 'this relayer does not serve that chain');
+        return chain.backend.held(owner, token);
+      },
       isPaused: options.isPaused ?? (() => false),
     });
   }
