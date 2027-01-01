@@ -273,6 +273,7 @@ export function createRelayServer(options: ServerOptions): Server {
       return {
         id: job.id,
         ...(job.txHash ? { txHash: job.txHash } : {}),
+        ...(job.status === 'waiting' ? { status: job.status } : {}),
         ...(job.heldUntil && !job.txHash ? { held: true } : {}),
       };
     } catch (error) {

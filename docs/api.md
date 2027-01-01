@@ -283,7 +283,7 @@ The last step of such a swap can be handed in before its money is there, so that
 ```
 
 `job` is the `id` this relayer gave the swap's first transaction; a step for any other is refused with
-`unsupported_transaction`, reason `no_departure`. The answer is the `id` alone and its `status` is `waiting`. Once `amount`
+`unsupported_transaction`, reason `no_departure`. The answer is its `id` with the `status` `waiting`. Once `amount`
 of `token` (the zero address is the native coin) is at the account of the order's key, the order is sent under the rules
 above. The same step may be handed in at several fees and amounts, up to twelve orders for one swap (`too_many`): the lowest
 fee that pays for the gas of that moment goes, with the largest amount that is there, and the rest are dropped. A step that is refused is tried again with growing pauses,

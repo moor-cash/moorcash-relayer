@@ -1,6 +1,7 @@
 import type { Server } from 'node:http';
 
 import { moorAccountsAbi, moorPoolAbi } from '@moor/contracts';
+import { leaveStep, stepState } from '@moor/shielded';
 import { signedRun } from '@moor/shielded/accounts';
 import type { AccountOrder } from '@moor/shielded/accounts';
 import {
@@ -100,7 +101,7 @@ async function start(chain = quiet(), config: Partial<ChainConfig> = {}) {
     const json = (await response.json()) as { id: string; error?: Record<string, string> };
     return { status: response.status, id: json.id, ...json.error };
   };
-  return { chain, post, relayer };
+  return { chain, post, relayer, url: `http://127.0.0.1:${port}` };
 }
 
 describe('an order of a one-time account', () => {
@@ -130,6 +131,18 @@ describe('an order of a one-time account', () => {
     const withdrawal = decodeFunctionData({ abi: moorPoolAbi, data: args[0][0]!.callData });
     expect(withdrawal.functionName).toBe('transact');
     expect(args[0][1]!.callData).toBe(body.run.data);
+  });
+
+  it('has its last step left here by the app’s own library, before the money is there', async () => {
+    const { post, url } = await start();
+    const { id: job } = await post(await departure());
+    const step = {
+      ...{ chainId: CHAIN_ID, run: await run({ salt: `0x${'5b'.repeat(32)}` }) },
+      waitsFor: { job, token: zeroAddress, amount: 500n },
+    };
+    const options = { allowHttp: true };
+    const id = await leaveStep({ url }, step, options);
+    expect(await stepState({ url }, id, options)).toEqual({ status: 'waiting' });
   });
 
   it('is refused for a fee that is somebody else’s, or none', async () => {
