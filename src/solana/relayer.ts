@@ -94,6 +94,8 @@ export interface SolanaJob {
   /** Of the relayer's transaction, which may be from before it was started again. */
   signature?: string;
   slot?: number;
+  /** It hands money to a bridge, so the swap it belongs to goes on at another chain. */
+  departs?: true;
   error?: { code: string; message: string; reason?: string };
   createdAt: number;
 }
@@ -205,6 +207,7 @@ export class SolanaRelayer {
       requireFunds: (lamports) => this.requireFunds(lamports),
       risk: options.risk ?? (() => true),
       programs: new Set([...BRIDGE_SOURCES, ...VENUE_PROGRAMS, options.pool.ref.program]),
+      bridges: new Set(BRIDGE_SOURCES),
     });
     this.tree = new Tree({ ...shared, retryMs: options.retryMs ?? 1_000 });
     this.between = new Middles({

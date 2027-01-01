@@ -319,6 +319,7 @@ function statusOf(job: NonNullable<ReturnType<Relayer['job']>>) {
     id: job.id,
     status: job.status,
     ...(job.txHash ? { txHash: job.txHash } : {}),
+    ...(job.departs ? { departs: true } : {}),
     ...(job.blockNumber !== undefined ? { blockNumber: job.blockNumber.toString() } : {}),
     ...(job.code ? { code: job.code } : {}),
     ...(job.reason ? { reason: job.reason } : {}),

@@ -35,6 +35,8 @@ export interface SponsorOptions {
   requireFunds: (lamports: bigint) => Promise<unknown>;
   /** Programs a crossing calls, besides Solana's own. */
   programs: ReadonlySet<SolanaAddress>;
+  /** Those of them that take money to another chain. */
+  bridges: ReadonlySet<SolanaAddress>;
   /** Whether a fee in this token may stand for so many lamports. */
   risk: (mint: SolanaAddress, lamports: bigint) => boolean;
 }
@@ -91,7 +93,7 @@ export class Sponsor {
   }
 
   private async sendNew(transaction: Uint8Array, digest: string): Promise<SolanaJob> {
-    const { rpc, sender, prices, requireFunds, log } = this.options;
+    const { rpc, sender, prices, requireFunds, bridges, log } = this.options;
     const { message, key } = this.read(transaction);
     const books = booksOf(message, this.options.programs);
     if (this.busy.has(key)) {
@@ -121,6 +123,7 @@ export class Sponsor {
       const { signature, landing } = sender.launchSigned(signed, lastValidBlockHeight);
       const job: SolanaJob = {
         ...{ id: randomBytes(16).toString('hex'), status: 'sending', signature },
+        ...(message.instructions.some(({ program }) => bridges.has(program)) && { departs: true }),
         createdAt: this.options.now(),
       };
       this.keep({ job, digest });

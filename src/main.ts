@@ -2,9 +2,11 @@ import { dirname, join } from 'node:path';
 
 import { createPublicClient } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
+import { SOLANA_CHAIN } from '@moor/shielded/bridges';
 
 import { viemBackend } from './chain';
 import { ConfigError, loadConfig } from './config';
+import { hasDeparted, solanaJobs } from './departures';
 import { Directory } from './directory';
 import { Forwarder } from './forwarder';
 import { ListKeeper } from './list/keeper';
@@ -47,6 +49,10 @@ async function main(): Promise<void> {
     log,
     waitingFile: config.pauseFile && join(dirname(config.pauseFile), 'waiting.json'),
     isPaused: () => isPaused(config.pauseFile),
+    departed: (chainId, job) =>
+      config.solanaUrl && chainId === SOLANA_CHAIN
+        ? hasDeparted(solanaJobs(config.solanaUrl), job)
+        : Promise.resolve(false),
   });
   relayer.waiting.start();
   // Only a process started by the agent has a channel to it, and only the agent moves the fee afterwards. Fees quoted

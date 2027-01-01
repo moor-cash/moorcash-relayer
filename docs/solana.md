@@ -176,6 +176,8 @@ key can move its money away between the trial and the block. The rate limit for 
 | `failed`  | Not on chain, and this relayer sends it no more                                                          | `error`, mostly `signature` |
 | `unknown` | It may be on chain and no node can tell. The relayer goes on asking, and it becomes `landed` or `failed` | `error`, mostly `signature` |
 
+A job that hands money to a bridge also has `"departs": true`.
+
 ```json
 {
   "id": "4f0c...",
@@ -323,28 +325,29 @@ WantedBy=multi-user.target
 
 A wrong setting ends the start with exit code 2 and one line that says which.
 
-| Variable                      | Default              | Meaning                                                                                          |
-| ----------------------------- | -------------------- | ------------------------------------------------------------------------------------------------ |
-| `SOLANA_RPC_URL`              | required             | Nodes, comma separated, asked in this order until one answers                                    |
-| `SOLANA_ARCHIVE_URL`          |                      | A node that keeps every transaction. Asked only for old ones that the nodes above have dropped   |
-| `MOOR_SOLANA_PROGRAM`         | required             | The pool's program                                                                               |
-| `MOOR_SOLANA_POOL`            | required             | The pool                                                                                         |
-| `SOLANA_KEY_FILE`             | required             | The relayer's key, as `solana-keygen` writes it: 64 numbers in JSON                              |
-| `SOLANA_MARGIN_BPS`           | `2000`               | What it asks above its cost, in hundredths of a percent                                          |
-| `SOLANA_PRIORITY_FEE`         | `14000`              | Lamports for a place in the block, per transaction                                               |
-| `SOLANA_MIN_BALANCE`          | `20000000`           | Lamports it keeps for the tree's work. With less it takes no payment and no deposit on           |
-| `SOLANA_COIN_BUDGET`          | `200000000`          | Lamports a day it spends on payments whose fee is only in a token that is not listed             |
-| `SOLANA_TOKEN_PRICES`         |                      | Tokens it takes as a fee, as `mint=lamports:units,...`: what so many units are worth in lamports |
-| `SOLANA_TOKEN_PRICES_FILE`    |                      | A file with the same, one per line or comma separated, read every minute. It wins over the above |
-| `SOLANA_TOKEN_PRICES_MAX_AGE` | `86400`              | Seconds after which a file that nobody has written to no longer counts                           |
-| `SOLANA_POOL_LIST`            | Raydium's own        | Where to ask for the pools of a token that is not listed                                         |
-| `SOLANA_HISTORY_FILE`         |                      | Where to keep what it has read of the pool, so a restart does not read it from the node again    |
-| `RELAYER_HOST` / `_PORT`      | `127.0.0.1` / `8790` | Listen address                                                                                   |
-| `RELAYER_RATE_LIMIT`          | `30`                 | Payments and deposits per client per minute                                                      |
-| `RELAYER_READ_RATE_LIMIT`     | `240`                | Other requests per client per minute                                                             |
-| `RELAYER_TRUST_PROXY_HOPS`    | `0`                  | Reverse proxies in front. **Behind a tunnel this is 1**: with 0 all users share one limit        |
-| `RELAYER_LOG_LEVEL`           | `info`               | `debug`, `info`, `warn` or `error`                                                               |
-| `RELAYER_PAUSE_FILE`          |                      | While this file exists, payments and deposits are answered with `paused` (503)                   |
+| Variable                      | Default              | Meaning                                                                                           |
+| ----------------------------- | -------------------- | ------------------------------------------------------------------------------------------------- |
+| `SOLANA_RPC_URL`              | required             | Nodes, comma separated, asked in this order until one answers                                     |
+| `SOLANA_ARCHIVE_URL`          |                      | A node that keeps every transaction. Asked only for old ones that the nodes above have dropped    |
+| `MOOR_SOLANA_PROGRAM`         | required             | The pool's program                                                                                |
+| `MOOR_SOLANA_POOL`            | required             | The pool                                                                                          |
+| `SOLANA_KEY_FILE`             | required             | The relayer's key, as `solana-keygen` writes it: 64 numbers in JSON                               |
+| `SOLANA_MARGIN_BPS`           | `2000`               | What it asks above its cost, in hundredths of a percent                                           |
+| `SOLANA_PRIORITY_FEE`         | `14000`              | Lamports for a place in the block, per transaction                                                |
+| `SOLANA_MIN_BALANCE`          | `20000000`           | Lamports it keeps for the tree's work. With less it takes no payment and no deposit on            |
+| `SOLANA_COIN_BUDGET`          | `200000000`          | Lamports a day it spends on payments whose fee is only in a token that is not listed              |
+| `SOLANA_TOKEN_PRICES`         |                      | Tokens it takes as a fee, as `mint=lamports:units,...`: what so many units are worth in lamports  |
+| `SOLANA_TOKEN_PRICES_FILE`    |                      | A file with the same, one per line or comma separated, read every minute. It wins over the above  |
+| `SOLANA_TOKEN_PRICES_MAX_AGE` | `86400`              | Seconds after which a file that nobody has written to no longer counts                            |
+| `SOLANA_POOL_LIST`            | Raydium's own        | Where to ask for the pools of a token that is not listed                                          |
+| `SOLANA_HISTORY_FILE`         |                      | Where to keep what it has read of the pool, so a restart does not read it from the node again     |
+| `RELAYER_HOST` / `_PORT`      | `127.0.0.1` / `8790` | Listen address                                                                                    |
+| `RELAYER_RATE_LIMIT`          | `30`                 | Payments and deposits per client per minute                                                       |
+| `RELAYER_READ_RATE_LIMIT`     | `240`                | Other requests per client per minute                                                              |
+| `RELAYER_TRUST_PROXY_HOPS`    | `0`                  | Reverse proxies in front. **Behind a tunnel this is 1**: with 0 all users share one limit         |
+| `RELAYER_LOG_LEVEL`           | `info`               | `debug`, `info`, `warn` or `error`                                                                |
+| `RELAYER_EVM_URL`             |                      | The operator's own relayer of the other chains, asked whether a swap that arrives here left there |
+| `RELAYER_PAUSE_FILE`          |                      | While this file exists, payments and deposits are answered with `paused` (503)                    |
 
 The names this relayer had before (`HOST`, `PORT`, `RELAY_RATE_LIMIT`, `READ_RATE_LIMIT`, `TRUST_PROXY_HOPS`) still work
 where the new ones are not set.

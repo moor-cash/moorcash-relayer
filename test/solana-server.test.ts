@@ -13,7 +13,8 @@ import {
   toBase58,
   transferSol,
 } from '@moor/shielded/solana';
-import type { SolanaRpc } from '@moor/shielded/solana';
+import { BRIDGE_SOURCES } from '@moor/shielded/bridges';
+import type { Instruction, SolanaRpc } from '@moor/shielded/solana';
 import { ed25519 } from '@noble/curves/ed25519';
 import { bytesToHex, hexToBytes, zeroAddress } from 'viem';
 import type { Hex } from 'viem';
@@ -131,10 +132,11 @@ describe('what an app reads first', () => {
 
 describe('a transaction of a one-time key', () => {
   const KEY_SECRET = new Uint8Array(32).fill(7);
-  const transaction = (fee: bigint) =>
+  const transaction = (fee: bigint, before: Instruction[] = []) =>
     sponsoredTransaction({
       ...{ secret: KEY_SECRET, payer: relayer.address, blockhash: new Uint8Array(32).fill(3) },
       instructions: [
+        ...before,
         transferSol(bytesToHex(ed25519.getPublicKey(KEY_SECRET)), relayer.address, fee),
       ],
       limits: { units: 10_000 },
@@ -161,6 +163,19 @@ describe('a transaction of a one-time key', () => {
     expect(await low.json()).toMatchObject({
       error: { code: 'fee_too_low', requiredFee: '10000' },
     });
+  });
+
+  it('is told apart when it hands money to a bridge, which the relayer of the other chain asks for', async () => {
+    await listen();
+    const jobAfter = async (before: Instruction[], fee: bigint) => {
+      const answer = await post('sponsor', { transaction: base64(transaction(fee, before)) });
+      const { id } = (await answer.json()) as { id: string };
+      await settled(id);
+      return (await read(`/v1/solana/jobs/${id}`)).json() as Promise<unknown>;
+    };
+    const order = { program: BRIDGE_SOURCES[2]!, accounts: [], data: new Uint8Array(1) };
+    expect(await jobAfter([order], 10_000n)).toMatchObject({ status: 'landed', departs: true });
+    expect(await jobAfter([], 10_001n)).not.toHaveProperty('departs');
   });
 
   it('may be anything a stranger sends', async () => {

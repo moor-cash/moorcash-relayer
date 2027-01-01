@@ -136,6 +136,8 @@ export interface WaitingRequest extends RunRequest {
   waitsFor: {
     /** The job of the transaction that sent the money. */
     job: string;
+    /** The chain it left, when that is not one of this relayer's. */
+    from?: number;
     /** The zero address is the native coin. */
     token: Address;
     amount: bigint;
@@ -375,12 +377,19 @@ function accountRun(value: unknown): AccountRun {
 }
 
 function waitsFor(value: unknown): WaitingRequest['waitsFor'] {
-  const { job, token, amount } = object(value, 'waitsFor', ['job', 'token', 'amount']);
+  const isElsewhere = has(value, 'from');
+  const fields = ['job', 'token', 'amount', ...(isElsewhere ? ['from'] : [])];
+  const { job, token, amount, from } = object(value, 'waitsFor', fields);
+  if (isElsewhere && !(Number.isSafeInteger(from) && Number(from) > 0))
+    throw new ValidationError('waitsFor.from must be a chain id');
   if (typeof job !== 'string' || !/^[0-9a-f]{32}$/.test(job))
     throw new ValidationError('waitsFor.job must be the id of a job');
   const least = uint(amount, 'waitsFor.amount');
   if (least === 0n) throw new ValidationError('waitsFor.amount must not be zero');
-  return { job, token: address(token, 'waitsFor.token'), amount: least };
+  return {
+    ...{ job, token: address(token, 'waitsFor.token'), amount: least },
+    ...(isElsewhere && { from: Number(from) }),
+  };
 }
 
 function has(value: unknown, key: string): boolean {

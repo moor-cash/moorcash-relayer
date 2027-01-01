@@ -187,8 +187,8 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
   return server;
 }
 
-function shown({ id, status, signature, slot, error }: SolanaJob) {
-  return { id, status, signature, slot, error };
+function shown({ id, status, signature, slot, departs, error }: SolanaJob) {
+  return { id, status, signature, slot, departs, error };
 }
 
 function answer(res: ServerResponse, body: unknown) {

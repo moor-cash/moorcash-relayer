@@ -13,6 +13,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { GAS_HEADROOM, RELAY_GAS } from '../src/fee';
 import { createLogger } from '../src/log';
 import { RelayError, Relayer } from '../src/relayer';
+import type { RelayerOptions } from '../src/relayer';
 import { parseRelayRequest } from '../src/validate';
 import {
   CHAIN_ID,
@@ -51,8 +52,9 @@ beforeEach(() => {
   chain.feeQuote = { ...chain.feeQuote, gasPrice: GWEI };
   time = 1_900_000_000_000;
 });
-const open = (waitingFile: string | null = null) =>
+const open = (waitingFile: string | null = null, departed?: RelayerOptions['departed']) =>
   new Relayer({
+    ...(departed && { departed }),
     chains: new Map([
       [CHAIN_ID, { config: { ...chainConfig, accounts: ACCOUNTS }, backend: chain }],
     ]),
@@ -188,6 +190,36 @@ describe('the signed last step of a swap to another chain', () => {
     time += 10_000;
     await relayer.waiting.look();
     expect(new Set(sentRuns())).toEqual(new Set([coin.run.data, native.run.data]));
+  });
+
+  it('is kept for a swap that left another chain, when the relayer there says it sent it', async () => {
+    const asked: [number, string][] = [];
+    const sent = 'ab'.repeat(16);
+    const relayer = open(null, (chainId, job) => {
+      asked.push([chainId, job]);
+      return job === 'ee'.repeat(16)
+        ? Promise.reject(new Error('no answer'))
+        : Promise.resolve(chainId === 101 && job === sent);
+    });
+    const from = async (chainId: number, job: string, salt = '5a') => {
+      const body = await last(job, signed(ARRIVING, PRICE, 2_000_000_000n, salt));
+      return ask(relayer, { ...body, waitsFor: { ...body.waitsFor, from: chainId } });
+    };
+    await expect(from(101, 'cd'.repeat(16))).rejects.toMatchObject({
+      details: { reason: 'no_departure' },
+    });
+    // Nobody can say so now, and the page may ask again.
+    await expect(from(101, 'ee'.repeat(16))).rejects.toMatchObject({ code: 'unavailable' });
+    const { id, status } = await from(101, sent);
+    expect(status).toBe('waiting');
+    arrive(500n);
+    await relayer.waiting.look();
+    expect(chain.sent).toHaveLength(1);
+    expect(relayer.job(id)?.status).not.toBe('waiting');
+    // The other relayer is asked once for all steps of a swap.
+    asked.length = 0;
+    await from(101, sent, '5b');
+    expect(asked).toEqual([]);
   });
 
   it('is kept only for a swap this relayer sent, and not without end', async () => {

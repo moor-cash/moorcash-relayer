@@ -50,6 +50,8 @@ export interface Config {
   privateKey: Hex;
   host: string;
   port: number;
+  /** The same operator's relayer on Solana, asked whether a swap that arrives here left there. */
+  solanaUrl: string | null;
   /** POST /v1/relay requests per client per minute. People on one phone network or office line are one client. */
   relayRateLimit: number;
   /** Carry other relayers' sealed requests (ADR-0050 D2). Needs `registry`, which says who they are. */
@@ -115,7 +117,8 @@ type Env = Record<string, string | undefined>;
  * RELAYER_MIN_DEADLINE_SECONDS, RELAYER_CONFIRMATIONS, RELAYER_LOG_LEVEL, RELAYER_PAUSE_FILE, RELAYER_STATS_PORT,
  * RELAYER_STAKE_DAILY_LIMIT (base units of the stake token, needs RELAYER_PAUSE_FILE and the registry),
  * RELAYER_FORWARD (true unless set to false), RELAYER_FORWARD_RATE_LIMIT, RELAYER_SEALED_RATE_LIMIT,
- * RELAYER_SEALED_RELAY_RATE_LIMIT, and REGISTRY_RPC_URL with REGISTRY_ADDRESS, which carrying requests needs.
+ * RELAYER_SEALED_RELAY_RATE_LIMIT, RELAYER_SOLANA_URL (the operator's own relayer there, for swaps that leave Solana), and
+ * REGISTRY_RPC_URL with REGISTRY_ADDRESS, which carrying requests needs.
  */
 export function loadConfig(env: Env = process.env): Config {
   const chains = loadChains(env);
@@ -137,6 +140,7 @@ export function loadConfig(env: Env = process.env): Config {
     privateKey: readPrivateKey(env),
     host: env.RELAYER_HOST ?? '127.0.0.1',
     port: integer(env.RELAYER_PORT ?? '8080', 'RELAYER_PORT', 0, 65_535),
+    solanaUrl: otherRelayer(env, 'RELAYER_SOLANA_URL'),
     relayRateLimit: integer(env.RELAYER_RATE_LIMIT ?? '30', 'RELAYER_RATE_LIMIT', 1, 10_000),
     readRateLimit: integer(
       env.RELAYER_READ_RATE_LIMIT ?? '120',
@@ -327,6 +331,15 @@ export function logLevel(env: Env): Level {
     throw new ConfigError('RELAYER_LOG_LEVEL must be debug, info, warn or error');
   }
   return level as Level;
+}
+
+/** Where the operator's relayer for the other kind of chain answers; null when there is none. */
+export function otherRelayer(env: Env, name: string): string | null {
+  const value = env[name]?.trim();
+  if (!value) return null;
+  const [url, ...more] = urls(value, name);
+  if (more.length > 0 || !URL.canParse(url!)) throw new ConfigError(`${name} is not a URL`);
+  return url!.replace(/\/+$/, '');
 }
 
 export function urls(value: string, name: string): readonly string[] {

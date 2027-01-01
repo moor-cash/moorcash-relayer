@@ -1,7 +1,15 @@
 import { solanaAddress } from '@moor/shielded/solana';
 import type { SolanaAddress } from '@moor/shielded/solana';
 
-import { ConfigError, integer, logLevel, required, secretFile, urls } from '../config';
+import {
+  ConfigError,
+  integer,
+  logLevel,
+  otherRelayer,
+  required,
+  secretFile,
+  urls,
+} from '../config';
 import type { Level } from '../log';
 import { pricesFrom } from './prices';
 import type { PriceList } from './prices';
@@ -36,6 +44,8 @@ export interface SolanaConfig {
   trustProxyHops: number;
   logLevel: Level;
   pauseFile: string | null;
+  /** The same operator's relayer of the other chains, asked whether a swap that arrives here left there. */
+  evmUrl: string | null;
   historyFile: string | null;
 }
 
@@ -60,7 +70,8 @@ const READS_PER_MINUTE = '240';
  *   SOLANA_COIN_BUDGET=200000000                lamports a day for payments that bring only a coin that is not listed
  *
  * and, as for the relayer of the other chains, RELAYER_HOST, RELAYER_PORT, RELAYER_RATE_LIMIT,
- * RELAYER_READ_RATE_LIMIT, RELAYER_TRUST_PROXY_HOPS, RELAYER_LOG_LEVEL and RELAYER_PAUSE_FILE. The names this one had
+ * RELAYER_READ_RATE_LIMIT, RELAYER_TRUST_PROXY_HOPS, RELAYER_LOG_LEVEL and RELAYER_PAUSE_FILE. RELAYER_EVM_URL is the
+ * operator's own relayer of those chains, for swaps that arrive here. The names this one had
  * before (HOST, PORT, RELAY_RATE_LIMIT, READ_RATE_LIMIT, TRUST_PROXY_HOPS) are read where those are missing.
  */
 export function loadSolanaConfig(env: Env = process.env): SolanaConfig {
@@ -107,6 +118,7 @@ export function loadSolanaConfig(env: Env = process.env): SolanaConfig {
     trustProxyHops: count('RELAYER_TRUST_PROXY_HOPS', 'TRUST_PROXY_HOPS', '0', 0, 8),
     logLevel: logLevel(env),
     pauseFile: env.RELAYER_PAUSE_FILE?.trim() || null,
+    evmUrl: otherRelayer(env, 'RELAYER_EVM_URL'),
     historyFile: env.SOLANA_HISTORY_FILE?.trim() || null,
   };
 }

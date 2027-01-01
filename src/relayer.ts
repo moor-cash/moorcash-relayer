@@ -108,6 +108,8 @@ export interface RelayerOptions {
   /** Where signed steps that wait for their money are kept across a restart. */
   waitingFile?: string | null;
   isPaused?: () => boolean;
+  /** Whether the operator's relayer for another chain sent a swap from there. Without it no such swap is finished here. */
+  departed?: (chainId: number, job: string) => Promise<boolean>;
 }
 
 /** An answer several checks can use: the one on its way, and a moment later still the one that came. */
@@ -155,7 +157,8 @@ export class Relayer {
       log: options.log,
       send: (request) => this.relay(request),
       statusOf: (job) => this.jobs.get(job)?.status,
-      isDeparture: (id) => {
+      isDeparture: async (id, from) => {
+        if (from !== undefined) return (await options.departed?.(from, id)) ?? false;
         const job = this.jobs.get(id);
         return job?.departs === true && job.status !== 'failed';
       },
@@ -207,7 +210,9 @@ export class Relayer {
 
   job(
     id: string,
-  ): Pick<Job, 'id' | 'status' | 'txHash' | 'blockNumber' | 'code' | 'reason'> | undefined {
+  ):
+    | Pick<Job, 'id' | 'status' | 'txHash' | 'blockNumber' | 'departs' | 'code' | 'reason'>
+    | undefined {
     this.sweep();
     const step = this.waiting.find(id);
     if (!step) return this.jobs.get(id);
@@ -230,7 +235,7 @@ export class Relayer {
     const { config } = chain;
     if ('pool' in request) this.assertServed(request, config);
     if (request.run) this.assertPaid(request.run, chain);
-    if ('waitsFor' in request) return { ...this.waiting.add(request), status: 'waiting' };
+    if ('waitsFor' in request) return { ...(await this.waiting.add(request)), status: 'waiting' };
 
     // The transaction itself, without the limits this relayer adds: they follow prices and would tell a retry apart.
     const calldataHash = keccak256(

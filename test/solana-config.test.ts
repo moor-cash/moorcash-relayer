@@ -49,6 +49,7 @@ describe('the settings', () => {
       trustProxyHops: 0,
       logLevel: 'info',
       pauseFile: null,
+      evmUrl: null,
       historyFile: null,
       archiveUrl: null,
       poolList: 'https://api-v3.raydium.io',
@@ -57,6 +58,14 @@ describe('the settings', () => {
     for (const name of Object.keys(settings)) {
       expect(() => load({ [name]: '' }), name).toThrow(ConfigError);
     }
+  });
+
+  it('name the relayer of the other chains, if there is one', () => {
+    const at = (value: string) => load({ RELAYER_EVM_URL: value }).evmUrl;
+    expect(at('http://relayer:8080/')).toBe('http://relayer:8080');
+    expect(at(' ')).toBeNull();
+    for (const wrong of ['relayer:8080', 'http://', 'http://a,http://b'])
+      expect(() => at(wrong), wrong).toThrow(ConfigError);
   });
 
   it('go by the names of the other relayer, and still by the ones this one had', () => {

@@ -52,8 +52,11 @@ export interface WaitingOptions {
   /** Sends a step like any other order of an account, or refuses it. */
   send: (request: RunRequest) => Promise<{ id: string }>;
   statusOf: (job: string) => string | undefined;
-  /** Whether the job is a swap to another chain that this relayer sent and that has not failed. */
-  isDeparture: (job: string) => boolean;
+  /**
+   * Whether the job is a swap to another chain that has not failed: one this relayer sent, or the operator's other one,
+   * which serves the chain `from`. Rejects when that one does not answer.
+   */
+  isDeparture: (job: string, from?: number) => Promise<boolean>;
   held: (chainId: number, owner: Address, token: Address) => Promise<bigint>;
   isPaused: () => boolean;
 }
@@ -83,16 +86,18 @@ export class WaitingSteps {
     clearTimeout(this.timer);
   }
 
-  add(request: WaitingRequest): { id: string } {
+  async add(request: WaitingRequest): Promise<{ id: string }> {
     const { waitsFor, run } = request;
-    const known = [...this.all.values()].find((w) => w.request.run.data === run.data);
-    if (known) return { id: known.id };
-    if (!this.options.isDeparture(waitsFor.job)) {
-      throw new RelayError('unsupported_transaction', 'this relayer sent no such swap', {
-        reason: 'no_departure',
-      });
-    }
-    const beside = [...this.all.values()].filter((w) => w.request.waitsFor.job === waitsFor.job);
+    const known = () => [...this.all.values()].find((w) => w.request.run.data === run.data);
+    const ofSameSwap = () =>
+      [...this.all.values()].filter(
+        ({ request: { waitsFor: other } }) =>
+          other.job === waitsFor.job && other.from === waitsFor.from,
+      );
+    if (!known() && ofSameSwap().length === 0) await this.assertDeparted(waitsFor);
+    const same = known();
+    if (same) return { id: same.id };
+    const beside = ofSameSwap();
     if (beside.length >= MAX_PER_DEPARTURE) {
       throw new RelayError('unsupported_transaction', 'this swap has enough steps waiting', {
         reason: 'too_many',
@@ -104,6 +109,17 @@ export class WaitingSteps {
     this.take(id, this.options.now(), request);
     this.write();
     return { id };
+  }
+
+  private async assertDeparted({ job, from }: WaitingRequest['waitsFor']): Promise<void> {
+    const isOne = await this.options.isDeparture(job, from).catch(() => {
+      throw new RelayError('unavailable', 'the relayer that sent the swap does not answer');
+    });
+    if (!isOne) {
+      throw new RelayError('unsupported_transaction', 'this relayer sent no such swap', {
+        reason: 'no_departure',
+      });
+    }
   }
 
   /** The job a step became, or that it still waits. */

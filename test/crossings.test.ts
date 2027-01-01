@@ -17,6 +17,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import type { ChainConfig } from '../src/config';
 import { GAS_HEADROOM, RELAY_GAS } from '../src/fee';
+import { evmJobs, hasDeparted } from '../src/departures';
 import { createLogger } from '../src/log';
 import { Relayer } from '../src/relayer';
 import { createRelayServer } from '../src/server';
@@ -143,6 +144,9 @@ describe('an order of a one-time account', () => {
     const options = { allowHttp: true };
     const id = await leaveStep({ url }, step, options);
     expect(await stepState({ url }, id, options)).toEqual({ status: 'waiting' });
+    // What the operator's relayer on Solana asks for before it keeps the step for an arrival there.
+    expect(await hasDeparted(evmJobs(url), job)).toBe(true);
+    expect(await hasDeparted(evmJobs(url), id)).toBe(false);
   });
 
   it('is refused for a fee that is somebody else’s, or none', async () => {
