@@ -273,7 +273,7 @@ export class FakeNode implements Partial<SolanaRpc> {
       this.history.set(record, [{ signature: 'later', slot: slot + 1, err: 'x' }, seen]);
     }
     const inner = [{ program: PROGRAM, data: recordOf(notes) }];
-    this.transactions.set(signature, { slot, err: null, fee: 5_000n, inner });
+    this.transactions.set(signature, { slot, err: null, fee: 5_000n, signers: [], inner });
   }
 
   /** An envelope as the program keeps it. */
