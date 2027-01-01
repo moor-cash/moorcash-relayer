@@ -7,8 +7,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  SYSTEM_PROGRAM,
   SolanaNodeError,
   SolanaRpcError,
+  advanceNonce,
+  fromBase58,
   sponsoredTransaction,
   toBase58,
   transferSol,
@@ -23,12 +26,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLogger } from '../src/log';
 import type { History } from '../src/solana/history';
 import { SolanaRelayer } from '../src/solana/relayer';
+import type { SolanaRelayerOptions } from '../src/solana/relayer';
 import { createSolanaServer } from '../src/solana/server';
 import type { SolanaServerOptions } from '../src/solana/server';
 import samples from './fixtures/solana.json';
 import {
   FakeNode,
   NOW,
+  NonceNode,
   USDC,
   another,
   changed,
@@ -42,6 +47,8 @@ import {
 
 /** The web interface of the Solana relayer: whatever strangers send it, who they are, and what it tells and logs. */
 
+const KEY_SECRET = new Uint8Array(32).fill(7);
+const KEY = bytesToHex(ed25519.getPublicKey(KEY_SECRET));
 type Page = ReturnType<History['page']>;
 const PLENTY = 1_000_000;
 const PLENTY_OF_LAMPORTS = 10_000_000n;
@@ -55,7 +62,10 @@ let url: string;
 
 const noHistory = () => ({ page: (_from: number) => ({ records: [], next: null }) as Page });
 
-async function listen(options: Partial<SolanaServerOptions> = {}) {
+async function listen(
+  options: Partial<SolanaServerOptions> = {},
+  more: Partial<SolanaRelayerOptions> = {},
+) {
   const log = createLogger('debug', (line) => logged.push(line));
   relayer = new SolanaRelayer({
     rpc: node as unknown as SolanaRpc,
@@ -69,6 +79,7 @@ async function listen(options: Partial<SolanaServerOptions> = {}) {
     log,
     now: () => clock,
     retryMs: 1,
+    ...more,
   });
   server = createSolanaServer({
     relayer,
@@ -131,14 +142,10 @@ describe('what an app reads first', () => {
 });
 
 describe('a transaction of a one-time key', () => {
-  const KEY_SECRET = new Uint8Array(32).fill(7);
   const transaction = (fee: bigint, before: Instruction[] = []) =>
     sponsoredTransaction({
       ...{ secret: KEY_SECRET, payer: relayer.address, blockhash: new Uint8Array(32).fill(3) },
-      instructions: [
-        ...before,
-        transferSol(bytesToHex(ed25519.getPublicKey(KEY_SECRET)), relayer.address, fee),
-      ],
+      instructions: [...before, transferSol(KEY, relayer.address, fee)],
       limits: { units: 10_000 },
     });
   const base64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
@@ -188,6 +195,69 @@ describe('a transaction of a one-time key', () => {
       expect(await codeOf(answer)).toBe('bad_request');
     }
     expect(node.sent).toEqual([]);
+  });
+});
+
+describe('a deposit whose money is still on its way', () => {
+  const JOB = 'ab'.repeat(16);
+  const from = 8453;
+  const isOne = (chain: number, job: string) => Promise.resolve(chain === from && job === JOB);
+  const waitsFor = { account: toBase58(KEY), amount: '50' };
+  const base64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
+  const signedWith = ({ nonce, value }: { nonce: string; value: string }) =>
+    base64(
+      sponsoredTransaction({
+        ...{ secret: KEY_SECRET, payer: relayer.address, limits: { units: 9_000 } },
+        blockhash: hexToBytes(fromBase58(value)),
+        instructions: [
+          advanceNonce(fromBase58(nonce), relayer.address),
+          transferSol(KEY, relayer.address, 10_000n),
+        ],
+      }),
+    );
+  const lent = async () =>
+    (await (await post('nonce', { from, job: JOB })).json()) as { nonce: string; value: string };
+  beforeEach(() => {
+    node = new NonceNode();
+  });
+
+  it('is signed with a nonce of the relayer, and followed like any other', async () => {
+    await listen({}, { departed: isOne });
+    const nonce = await lent();
+    const left = await post('sponsor', { transaction: signedWith(nonce), ...nonce, waitsFor });
+    const { id, status } = (await left.json()) as { id: string; status: string };
+    expect(status).toBe('waiting');
+    expect(await (await read(`/v1/solana/jobs/${id}`)).json()).toEqual({ id, status: 'waiting' });
+    node.present.set(KEY, { lamports: 50n, owner: SYSTEM_PROGRAM, data: new Uint8Array(0) });
+    await relayer.waiting.look();
+    await settled(id);
+    expect(await (await read(`/v1/solana/jobs/${id}`)).json()).toMatchObject({ status: 'landed' });
+  });
+
+  it('is nothing for swaps nobody has seen leave, or for half a request', async () => {
+    await listen({}, { departed: isOne });
+    const other = await post('nonce', { from, job: 'cd'.repeat(16) });
+    expect(((await other.json()) as { error: { reason: string } }).error.reason).toBe(
+      'no_departure',
+    );
+    const junk = [{}, { job: 7 }, { job: 'x' }, { from: '8453', job: JOB }, { from: -1, job: JOB }];
+    for (const body of junk) expect(await codeOf(await post('nonce', body))).toBe('bad_request');
+    const nonce = await lent();
+    const whole = { transaction: signedWith(nonce), nonce: nonce.nonce, waitsFor };
+    const { account } = waitsFor;
+    for (const change of [
+      { nonce: undefined },
+      { nonce: 'x' },
+      { waitsFor: undefined },
+      { waitsFor: { account } },
+      { waitsFor: { account, amount: '0' } },
+      { waitsFor: { account, amount: '18446744073709551616' } },
+      { waitsFor: { account: 'x', amount: '5' } },
+    ]) {
+      expect(await codeOf(await post('sponsor', { ...whole, ...change }))).toBe('bad_request');
+    }
+    await relayer.waiting.look();
+    expect(node.own).toHaveLength(1);
   });
 });
 
@@ -415,7 +485,7 @@ describe('the operator', () => {
     await listen({ pauseFile });
     const { id } = (await (await post('relay', withdrawal())).json()) as { id: string };
     writeFileSync(pauseFile, '');
-    for (const path of ['relay', 'deposit', 'sponsor']) {
+    for (const path of ['relay', 'deposit', 'sponsor', 'nonce']) {
       const answer = await post(path, withdrawal());
       expect(answer.status).toBe(503);
       expect(await codeOf(answer)).toBe('paused');

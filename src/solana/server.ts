@@ -9,7 +9,7 @@ import {
   toBase58,
 } from '@moor/shielded/solana';
 import type { SolanaAddress } from '@moor/shielded/solana';
-import { hexToBytes, zeroAddress } from 'viem';
+import { bytesToHex, hexToBytes, zeroAddress } from 'viem';
 
 import type { Logger } from '../log';
 import { isPaused } from '../pause';
@@ -20,6 +20,7 @@ import type { Coin } from './coins';
 import type { SolanaFees } from './fees';
 import type { History } from './history';
 import type { DepositRequest, SolanaJob, SolanaRelayRequest, SolanaRelayer } from './relayer';
+import type { Departure, WaitingDeposit } from './waiting';
 
 export interface SolanaServerOptions {
   relayer: SolanaRelayer;
@@ -47,6 +48,8 @@ const MAX_BODY_BYTES = 32_768;
 const MAX_PATH = 200;
 const PREFIX = '/v1/solana';
 const JOB = new RegExp(`^${PREFIX}/jobs/([0-9a-f]{32})$`);
+const JOB_ID = /^[0-9a-f]{32}$/;
+const MAX_U64 = 2n ** 64n - 1n;
 const TOKEN = new RegExp(`^${PREFIX}/tokens/([1-9A-HJ-NP-Za-km-z]{32,44})$`);
 
 const HEADERS = {
@@ -93,7 +96,15 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
     if (path === `${PREFIX}/relay`)
       return shown(await relayer.relay(relayRequest(await json(req)), client));
     if (path === `${PREFIX}/sponsor`) {
-      return shown(await relayer.sponsor(transactionOf(await json(req))));
+      const body = await json(req);
+      if (body.nonce === undefined && body.waitsFor === undefined)
+        return shown(await relayer.sponsor(transactionOf(body)));
+      const { id } = relayer.waiting.add(waitingDeposit(body));
+      return { id, status: 'waiting' };
+    }
+    if (path === `${PREFIX}/nonce`) {
+      const { nonce, value } = await relayer.waiting.lend(departureOf(await json(req)));
+      return { nonce: toBase58(nonce), value: toBase58(bytesToHex(value)) };
     }
     if (path === `${PREFIX}/deposit`) {
       const body = await json(req);
@@ -281,6 +292,28 @@ function relayRequest(body: Record<string, unknown>): SolanaRelayRequest {
     }),
     ...(tokenProgram !== undefined && { tokenProgram: addressOf(tokenProgram) }),
     ...(tokenProgramOut !== undefined && { tokenProgramOut: addressOf(tokenProgramOut) }),
+  };
+}
+
+/** The swap whose last step is to be signed ahead. */
+function departureOf({ from, job }: Record<string, unknown>): Departure {
+  if (typeof job !== 'string' || !JOB_ID.test(job))
+    throw new RelayError('bad_request', 'job is the id of a job');
+  if (from === undefined) return { job };
+  if (!Number.isSafeInteger(from) || Number(from) <= 0)
+    throw new RelayError('bad_request', 'from is the number of a chain');
+  return { from: Number(from), job };
+}
+
+function waitingDeposit(body: Record<string, unknown>): WaitingDeposit {
+  const { account, amount } = (body.waitsFor ?? {}) as Record<string, unknown>;
+  const least = typeof amount === 'string' && /^\d{1,20}$/.test(amount) ? BigInt(amount) : 0n;
+  if (least === 0n || least > MAX_U64)
+    throw new RelayError('bad_request', 'waitsFor.amount is what has to be there, in units');
+  return {
+    nonce: addressOf(body.nonce),
+    transaction: transactionOf(body),
+    waitsFor: { account: addressOf(account), amount: least },
   };
 }
 

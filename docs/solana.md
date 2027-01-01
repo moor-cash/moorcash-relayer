@@ -167,10 +167,49 @@ One transaction of a key is on its way at a time (`conflict`). A key whose trans
 before the next one (`rate_limited`, `failed_before`). Each of those costs the relayer its signatures and the priority fee: a
 key can move its money away between the trial and the block. The rate limit for each client is what bounds that.
 
+### The last step of a swap, signed ahead
+
+An ordinary transaction is good for about a minute, and money from another chain can take longer. So the last step of a
+swap goes by a nonce account of this relayer's: it stays good until the relayer sends it, and nobody has to keep a page open.
+
+`POST /v1/solana/nonce` lends one for three minutes:
+
+```json
+{ "from": 8453, "job": "5f0c1c8e9b7a4d2e8f6a1b3c4d5e6f70" }
+```
+
+`job` is what the operator's relayer of the chain `from` called the transaction that sent the money; without `from` it is a
+sponsored one of this relayer that handed money to a bridge. Each swap gets two at most (`too_many`), and one that did not
+leave gets none (`no_departure`). The answer has the account and the value it holds, both in base58:
+
+```json
+{ "nonce": "9SENqjPB...", "value": "4vJ9JU1b..." }
+```
+
+The key signs a transaction that names `value` instead of a recent blockhash, and whose first instruction advances `nonce`
+with the relayer as its authority. It goes to `POST /v1/solana/sponsor` with what it waits for:
+
+```json
+{
+  "transaction": "gQIAAA...",
+  "nonce": "9SENqjPB...",
+  "waitsFor": { "account": "7Yp3...", "amount": "78708647" }
+}
+```
+
+`account` is the key itself for SOL, or its account of a token. The answer is an `id` with the `status` `waiting`. Once
+`amount` is there, the transaction is sent under the rules above. Up to four with the same nonce may be handed in, signed
+by the same key for a rising fee: the first that pays for the moment goes, and the others can never land after it.
+
+The relayer keeps them for eight days. It has fifty of these accounts at most, each made when it is first needed and worth
+about 0.0015 SOL. With all of them in use, a swap that has waited longer than half an hour makes room for a new one. Where
+`RELAYER_PAUSE_FILE` is set they are kept beside it in `solana-waiting.json` and outlive a restart.
+
 ## GET /v1/solana/jobs/:id
 
 | `status`  | Meaning                                                                                                  | More fields                 |
 | --------- | -------------------------------------------------------------------------------------------------------- | --------------------------- |
+| `waiting` | Kept until its money is there                                                                            |                             |
 | `sending` | On its way. Ask again in a second                                                                        | `signature`                 |
 | `landed`  | On chain                                                                                                 | `signature`, `slot`         |
 | `failed`  | Not on chain, and this relayer sends it no more                                                          | `error`, mostly `signature` |

@@ -1,3 +1,4 @@
+import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { solanaChain } from '@moor/shielded';
@@ -14,8 +15,10 @@ import { LISTED_TOKENS } from '@moor/shielded/solana-tokens';
 import { zeroAddress } from 'viem';
 
 import { ConfigError } from '../config';
+import { evmJobs, hasDeparted } from '../departures';
 import { createLogger } from '../log';
 import type { Logger } from '../log';
+import { isPaused } from '../pause';
 import { Coins } from './coins';
 import { loadSolanaConfig } from './config';
 import type { SolanaConfig } from './config';
@@ -78,6 +81,7 @@ async function main(): Promise<void> {
     holder: (): SolanaAddress => relayer.address,
     budget: config.coinBudget,
   });
+  const { evmUrl } = config;
   const relayer: SolanaRelayer = new SolanaRelayer({
     rpc,
     pool,
@@ -93,10 +97,14 @@ async function main(): Promise<void> {
     checkProof: proofCheck(state),
     // Only where there are pools to go through.
     middles: market.mints.length > 0 ? [WRAPPED_SOL, LISTED_TOKENS[0]!.mint] : [],
+    ...(evmUrl && { departed: (_from, job) => hasDeparted(evmJobs(evmUrl), job) }),
+    waitingFile: config.pauseFile && join(dirname(config.pauseFile), 'solana-waiting.json'),
+    isPaused: () => isPaused(config.pauseFile),
     log,
   });
   // Envelopes from before a restart are found now rather than by the first person who needs one.
   await relayer.closeOld();
+  relayer.waiting.start();
   const history = new History({
     open: (options) => {
       const { chainId, domain } = state;
@@ -142,6 +150,7 @@ async function main(): Promise<void> {
   // A payment on its way lands without this process, and is looked for on the chain when it is posted again.
   const stop = (signal: string) => {
     log.info('stopping', { signal });
+    relayer.waiting.stop();
     server.close(() => process.exit(0));
     server.closeIdleConnections();
     setTimeout(() => process.exit(0), 5_000).unref();

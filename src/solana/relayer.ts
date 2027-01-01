@@ -47,6 +47,7 @@ import { Sender } from './sender';
 import { Sponsor } from './sponsor';
 import type { Blockhash } from './sender';
 import { Tree } from './tree';
+import { WaitingDeposits } from './waiting';
 
 export interface SolanaRelayerOptions {
   rpc: SolanaRpc;
@@ -70,6 +71,11 @@ export interface SolanaRelayerOptions {
   risk?: (mint: SolanaAddress, lamports: bigint) => boolean;
   /** Tokens it keeps an account for, so that swaps can go through them. */
   middles?: readonly SolanaAddress[];
+  /** Whether a swap left the chain `from` through the operator's other relayer. Without it none is believed to have. */
+  departed?: (from: number, job: string) => Promise<boolean>;
+  /** Where deposits are kept whose money is still on its way; without it they end with the process. */
+  waitingFile?: string | null;
+  isPaused?: () => boolean;
   log: Logger;
   now?: () => number;
   /** The pause before asking a node again that refused while notes wait for their root. */
@@ -87,10 +93,10 @@ export interface SolanaRelayRequest {
 export interface SolanaJob {
   id: string;
   /**
-   * `unknown`: no node could tell yet whether it is on chain. The relayer keeps asking, so it becomes `landed` or
+   * `waiting`: kept until its money is there. `unknown`: no node could tell yet whether it is on chain. The relayer keeps asking, so it becomes `landed` or
    * `failed` later.
    */
-  status: 'sending' | 'landed' | 'failed' | 'unknown';
+  status: 'waiting' | 'sending' | 'landed' | 'failed' | 'unknown';
   /** Of the relayer's transaction, which may be from before it was started again. */
   signature?: string;
   slot?: number;
@@ -181,6 +187,8 @@ export class SolanaRelayer {
   private readonly failures: Failures;
   private readonly sender: Sender;
   private readonly envelopes: Envelopes;
+  /** Deposits of swaps that are still on their way here. */
+  readonly waiting: WaitingDeposits;
   private readonly sponsored: Sponsor;
   private readonly now: () => number;
   private readonly prices: Fees;
@@ -208,6 +216,21 @@ export class SolanaRelayer {
       risk: options.risk ?? (() => true),
       programs: new Set([...BRIDGE_SOURCES, ...VENUE_PROGRAMS, options.pool.ref.program]),
       bridges: new Set(BRIDGE_SOURCES),
+    });
+    const { departed = () => Promise.resolve(false) } = options;
+    this.waiting = new WaitingDeposits({
+      ...shared,
+      prices: this.prices,
+      file: options.waitingFile ?? null,
+      requireFunds: (lamports) => this.requireFunds(lamports),
+      hasDeparted: ({ from, job }) => {
+        if (from !== undefined) return departed(from, job);
+        const own = this.sponsored.job(job);
+        return Promise.resolve(own?.departs === true && own.status !== 'failed');
+      },
+      check: (transaction, nonce) => this.sponsored.check(transaction, nonce),
+      send: (transaction, nonce) => this.sponsored.sendKept(transaction, nonce),
+      isPaused: options.isPaused ?? (() => false),
     });
     this.tree = new Tree({ ...shared, retryMs: options.retryMs ?? 1_000 });
     this.between = new Middles({
@@ -243,7 +266,7 @@ export class SolanaRelayer {
   }
 
   job(id: string): SolanaJob | undefined {
-    return this.jobs.get(id)?.job ?? this.sponsored.job(id);
+    return this.jobs.get(id)?.job ?? this.sponsored.job(id) ?? this.waiting.job(id);
   }
 
   /**

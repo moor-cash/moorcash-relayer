@@ -4,6 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import {
   TransactionExpiredError,
   TransactionFailedError,
+  advanceNonce,
   createTokenAccount,
   messageOf,
   readMessage,
@@ -39,6 +40,12 @@ export interface SponsorOptions {
   bridges: ReadonlySet<SolanaAddress>;
   /** Whether a fee in this token may stand for so many lamports. */
   risk: (mint: SolanaAddress, lamports: bigint) => boolean;
+}
+
+/** A nonce account of the relayer's, and the value it has now. */
+export interface Nonce {
+  nonce: SolanaAddress;
+  value: Uint8Array;
 }
 
 interface Sponsored {
@@ -83,7 +90,7 @@ export class Sponsor {
 
   /** Signs the transaction and sends it. An error means that nothing was sent. */
   send(transaction: Uint8Array): Promise<SolanaJob> {
-    const digest = createHash('sha256').update(transaction).digest('hex');
+    const digest = digestOf(transaction);
     const known = this.answers.get(digest);
     if (known) return known;
     const answer = this.sendNew(transaction, digest);
@@ -92,9 +99,28 @@ export class Sponsor {
     return answer;
   }
 
-  private async sendNew(transaction: Uint8Array, digest: string): Promise<SolanaJob> {
+  /**
+   * The same for one signed with a nonce this relayer keeps. Only its keeper may call this: to anybody else a transaction
+   * that never runs out would be a way to have it paid for when it suits them.
+   */
+  sendKept(transaction: Uint8Array, nonce: Nonce): Promise<SolanaJob> {
+    return this.sendNew(transaction, digestOf(transaction), nonce);
+  }
+
+  /** Whose it is. Throws when it is none of a key's, or asks for more than the relayer pays. */
+  check(transaction: Uint8Array, nonce: Nonce): SolanaAddress {
+    const { message, key } = this.read(transaction, nonce);
+    booksOf(message, this.options.programs);
+    return key;
+  }
+
+  private async sendNew(
+    transaction: Uint8Array,
+    digest: string,
+    nonce?: Nonce,
+  ): Promise<SolanaJob> {
     const { rpc, sender, prices, requireFunds, bridges, log } = this.options;
-    const { message, key } = this.read(transaction);
+    const { message, key } = this.read(transaction, nonce);
     const books = booksOf(message, this.options.programs);
     if (this.busy.has(key)) {
       throw new RelayError('conflict', 'a transaction of the same key is on its way');
@@ -140,7 +166,10 @@ export class Sponsor {
   }
 
   /** The transaction in words, once it is certain that the key wrote it and that this relayer is to pay. */
-  private read(transaction: Uint8Array): { message: ReadMessage; key: SolanaAddress } {
+  private read(
+    transaction: Uint8Array,
+    nonce?: Nonce,
+  ): { message: ReadMessage; key: SolanaAddress } {
     try {
       const bytes = messageOf(transaction);
       const message = readMessage(bytes);
@@ -151,7 +180,7 @@ export class Sponsor {
       }
       if (!ed25519.verify(signature, bytes, hexToBytes(key)))
         throw new Error('the key did not sign');
-      return { message, key };
+      return { message: nonce ? withoutNonce(message, nonce, payer) : message, key };
     } catch {
       throw new RelayError('bad_request', 'this is no transaction of a key that this relayer pays');
     }
@@ -237,6 +266,25 @@ export class Sponsor {
     }
     this.jobs.set(sponsored.job.id, sponsored);
   }
+}
+
+const digestOf = (transaction: Uint8Array) =>
+  createHash('sha256').update(transaction).digest('hex');
+
+/** The message without its first instruction, once that is seen to move on this nonce and nothing else. */
+function withoutNonce(
+  { instructions: [first, ...instructions], ...message }: ReadMessage,
+  { nonce, value }: Nonce,
+  owner: SolanaAddress,
+): ReadMessage {
+  const wanted = advanceNonce(nonce, owner);
+  const isIt =
+    first?.program === wanted.program &&
+    Buffer.from(first.data).equals(wanted.data) &&
+    first.accounts.map((a) => a.address).join() === wanted.accounts.map((a) => a.address).join() &&
+    Buffer.from(message.blockhash).equals(value);
+  if (!isIt) throw new Error('it does not go by this nonce');
+  return { ...message, instructions };
 }
 
 const tooLow = (requiredFee: bigint) =>

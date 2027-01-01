@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url';
 
 import {
   PoolAccounts,
+  SYSTEM_PROGRAM,
   SolanaNodeError,
   SolanaRpcError,
   TOKEN_PROGRAM,
@@ -18,6 +19,8 @@ import {
   firstSignature,
   fromBase58,
   keyBytes,
+  messageOf,
+  readMessage,
   signatureText,
   toBase58,
 } from '@moor/shielded/solana';
@@ -300,6 +303,33 @@ export class FakeNode implements Partial<SolanaRpc> {
     ]);
     return { lamports: 1n, owner: PROGRAM, data };
   }
+}
+
+/** A node that also knows nonce accounts: one is made, and moves on with every transaction that names it. */
+export class NonceNode extends FakeNode {
+  private step = 0;
+  private fresh = () => new Uint8Array(32).fill(100 + ++this.step);
+  private write(address: SolanaAddress, owner: Uint8Array) {
+    const head = Uint8Array.of(1, 0, 0, 0, 1, 0, 0, 0);
+    const data = Uint8Array.from([...head, ...owner, ...this.fresh(), ...littleU64(5_000)]);
+    this.present.set(address, { lamports: 1_000n + 80n * 10n, owner: SYSTEM_PROGRAM, data });
+  }
+  /** What a transaction ends with on chain although its trial went well. */
+  fails = false;
+  /** Takes transactions and loses them. */
+  loses = false;
+
+  override send = async (transaction: Uint8Array) => {
+    this.sent.push(transaction);
+    this.outcome = this.loses ? 'never' : this.fails ? 'fails' : 'lands';
+    if (this.loses) return Promise.resolve('');
+    for (const { program, accounts, data } of readMessage(messageOf(transaction)).instructions) {
+      if (program !== SYSTEM_PROGRAM) continue;
+      if (data[0] === 6) this.write(accounts[0]!.address, data.slice(4));
+      if (data[0] === 4) this.write(accounts[0]!.address, hexToBytes(accounts[2]!.address));
+    }
+    return Promise.resolve(bytesToHex(transaction).slice(0, 20));
+  };
 }
 
 /** What the program writes down about a payment, as `decodeRecord` reads it. */
