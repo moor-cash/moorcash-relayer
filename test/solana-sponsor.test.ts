@@ -9,6 +9,9 @@ import {
   depositInstructions,
   messageOf,
   orderInstructions,
+  payersCost,
+  readMessage,
+  saleInstructions,
   sponsoredTransaction,
   toBase58,
   tokenAccountOf,
@@ -20,6 +23,7 @@ import { bytesToHex, zeroAddress } from 'viem';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createLogger } from '../src/log';
+import { booksOf } from '../src/solana/books';
 import { SolanaRelayer } from '../src/solana/relayer';
 import { FakeNode, NOW, USDC, samplePool } from './solana-node';
 
@@ -79,6 +83,63 @@ const order = (fee: bigint, more: Instruction[] = [bridge]) =>
   });
 const settled = (id: string, status: string) =>
   vi.waitFor(() => expect(relayer.job(id)?.status).toBe(status), { timeout: 3_000 });
+
+describe('what the library says a transaction costs its payer', () => {
+  const rent = 754_475n;
+  const coin = { mint: USDC, decimals: 6 };
+  const sol = { mint: zeroAddress, decimals: 9 };
+  const call = {
+    program: PROGRAM,
+    accounts: [{ address: KEY, signer: true }],
+    data: new Uint8Array(9),
+  };
+  const route = {
+    program: PROGRAM,
+    accounts: call.accounts.map((a) => ({ writable: false, ...a })),
+    data: call.data,
+  };
+  const payer = someone(3);
+  const base = { key: KEY, payer, fee: 0n };
+  const order = (lent: bigint) =>
+    orderInstructions({
+      ...{ ...base, token: coin, held: 9n },
+      order: [createTokenAccount(payer, PROGRAM, USDC), transferSol(payer, KEY, lent), call],
+    });
+  const sale = (token: typeof coin, middle?: SolanaAddress) =>
+    saleInstructions({
+      ...{ ...base, token, amount: 5n, into: coin, minimum: 4n, route },
+      ...(middle && { middle }),
+    });
+
+  it.each([
+    ['a sale of a token', sale({ mint: someone(5), decimals: 6 })],
+    ['a sale of SOL', sale(sol)],
+    ['a sale through a third coin', sale({ mint: someone(5), decimals: 6 }, someone(6))],
+    ['an order', order(17_000_000n)],
+    [
+      'a deposit of a token',
+      depositInstructions({
+        ...{ ...base, token: coin, held: 9n, lent: 988_800n, spent: 988_800n, deposit: call },
+      }),
+    ],
+    [
+      'a deposit of SOL',
+      depositInstructions({ ...base, token: sol, held: 9n, lent: 0n, spent: 9n, deposit: call }),
+    ],
+  ])('is what the relayer finds for %s', (_, instructions) => {
+    const limits = { units: 1_000, priorityFee: 14_000n };
+    const transaction = sponsoredTransaction({
+      ...{ secret: KEY_SECRET, payer, instructions, limits, blockhash: new Uint8Array(32) },
+    });
+    const { fees, lent, givenBack, accounts } = booksOf(
+      readMessage(messageOf(transaction)),
+      new Set([PROGRAM]),
+    );
+    expect(fees + lent - givenBack + accounts * rent).toBe(
+      payersCost({ instructions, payer, rent, priorityFee: 14_000n }),
+    );
+  });
+});
 
 describe('a transaction of a one-time key', () => {
   it('is signed by the relayer as it is, and sent', async () => {
