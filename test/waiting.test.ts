@@ -145,6 +145,33 @@ describe('the signed last step of a swap to another chain', () => {
     expect(sentRuns()).toEqual([body.run.data]);
   });
 
+  it('puts in the most of what it was signed for that has come', async () => {
+    const relayer = open();
+    const { id } = await leave(relayer);
+    const [least, more, most] = ['5a', '6b', '7c'].map((salt) =>
+      signed(ARRIVING, PRICE, 2_000_000_000n, salt),
+    );
+    await ask(relayer, await last(id, least, '500'));
+    await ask(relayer, await last(id, most, '520'));
+    await ask(relayer, await last(id, more, '510'));
+    arrive(515n);
+    await relayer.waiting.look();
+    expect(sentRuns()).toEqual([(await more!).data]);
+  });
+
+  it('takes the next fee when the market no longer pays the lowest out of the same sale', async () => {
+    const relayer = open();
+    const { id } = await leave(relayer);
+    const [low, high] = [signed(ARRIVING), signed(ARRIVING, PRICE * 3n)];
+    await ask(relayer, await last(id, low));
+    await ask(relayer, await last(id, high));
+    arrive(500n);
+    const lowest = (await low).data;
+    chain.refuses = ({ data }) => data === lowest;
+    await relayer.waiting.look();
+    expect(sentRuns()).toEqual([(await high).data]);
+  });
+
   it('goes out for each coin that came back, one after the other', async () => {
     const relayer = open();
     const { id } = await leave(relayer);

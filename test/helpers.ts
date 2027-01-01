@@ -203,6 +203,8 @@ export class FakeChain implements ChainBackend {
   /** Deployed code by lowercase address; anything not listed is a plain account. */
   codes = new Map<string, Hex>();
   private readonly holdings = new Map<string, bigint>();
+  /** The calls a simulation does not let pass. */
+  refuses: (call: Call) => boolean = () => false;
   /** The gas fees each simulation and estimate ran with. */
   simulatedWith: GasFees[] = [];
   sent: { call: Call; gas: bigint; maxFeePerGas: bigint }[] = [];
@@ -222,11 +224,10 @@ export class FakeChain implements ChainBackend {
   held(owner: Address, token: Address) {
     return Promise.resolve(this.holdings.get(`${owner}:${token}`) ?? 0n);
   }
-  simulate(_call: Call, gasFees: GasFees) {
+  simulate(call: Call, gasFees: GasFees) {
     this.simulatedWith.push(gasFees);
-    return this.revert === null
-      ? Promise.resolve()
-      : Promise.reject(new SimulationError(this.revert));
+    const why = this.refuses(call) ? 'BelowMinimum' : this.revert;
+    return why === null ? Promise.resolve() : Promise.reject(new SimulationError(why));
   }
   async simulateTrade(call: Call, gasFees: GasFees): Promise<Simulated> {
     await this.simulate(call, gasFees);

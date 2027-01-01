@@ -20,8 +20,8 @@ const paceFor = (waited: number) =>
   waited < 15 * 60_000 ? 1_500 : waited < 3 * 60 * 60_000 ? 20_000 : 5 * 60_000;
 /** After a refusal the next try waits twice as long as the one before, up to this. */
 const LONGEST_PAUSE_MS = 10 * 60_000;
-/** These say that this fee is too low, and a step signed for a higher one may still go. */
-const NEXT_FEE: readonly ErrorCode[] = ['fee_too_low'];
+/** A step signed for a higher fee may still go: that one sells more of the coin, with more room for the market. */
+const NEXT_FEE: readonly ErrorCode[] = ['fee_too_low', 'simulation_failed'];
 const LOOK_EVERY_MS = 1_000;
 
 interface Waiting {
@@ -39,6 +39,10 @@ interface Waiting {
 /** Steps for the same coin of the same account are one step at several fees. */
 const moneyOf = ({ request: { chainId, run, waitsFor } }: Waiting) =>
   `${chainId}:${run.key}:${waitsFor.token}`;
+
+/** The lowest fee first, and of one fee the step that puts in the most. */
+const byFeeThenAmount = ({ request: a }: Waiting, { request: b }: Waiting) =>
+  Number(a.run.fee - b.run.fee) || Number(b.waitsFor.amount - a.waitsFor.amount);
 
 export interface WaitingOptions {
   /** Where they are kept across a restart; null keeps them in memory only. */
@@ -125,7 +129,8 @@ export class WaitingSteps {
 
   private async tryOne(steps: Waiting[], now: number): Promise<void> {
     const ready = await this.withMoney(steps);
-    ready.sort((a, b) => (a.request.run.fee < b.request.run.fee ? -1 : 1));
+    ready.sort(byFeeThenAmount);
+    let refused = false;
     for (const step of ready) {
       const { chainId, run } = step.request;
       try {
@@ -135,11 +140,14 @@ export class WaitingSteps {
         const code = error instanceof RelayError ? error.code : 'internal';
         this.options.log.info('waiting step not sent', { id: step.id, chainId, code });
         // A fee that is too low now may do in a moment, so the prices are looked at again at the usual pace.
-        if (NEXT_FEE.includes(code)) continue;
-        const pause = Math.min(2_000 * 2 ** step.refusals, LONGEST_PAUSE_MS);
-        for (const one of steps) [one.refusals, one.lookAt] = [step.refusals + 1, now + pause];
-        return;
+        refused ||= code !== 'fee_too_low';
+        if (!NEXT_FEE.includes(code)) break;
       }
+    }
+    if (!refused) return;
+    for (const one of steps) {
+      one.lookAt = now + Math.min(2_000 * 2 ** one.refusals, LONGEST_PAUSE_MS);
+      one.refusals += 1;
     }
   }
 
