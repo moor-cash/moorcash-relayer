@@ -296,6 +296,12 @@ docker compose exec relayer rm /var/lib/moor-relayer/paused
 If the cause still holds, the agent pauses again on its next round. After `failed_submissions`, use `/resume`, or restart
 the relayer before deleting the file (`docker compose restart relayer`), so its failure count starts again from zero.
 
+## Swaps between chains that wait for their money
+
+A wallet may leave the signed last step of a swap with the relayer before the money is there (`docs/api.md`). Those steps
+are in `/var/lib/moor-relayer/waiting.json`, beside the pause file, and a restart picks them up again. Do not delete the
+file: the money stays safe without it, but each user would have to open the app again to bring it in.
+
 ## Unexpected unstake
 
 Only the hot wallet's key can start an unstake, and the agent never does. If one starts without you, assume the key is
