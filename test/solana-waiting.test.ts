@@ -15,12 +15,13 @@ import {
 import type { Instruction, SolanaAddress, SolanaRpc } from '@moor/shielded/solana';
 import { ed25519 } from '@noble/curves/ed25519';
 import { bytesToHex } from 'viem';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createLogger } from '../src/log';
 import { RelayError } from '../src/relayer';
 import { SolanaRelayer } from '../src/solana/relayer';
 import type { SolanaRelayerOptions } from '../src/solana/relayer';
+import { MAX_NONCES } from '../src/solana/waiting';
 import { NOW, NonceNode, USDC, littleU64, samplePool } from './solana-node';
 
 const SECRET = new Uint8Array(32).fill(7);
@@ -57,10 +58,14 @@ const signed = (
   { nonce, value }: Lent,
   fee = PRICE,
   before: Instruction[] = [advanceNonce(nonce, relayer.address)],
+  secret = SECRET,
 ) =>
   sponsoredTransaction({
-    ...{ secret: SECRET, payer: relayer.address, blockhash: value, limits: { units: 9_000 } },
-    instructions: [...before, transferSol(KEY, relayer.address, fee)],
+    ...{ secret, payer: relayer.address, blockhash: value, limits: { units: 9_000 } },
+    instructions: [
+      ...before,
+      transferSol(bytesToHex(ed25519.getPublicKey(secret)), relayer.address, fee),
+    ],
   });
 const keep = (relayer: SolanaRelayer, lent: Lent, fee = PRICE, amount = 50n) =>
   relayer.waiting.add({
@@ -255,12 +260,55 @@ describe('a signed deposit whose money is still on its way to Solana', () => {
     expect(after.job(id)?.status).not.toBe('waiting');
   });
 
+  it('is asked about with no more accounts at once than a node takes', async () => {
+    const relayer = open({ departed: () => Promise.resolve(true) });
+    for (let i = 0; i < 70; i++) {
+      const lent = await lend(relayer, `swap ${i}`);
+      keep(relayer, lent, PRICE, BigInt(50 + i));
+    }
+    const asked = vi.spyOn(node, 'accounts');
+    await look(relayer);
+    const sizes = asked.mock.calls.map(([addresses]) => addresses.length);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(100);
+    expect(sizes.reduce((a, b) => a + b)).toBeGreaterThanOrEqual(140);
+  });
+
+  it('does not hold up the others while one is being sent', async () => {
+    const relayer = open({ departed: () => Promise.resolve(true) });
+    const slow = keep(relayer, await lend(relayer, 'one'));
+    const secret = new Uint8Array(32).fill(8);
+    const lent = await lend(relayer, 'two');
+    const quick = relayer.waiting.add({
+      ...{ nonce: lent.nonce, transaction: signed(relayer, lent, PRICE, undefined, secret) },
+      waitsFor: { account: AT, amount: 51n },
+    });
+    expect([slow.id, quick.id].map((id) => relayer.job(id)?.status)).toEqual([
+      'waiting',
+      'waiting',
+    ]);
+    let go!: () => void;
+    const send = node.send.bind(node);
+    vi.spyOn(node, 'send').mockImplementationOnce(async (...args) => {
+      await new Promise<void>((resolve) => (go = resolve));
+      return send(...args);
+    });
+    arrive(50);
+    const first = relayer.waiting.look();
+    await vi.waitFor(() => expect(go).toBeDefined());
+    clock += 2_000;
+    arrive(51);
+    await relayer.waiting.look();
+    expect(relayer.job(quick.id)?.status).not.toBe('waiting');
+    go();
+    await first;
+  });
+
   it('gives way to a newer swap only when all are in use and it waited long', async () => {
     const relayer = open({ departed: () => Promise.resolve(true) });
     const first = await lend(relayer, 'the first');
     const { id } = keep(relayer, first);
     clock += 60_000;
-    for (let i = 1; i < 50; i++) {
+    for (let i = 1; i < MAX_NONCES; i++) {
       const lent = await lend(relayer, `swap ${i}`);
       keep(relayer, lent, PRICE, BigInt(50 + i));
     }

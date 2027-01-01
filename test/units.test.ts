@@ -102,7 +102,7 @@ describe('loadConfig', () => {
     expect(config).toMatchObject({
       host: '127.0.0.1',
       port: 8080,
-      relayRateLimit: 30,
+      relayRateLimit: 120,
       trustProxyHops: 0,
     });
     expect(config.privateKey).toBe(KEY);

@@ -141,7 +141,7 @@ export function loadConfig(env: Env = process.env): Config {
     host: env.RELAYER_HOST ?? '127.0.0.1',
     port: integer(env.RELAYER_PORT ?? '8080', 'RELAYER_PORT', 0, 65_535),
     solanaUrl: otherRelayer(env, 'RELAYER_SOLANA_URL'),
-    relayRateLimit: integer(env.RELAYER_RATE_LIMIT ?? '30', 'RELAYER_RATE_LIMIT', 1, 10_000),
+    relayRateLimit: integer(env.RELAYER_RATE_LIMIT ?? '120', 'RELAYER_RATE_LIMIT', 1, 10_000),
     readRateLimit: integer(
       env.RELAYER_READ_RATE_LIMIT ?? '120',
       'RELAYER_READ_RATE_LIMIT',
@@ -163,7 +163,7 @@ export function loadConfig(env: Env = process.env): Config {
       1_000_000,
     ),
     sealedRelayRateLimit: integer(
-      env.RELAYER_SEALED_RELAY_RATE_LIMIT ?? '60',
+      env.RELAYER_SEALED_RELAY_RATE_LIMIT ?? '240',
       'RELAYER_SEALED_RELAY_RATE_LIMIT',
       1,
       100_000,

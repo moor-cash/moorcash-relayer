@@ -382,7 +382,7 @@ A wrong setting ends the start with exit code 2 and one line that says which.
 | `SOLANA_POOL_LIST`            | Raydium's own        | Where to ask for the pools of a token that is not listed                                          |
 | `SOLANA_HISTORY_FILE`         |                      | Where to keep what it has read of the pool, so a restart does not read it from the node again     |
 | `RELAYER_HOST` / `_PORT`      | `127.0.0.1` / `8790` | Listen address                                                                                    |
-| `RELAYER_RATE_LIMIT`          | `30`                 | Payments and deposits per client per minute                                                       |
+| `RELAYER_RATE_LIMIT`          | `120`                | Payments and deposits per client per minute                                                       |
 | `RELAYER_READ_RATE_LIMIT`     | `240`                | Other requests per client per minute                                                              |
 | `RELAYER_TRUST_PROXY_HOPS`    | `0`                  | Reverse proxies in front. **Behind a tunnel this is 1**: with 0 all users share one limit         |
 | `RELAYER_LOG_LEVEL`           | `info`               | `debug`, `info`, `warn` or `error`                                                                |

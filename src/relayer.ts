@@ -163,10 +163,10 @@ export class Relayer {
         return job?.departs === true && job.status !== 'failed';
       },
       // A step can be older than the operator's list of chains. It is kept in case the chain comes back.
-      held: async (chainId, owner, token) => {
+      held: async (chainId, asks) => {
         const chain = options.chains.get(chainId);
         if (!chain) throw new RelayError('unavailable', 'this relayer does not serve that chain');
-        return chain.backend.held(owner, token);
+        return chain.backend.held(asks);
       },
       isPaused: options.isPaused ?? (() => false),
     });

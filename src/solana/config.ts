@@ -107,7 +107,7 @@ export function loadSolanaConfig(env: Env = process.env): SolanaConfig {
     coinBudget: whole('SOLANA_COIN_BUDGET', '200000000'),
     host: env.RELAYER_HOST ?? env.HOST ?? '127.0.0.1',
     port: count('RELAYER_PORT', 'PORT', '8790', 0, 65_535),
-    relayRateLimit: count('RELAYER_RATE_LIMIT', 'RELAY_RATE_LIMIT', '30', 1, 10_000),
+    relayRateLimit: count('RELAYER_RATE_LIMIT', 'RELAY_RATE_LIMIT', '120', 1, 10_000),
     readRateLimit: count(
       'RELAYER_READ_RATE_LIMIT',
       'READ_RATE_LIMIT',

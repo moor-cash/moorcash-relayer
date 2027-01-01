@@ -44,7 +44,7 @@ describe('the settings', () => {
       coinBudget: 200_000_000n,
       host: '127.0.0.1',
       port: 8_790,
-      relayRateLimit: 30,
+      relayRateLimit: 120,
       readRateLimit: 240,
       trustProxyHops: 0,
       logLevel: 'info',

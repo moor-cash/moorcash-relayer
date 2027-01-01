@@ -4,6 +4,7 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 
 import type { Call, ChainBackend, FeeQuote, GasFees, Receipt, Simulated } from '../src/chain';
 import { SimulationError } from '../src/chain';
+import type { HeldAsk } from '../src/held';
 import { swapDataHash } from '../src/validate';
 import type { ChainConfig } from '../src/config';
 import type { Relayer } from '../src/relayer';
@@ -221,8 +222,18 @@ export class FakeChain implements ChainBackend {
   holds(owner: Address, token: Address, amount: bigint) {
     this.holdings.set(`${owner}:${token}`, amount);
   }
-  held(owner: Address, token: Address) {
-    return Promise.resolve(this.holdings.get(`${owner}:${token}`) ?? 0n);
+  /** How many accounts each question was about. */
+  readonly heldAsked: number[] = [];
+  /** Tokens that never say who has what. */
+  readonly mute = new Set<Address>();
+  /** What a question waits for, when its node is slow. */
+  slow: Promise<void> | undefined;
+  async held(asks: readonly HeldAsk[]) {
+    this.heldAsked.push(asks.length);
+    await this.slow;
+    return asks.map(({ owner, token }) =>
+      this.mute.has(token) ? null : (this.holdings.get(`${owner}:${token}`) ?? 0n),
+    );
   }
   simulate(call: Call, gasFees: GasFees) {
     this.simulatedWith.push(gasFees);

@@ -11,15 +11,15 @@ import {
   createPublicClient,
   decodeErrorResult,
   defineChain,
-  erc20Abi,
   isAddressEqual,
   parseEventLogs,
-  zeroAddress,
 } from 'viem';
 import type { Address, Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 import type { ChainConfig } from './config';
+import { askedTogether, heldBy } from './held';
+import type { HeldAsk } from './held';
 import { Outbox } from './outbox';
 import { RpcPool, isEndpointFailure } from './rpc';
 
@@ -72,8 +72,8 @@ export interface ChainBackend {
   blockTimestamp(): Promise<bigint>;
   /** Deployed code at `address`, `undefined` or `0x` for a plain account. */
   code(address: Address): Promise<Hex | undefined>;
-  /** What `owner` has of a token; the zero address is the native coin. */
-  held(owner: Address, token: Address): Promise<bigint>;
+  /** What accounts have, null for a token that does not say. Rejects when no node answers. */
+  held(asks: readonly HeldAsk[]): Promise<(bigint | null)[]>;
   /**
    * eth_call from the hot wallet at the gas price the transaction will pay, so a contract that checks
    * `tx.gasprice` sees what it will see once mined; throws SimulationError when it reverts. `gas` is always named: some
@@ -132,13 +132,7 @@ export function viemBackend(
     code(address) {
       return client.getCode({ address });
     },
-    held(owner, token) {
-      if (token === zeroAddress) return client.getBalance({ address: owner });
-      return client.readContract({
-        ...{ address: token, abi: erc20Abi },
-        ...{ functionName: 'balanceOf', args: [owner] },
-      });
-    },
+    held: (asks) => heldBy(askedTogether(client), asks),
     async simulate(call, gasFees, gas) {
       try {
         await client.call({

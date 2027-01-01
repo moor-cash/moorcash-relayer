@@ -24,8 +24,10 @@ import type { Sender } from './sender';
 const PER_SWAP = 2;
 /** The same step at several fees. */
 const PER_NONCE = 4;
-/** Each holds about 0.0015 SOL of the relayer's for good. */
-const MAX_NONCES = 50;
+/** Each holds about 0.0015 SOL of the relayer's. They are made one by one, when those there are do not do. */
+export const MAX_NONCES = 250;
+/** As many accounts as a node looks up in one question. */
+const AT_ONCE = 100;
 /** For a page to sign with what it was lent. */
 const LENT_MS = 3 * 60_000;
 /** With none left, the swap that has waited longest gives its own up, but never before this. */
@@ -36,8 +38,10 @@ const ENDED_MS = 60 * 60_000;
 const LOOK_EVERY_MS = 1_000;
 const LONGEST_PAUSE_MS = 10 * 60_000;
 /** How long between two looks at an account, by how long its step has waited. */
-const paceFor = (waited: number) =>
-  waited < 15 * 60_000 ? 1_500 : waited < 3 * 60 * 60_000 ? 20_000 : 5 * 60_000;
+const paceFor = (waited: number) => {
+  const [minutes, hours] = [waited / 60_000, waited / 3_600_000];
+  return minutes < 3 ? 1_000 : minutes < 15 ? 3_000 : hours < 3 ? 20_000 : 5 * 60_000;
+};
 /** One signed for a higher fee may still go. */
 const NEXT_FEE: readonly ErrorCode[] = ['fee_too_low', 'simulation_failed'];
 
@@ -116,22 +120,22 @@ export class WaitingDeposits {
   /** The last value a name was used with. A node that is behind still shows it. */
   private readonly spent = new Map<string, Uint8Array>();
   private readonly ended = new Map<string, SolanaJob & { endedAt: number }>();
-  private timer: ReturnType<typeof setTimeout> | undefined;
+  /** Whether a question is on its way, and the nonces with a transaction on its way out. */
+  private isAsking = false;
+  private readonly trying = new Set<string>();
+  private timer: ReturnType<typeof setInterval> | undefined;
 
   constructor(private readonly options: WaitingOptions) {
     this.read();
   }
 
   start(): void {
-    const again = () => {
-      this.timer = setTimeout(() => void this.look().finally(again), LOOK_EVERY_MS);
-      this.timer.unref();
-    };
-    again();
+    this.timer = setInterval(() => void this.look(), LOOK_EVERY_MS);
+    this.timer.unref();
   }
 
   stop(): void {
-    clearTimeout(this.timer);
+    clearInterval(this.timer);
   }
 
   job(id: string): SolanaJob | undefined {
@@ -158,21 +162,21 @@ export class WaitingDeposits {
       });
     }
     const swap = swapOf(departure);
-    const accounts = await this.accounts(NAMES.map((name) => this.addressOf(name)));
+    const names = NAMES.filter((name) => this.isFree(name)).slice(0, AT_ONCE);
+    const accounts = await this.accounts(names.map((name) => this.addressOf(name)));
     this.forget();
     if ([...this.uses.values()].filter((use) => use.swap === swap).length >= PER_SWAP) {
       throw new RelayError('unsupported_transaction', 'this swap has enough steps waiting', {
         reason: 'too_many',
       });
     }
-    const isFree = (name: string) => !this.uses.has(name) && !this.opening.has(name);
-    for (const [i, name] of NAMES.entries()) {
+    for (const [i, name] of names.entries()) {
       const value = this.valueOf(accounts[i]);
       const spent = this.spent.get(name);
-      if (!isFree(name) || !value || (spent && sameValue(spent, value))) continue;
+      if (!this.isFree(name) || !value || (spent && sameValue(spent, value))) continue;
       return this.take(name, swap, value);
     }
-    const unmade = NAMES.find((name, i) => isFree(name) && !accounts[i]);
+    const unmade = names.find((name, i) => this.isFree(name) && !accounts[i]);
     if (unmade) return this.open(unmade, swap);
     return this.takeOldest(swap);
   }
@@ -208,22 +212,30 @@ export class WaitingDeposits {
   async look(): Promise<void> {
     const now = this.options.now();
     this.forget();
-    if (this.options.isPaused()) return;
-    const due = [...this.uses.values()].filter((use) => use.account && use.lookAt <= now);
+    if (this.isAsking || this.options.isPaused()) return;
+    const due = [...this.uses.values()].filter(
+      (use) => use.account && use.lookAt <= now && !this.trying.has(use.name),
+    );
     if (due.length === 0) return;
     for (const use of due) use.lookAt = now + paceFor(now - use.at);
+    this.isAsking = true;
     // One question for all of them: the accounts with the money, then the nonces.
     const accounts = await this.accounts([
       ...due.map((use) => use.account!),
       ...due.map((use) => use.nonce.nonce),
-    ]).catch(() => null);
+    ])
+      .catch(() => null)
+      .finally(() => (this.isAsking = false));
     if (!accounts) return;
     await Promise.all(
       due.map((use, i) => {
         const value = this.valueOf(accounts[due.length + i]);
         const isOver = value && !sameValue(value, use.nonce.value);
         if (isOver) return this.settle(use);
-        return this.tryOne(use, heldIn(accounts[i]), now);
+        this.trying.add(use.name);
+        return this.tryOne(use, heldIn(accounts[i]), now).finally(() =>
+          this.trying.delete(use.name),
+        );
       }),
     );
   }
@@ -339,8 +351,13 @@ export class WaitingDeposits {
 
   private addressOf = (name: string) => nonceAddress(this.options.sender.address, name);
 
-  private accounts(addresses: SolanaAddress[]): Promise<(AccountInfo | null)[]> {
-    return this.options.rpc.accounts(addresses);
+  private isFree = (name: string) => !this.uses.has(name) && !this.opening.has(name);
+
+  private async accounts(addresses: SolanaAddress[]): Promise<(AccountInfo | null)[]> {
+    const parts: SolanaAddress[][] = [];
+    for (let at = 0; at < addresses.length; at += AT_ONCE)
+      parts.push(addresses.slice(at, at + AT_ONCE));
+    return (await Promise.all(parts.map((part) => this.options.rpc.accounts(part)))).flat();
   }
 
   /** What a nonce account holds now. Somebody else's is none. */
