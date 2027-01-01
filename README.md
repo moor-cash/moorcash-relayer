@@ -207,8 +207,8 @@ The relayer uses `@moor/contracts` (the ABIs of the deployed contracts) at run t
 To move to a newer version, change the commit in that line and run `pnpm install`. The packages ship TypeScript source,
 which is why the service runs with `tsx`.
 
-`@moor/shielded`, the wallet library, is needed by the type check, the end-to-end test and the relayer for Solana. The
-image for Solana fetches it by itself (`deploy/Dockerfile`); everywhere else it is a local link to
+`@moor/shielded`, the wallet library, is needed by both relayers, the type check and the end-to-end test. The
+images fetch it by themselves (`deploy/Dockerfile`); everywhere else it is a local link to
 `../moor-interface`: clone moorcash-interface there at the pinned commit and run `pnpm install` in it.
 
 ## Tests

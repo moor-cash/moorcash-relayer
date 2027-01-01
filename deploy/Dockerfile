@@ -10,8 +10,7 @@ RUN apt-get update \
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 WORKDIR /app
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
-# Runtime dependencies only. @moor/shielded is a link to a moorcash-interface checkout, which only the relayer for Solana
-# needs at run time.
+# Runtime dependencies only. @moor/shielded is a link to a moorcash-interface checkout, which is the next stage.
 RUN corepack enable && pnpm install --prod --frozen-lockfile
 
 # That checkout, at the commit @moor/contracts is pinned to, so that both packages are of one revision.
@@ -28,6 +27,7 @@ FROM node:24-bookworm-slim AS service
 ENV NODE_ENV=production
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
+COPY --from=interface /moor-interface /moor-interface
 COPY package.json tsconfig.json ./
 COPY src ./src
 # Home of the pause file. It sits on a volume, so a pause outlives a restart of the container.
@@ -35,7 +35,6 @@ RUN mkdir -p /var/lib/moor-relayer && chown node:node /var/lib/moor-relayer
 USER node
 
 FROM service AS solana
-COPY --from=interface /moor-interface /moor-interface
 CMD ["node", "--import", "tsx", "src/solana/main.ts"]
 
 FROM service AS relayer

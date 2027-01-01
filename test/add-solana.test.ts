@@ -103,6 +103,14 @@ describe('adding the relayer for Solana', { timeout: 30_000 }, () => {
     ]);
   });
 
+  it('builds both images with the library, which the code of both asks for', () => {
+    const stages = readFileSync(join(root, 'deploy', 'Dockerfile'), 'utf8').split(/^FROM /m);
+    const stage = (name: string) =>
+      stages.find((text) => text.split('\n')[0]!.endsWith(` AS ${name}`))!;
+    expect(stage('service')).toContain('COPY --from=interface /moor-interface /moor-interface');
+    for (const image of ['solana', 'relayer']) expect(stage(image)).toMatch(/^service AS /);
+  });
+
   it('lets each of the two ask the other whether a swap between chains left there', () => {
     const compose = (name: string) => readFileSync(join(root, 'deploy', name), 'utf8');
     const both = compose('compose.solana.yml');
