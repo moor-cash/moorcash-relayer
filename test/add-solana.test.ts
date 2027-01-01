@@ -137,19 +137,19 @@ describe('adding the relayer for Solana', { timeout: 30_000 }, () => {
     expect(text('.env.solana')).toBe(own);
   });
 
-  it.each([
-    ['there is no pool yet', BEFORE, {}, 'not deployed yet'],
-    [
-      'something other than the tunnel brings requests in',
-      `${BEFORE}COMPOSE_FILE=compose.yml:compose.local.yml\n`,
-      { MOOR_SOLANA_PROGRAM: PROGRAM, MOOR_SOLANA_POOL: POOL },
-      'does not use the Cloudflare Tunnel',
-    ],
-  ])('changes nothing when %s', (_, env, more, why) => {
+  it('serves Moor’s own pool unless another is named', () => {
+    expect(run({}).status).toBe(0);
+    expect(text('.env.solana')).toContain(
+      'MOOR_SOLANA_PROGRAM=9zNEdxZpHtnZeiQs8RqcN4DGjZmKVthP8kvXYW2pprJq\nMOOR_SOLANA_POOL=DybdQEuY6G7R1P4tE5tmGYinRkjzcUWDzoJvTeRNRjQj\n',
+    );
+  });
+
+  it('changes nothing when something other than the tunnel brings requests in', () => {
+    const env = `${BEFORE}COMPOSE_FILE=compose.yml:compose.local.yml\n`;
     writeFileSync(at('.env'), env);
-    const { status, said } = run(more);
+    const { status, said } = run();
     expect(status).toBe(1);
-    expect(said).toContain(why);
+    expect(said).toContain('does not use the Cloudflare Tunnel');
     expect(text('.env')).toBe(env);
     expect(existsSync(at('.env.solana'))).toBe(false);
     expect(calls()).toEqual([]);

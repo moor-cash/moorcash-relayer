@@ -9,7 +9,7 @@ set -euo pipefail
 
 DIR=${MOOR_RELAYER_DIR:-/opt/moor-relayer}
 
-# Filled in once the pool on Solana is deployed.
+# Moor's pool. Another one can be named in the environment.
 PROGRAM=${MOOR_SOLANA_PROGRAM:-9zNEdxZpHtnZeiQs8RqcN4DGjZmKVthP8kvXYW2pprJq}
 POOL=${MOOR_SOLANA_POOL:-DybdQEuY6G7R1P4tE5tmGYinRkjzcUWDzoJvTeRNRjQj}
 # The second reads but sends nothing, and Solana's own turns some servers away, so there are two more behind the first.
@@ -50,9 +50,6 @@ main() {
   fi
 
   if ! as_root test -f .env.solana; then
-    if [ -z "$PROGRAM" ] || [ -z "$POOL" ]; then
-      die 'The pool on Solana is not deployed yet. Nothing was changed.'
-    fi
     if as_root test -s secrets/solana.key; then
       say 'Keeping the Solana key that is already here.'
     else
