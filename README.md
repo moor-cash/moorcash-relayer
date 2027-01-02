@@ -173,8 +173,8 @@ the cost of being listed (see `RelayerRegistry.sol`).
   provisional default while ADR-0030 leaves the relayer's swap handling open. Nothing is refused because of an earlier
   revert: a revert pays no fee and can be repeated, so what the hot wallet holds is what it can cost. A withdrawal, send
   or swap that pays its fee out of the amount (ADR-0049) goes through the `RelayRouter`, which reverts below the fee
-  this relayer asks. Up to five requests per chain are checked side by side; the transactions go out one at a time, so
-  nonces do not race, and what those on their way may cost is held back from the wallet's balance until they are mined.
+  this relayer asks. Requests are checked side by side, five per chain at first and up to forty while the node keeps
+  up; the transactions go out in the order they passed, at most 64 of them not yet mined, and what those on their way may cost is held back from the wallet's balance until they are mined.
   A transaction that its node has lost is handed in again as it was signed, so the ones after it do not wait for a gap.
   A request that waited more than 5 s behind others is dropped, since the wallet has moved on. When every RPC endpoint
   of a chain turns a question away for being one too many, the relayer pauses for up to about 1.5 s and asks again.

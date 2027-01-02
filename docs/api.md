@@ -115,6 +115,21 @@ commitments, ciphertext hashes and ciphertexts have five entries each:
 | `extData.swapDataHash`     | bytes32    | Zero, except on a swap: `keccak256(abi.encode(swapData))`                  |
 | `ciphertexts`              | bytes[5]   | 1 to 1,024 bytes each (316 today)                                          |
 
+### A place in line
+
+With many requests at once, one that has waited behind others for 5 s is refused with `unavailable`. A wallet that can
+wait asks for `POST /v1/relay?queue=1` instead. When its transaction has not gone out within 3 s, the answer has no hash:
+
+```json
+{ "id": "5f0c...", "queued": true }
+```
+
+The transaction keeps its place, is checked in full when its turn comes, and goes out after the ones before it, also
+when the wallet is closed by then. `GET /v1/status/:id` says `pending` until that moment and `submitted`, with the hash,
+after it. A transaction that is not sent after all is `failed`, and `error` is what the POST would have been answered
+with. After a restart the job is a 404: the relayer has forgotten it, and the same request gets a new place. A relayer
+that does not know `queue` ignores it.
+
 ### Private Swap (provisional)
 
 A Private Swap (ADR-0030 P5) uses the same endpoint and the same fields, plus the two arguments `Pool.swap` takes
@@ -334,12 +349,12 @@ builder endpoint; rollups whose sequencer keeps a private mempool are less expos
 { "id": "5f0c...", "status": "confirmed", "txHash": "0x...", "blockNumber": "123456" }
 ```
 
-| `status`    | Meaning                                                                                                      |
-| ----------- | ------------------------------------------------------------------------------------------------------------ |
-| `pending`   | Accepted, not yet sent (only visible while the POST is still being answered)                                 |
-| `submitted` | Sent; `txHash` is set                                                                                        |
-| `confirmed` | Mined and succeeded with the relayer's configured confirmations; `blockNumber` is set                        |
-| `failed`    | `code` is `reverted` (mined and reverted) or `dropped` (no receipt within 15 minutes); `reason` may say more |
+| `status`    | Meaning                                                                                                                                                     |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pending`   | Accepted, not yet sent: the POST is still being answered, or the transaction is held or in line                                                             |
+| `submitted` | Sent; `txHash` is set                                                                                                                                       |
+| `confirmed` | Mined and succeeded with the relayer's configured confirmations; `blockNumber` is set                                                                       |
+| `failed`    | `code` is `reverted` (mined and reverted) or `dropped` (no receipt within 15 minutes, or never sent, in which case `error` says why); `reason` may say more |
 
 Jobs are kept in memory for an hour after they are created; after that, or after a restart, the answer is 404 and the
 chain is the record. `id` is 32 lowercase hex characters; anything else is a 404.

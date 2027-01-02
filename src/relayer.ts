@@ -28,16 +28,24 @@ export const NATIVE_FEE_KEY = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
 const QUOTE_GRACE_MS = 15 * 60_000;
 /** Jobs are forgotten this long after they were created. */
 const JOB_TTL_MS = 60 * 60_000;
-const MAX_JOBS = 10_000;
+/** Transactions that are not settled yet, on all chains together. */
+const MAX_OPEN_JOBS = 20_000;
 /**
  * A request that has waited behind others for this long is dropped: the wallet stops waiting for an answer after about
- * 8 s and moves on to another relayer, so sending it late would only race that relayer and pay for a revert.
+ * 8 s and moves on to another relayer, so sending it late would only race that relayer and pay for a revert. A wallet
+ * that says it can wait is told instead that it is in line, and follows its job from there.
  */
 const MAX_QUEUE_WAIT_MS = 5_000;
+const TOLD_IN_LINE_MS = 3_000;
+/** Pauses before one in line is tried again when the chain could not be reached. */
+const TRIED_AGAIN_MS = [1_000, 2_000, 4_000, 8_000, 16_000];
 /** The price of gas and the chain's time serve every check for this long. */
 const PRICE_FOR_MS = 1_000;
-/** Requests looked at together on one chain. A public node turns a larger crowd of questions away. */
+/** Requests looked at together on one chain: a few at first, as a public node turns a crowd of questions away. */
 const CHECKS_AT_ONCE = 5;
+const CHECKS_AT_MOST = 40;
+/** Transactions of one wallet on a chain that are not mined yet. Nodes may drop what goes far beyond. */
+const UNMINED_AT_ONCE = 64;
 /**
  * The most gas this relayer puts on one transaction, about three times what the dearest relay seen uses. The caller
  * chooses the route, and a route can burn whatever it is given and then revert, so a high stated fee must not buy an
@@ -63,6 +71,10 @@ export interface Job {
   code?: 'reverted' | 'dropped';
   reason?: string;
   createdAt: number;
+  /** Whether the wallet was told that it is in line, and learns from the job what becomes of it. */
+  queued?: boolean;
+  /** Why it was not sent after all: what the wallet would have been told, had it not been in line. */
+  refusal?: RelayError;
   /** When a held transaction is due to be sent. */
   heldUntil?: number;
   calldataHash: Hex;
@@ -120,13 +132,23 @@ interface Shared<T> {
 }
 
 /**
- * Checks relay requests side by side and submits them from the hot wallet, one at a time per chain so nonces never
- * race. Jobs live in memory only: a restart forgets them, and the chain stays the record.
+ * Checks relay requests side by side and submits them from the hot wallet in the order they passed. Jobs live in memory
+ * only: a restart forgets them, and the chain stays the record.
  */
 export class Relayer {
   private readonly jobs = new Map<string, Job>();
+  /** The latest job of each transaction, of each spent note and of each account key. */
+  private readonly byCall = new Map<Hex, Job>();
+  private readonly byNote = new Map<bigint, Job>();
+  private readonly byKey = new Map<Address, Job>();
+  private readonly open = new Set<Job>();
   private readonly queues = new Map<number, Promise<unknown>>();
+  /** What the node has not answered yet, per chain. */
+  private readonly sending = new Map<number, Set<Promise<unknown>>>();
   private readonly checks = new Map<number, Lanes>();
+  private readonly unmined = new Map<number, Lanes>();
+  /** Told when money that was tied up on a chain is free again. */
+  private readonly freed = new Map<number, (() => void)[]>();
   private readonly prices = new Map<number, Shared<[timestamp: bigint, fees: FeeQuote]>>();
   private readonly balances = new Map<number, Shared<bigint>>();
   private readonly burns = new Map<string, Shared<bigint>>();
@@ -146,9 +168,13 @@ export class Relayer {
   private readonly quotes = new Map<number, { fee: bigint; until: number }[]>();
 
   constructor(private readonly options: RelayerOptions) {
-    for (const [chainId, { config }] of options.chains) {
+    for (const [chainId, { config, backend }] of options.chains) {
       this.quotes.set(chainId, [{ fee: config.fee, until: Infinity }]);
-      this.checks.set(chainId, new Lanes(CHECKS_AT_ONCE));
+      const turnedAway = () => backend.turnedAway?.() ?? 0;
+      this.checks.set(chainId, new Lanes(CHECKS_AT_ONCE, { most: CHECKS_AT_MOST, turnedAway }));
+      this.unmined.set(chainId, new Lanes(UNMINED_AT_ONCE));
+      this.sending.set(chainId, new Set());
+      this.freed.set(chainId, []);
       this.onTheWay.set(chainId, 0n);
     }
     this.waiting = new WaitingSteps({
@@ -216,7 +242,10 @@ export class Relayer {
   job(
     id: string,
   ):
-    | Pick<Job, 'id' | 'status' | 'txHash' | 'blockNumber' | 'departs' | 'code' | 'reason'>
+    | Pick<
+        Job,
+        'id' | 'status' | 'txHash' | 'blockNumber' | 'departs' | 'code' | 'reason' | 'refusal'
+      >
     | undefined {
     this.sweep();
     const step = this.waiting.find(id);
@@ -228,12 +257,13 @@ export class Relayer {
   /**
    * `holdMs` keeps the transaction here that long before it is sent, so whoever carried the request cannot match its
    * arrival with a transaction seconds later (ADR-0050 D8). It is checked in full both when it arrives and when it is
-   * due. The job is returned at once, without a hash.
+   * due. The job is returned at once, without a hash. So is, after a few seconds, the job of a wallet that `canWait`.
    */
   async relay(
     request: AnyRequest | WaitingRequest,
     holdMs = 0,
-  ): Promise<Pick<Job, 'id' | 'status' | 'txHash' | 'heldUntil'>> {
+    canWait = false,
+  ): Promise<Pick<Job, 'id' | 'status' | 'txHash' | 'heldUntil' | 'queued'>> {
     const chain = this.options.chains.get(request.chainId);
     if (!chain)
       throw new RelayError('unsupported_chain', `chain ${request.chainId} is not served here`);
@@ -254,10 +284,7 @@ export class Relayer {
     );
     // Before anything that changes with prices or the node: a refusal tells the sender that it was never sent.
     const known = this.jobOf(calldataHash);
-    if (known) {
-      await known.submission;
-      return known;
-    }
+    if (known) return this.again(known, canWait);
     const lowestFee = this.lowestFee(request.chainId);
     // An order of an account pays for the gas it takes, which the check finds out.
     if (!request.run && !feeInRoute(request, config) && statedFee(request) < lowestFee) {
@@ -271,26 +298,19 @@ export class Relayer {
     this.sweep();
     // Looked up again, since the same transaction may have come in twice while the call was made.
     const twin = this.jobOf(calldataHash);
-    if (twin) {
-      await twin.submission;
-      return twin;
-    }
+    if (twin) return this.again(twin, canWait);
     const nullifiers: readonly bigint[] = 'pool' in request ? request.transaction.nullifiers : [];
     const key = request.run?.key;
-    for (const job of this.jobs.values()) {
-      if (job.status === 'failed') continue;
-      if (job.nullifiers.some((n) => nullifiers.includes(n))) {
-        throw new RelayError(
-          'conflict',
-          'another transaction spending the same notes is in flight',
-        );
-      }
-      // The next order of a key is made for what the one before it left.
-      if (key && job.key === key && job.status !== 'confirmed') {
-        throw new RelayError('conflict', 'another order of the same account is in flight');
-      }
+    const isLive = (job: Job | undefined) => job !== undefined && job.status !== 'failed';
+    if (nullifiers.some((n) => isLive(this.byNote.get(n)))) {
+      throw new RelayError('conflict', 'another transaction spending the same notes is in flight');
     }
-    if (this.jobs.size >= MAX_JOBS)
+    // The next order of a key is made for what the one before it left.
+    const before = key && this.byKey.get(key);
+    if (isLive(before) && before?.status !== 'confirmed') {
+      throw new RelayError('conflict', 'another order of the same account is in flight');
+    }
+    if (this.open.size >= MAX_OPEN_JOBS)
       throw new RelayError('unavailable', 'too many transactions in flight');
 
     const job: Job = {
@@ -303,7 +323,7 @@ export class Relayer {
       ...(key && { key }),
       ...(key && 'pool' in request && { departs: true }),
     };
-    this.jobs.set(job.id, job);
+    this.remember(job);
     try {
       if (holdMs > 0) {
         await this.checks
@@ -312,13 +332,54 @@ export class Relayer {
         job.heldUntil = this.now() + holdMs;
         setTimeout(() => void this.sendHeld(chain, call, request, job, lowestFee), holdMs);
       } else {
-        await this.send(chain, call, request, job, lowestFee);
+        const sent = this.send(chain, call, request, job, lowestFee, canWait);
+        if (!canWait) await sent;
+        else if (!(await within(sent, TOLD_IN_LINE_MS))) {
+          job.queued = true;
+          sent.catch((error: unknown) => this.drop(job, error));
+        }
       }
     } catch (error) {
-      this.jobs.delete(job.id);
+      if (job.queued) this.drop(job, error);
+      else this.forget(job);
       throw error;
     }
     return job;
+  }
+
+  /** The answer for a transaction that came in before. */
+  private async again(job: Job, canWait: boolean): Promise<Job> {
+    if (!canWait) await job.submission;
+    else if (job.submission && !(await within(job.submission, TOLD_IN_LINE_MS))) job.queued = true;
+    return job;
+  }
+
+  private remember(job: Job): void {
+    this.jobs.set(job.id, job);
+    this.open.add(job);
+    this.byCall.set(job.calldataHash, job);
+    job.nullifiers.forEach((n) => this.byNote.set(n, job));
+    if (job.key) this.byKey.set(job.key, job);
+  }
+
+  private forget(job: Job): void {
+    this.jobs.delete(job.id);
+    this.open.delete(job);
+    if (this.byCall.get(job.calldataHash) === job) this.byCall.delete(job.calldataHash);
+    for (const n of job.nullifiers) if (this.byNote.get(n) === job) this.byNote.delete(n);
+    if (job.key && this.byKey.get(job.key) === job) this.byKey.delete(job.key);
+  }
+
+  /** Ends a job whose sender has been answered already. */
+  private drop(job: Job, error: unknown): void {
+    job.status = 'failed';
+    job.code = 'dropped';
+    job.refusal =
+      error instanceof RelayError ? error : new RelayError('internal', 'internal error');
+    job.reason = job.refusal.code;
+    this.open.delete(job);
+    const { id, chainId, reason } = job;
+    this.options.log.info('transaction not sent after all', { id, chainId, code: reason });
   }
 
   /** Refuses what this relayer does not do, and what does not hold together, of a transaction of the Pool. */
@@ -384,10 +445,8 @@ export class Relayer {
 
   /** The job of this very transaction: a client that lost the answer sends it again, and gets the same one back. */
   private jobOf(calldataHash: Hex): Job | undefined {
-    for (const job of this.jobs.values()) {
-      if (job.status !== 'failed' && job.calldataHash === calldataHash) return job;
-    }
-    return undefined;
+    const job = this.byCall.get(calldataHash);
+    return job?.status === 'failed' ? undefined : job;
   }
 
   /** The call this relayer sends for `request`: through the relay router where the chain has one. */
@@ -414,23 +473,38 @@ export class Relayer {
     }
   }
 
-  private async send(
+  /** Sends the transaction of `job` and looks after it until it is mined. Settles once it is sent. */
+  private send(
     chain: ChainRuntime,
     call: Call,
     request: AnyRequest,
     job: Job,
     lowestFee: bigint,
-  ): Promise<void> {
-    const sent = this.submit(chain, call, request, job, lowestFee);
-    job.submission = sent.then(({ hash }) => hash);
-    // Often nobody waits for it; a refusal reaches the caller through `sent`.
+    canWait: boolean,
+  ): Promise<Hex> {
+    const { chainId } = job;
+    const clock = new WaitingClock(() => this.now(), canWait ? Infinity : MAX_QUEUE_WAIT_MS);
+    job.submission = new Promise((resolve, reject) => {
+      void this.unmined.get(chainId)!.run(async () => {
+        try {
+          const { hash, fee, cost } = await (canWait
+            ? this.submitPatiently(chain, call, request, job, lowestFee, clock)
+            : this.submit(chain, call, request, job, lowestFee, clock));
+          job.txHash = hash;
+          job.status = 'submitted';
+          this.counters.submitted += 1;
+          this.options.log.info('submitted', { id: job.id, chainId, txHash: hash });
+          resolve(hash);
+          await this.watch(chain.backend, job, fee).finally(() => this.reserve(chainId, -cost));
+          this.open.delete(job);
+        } catch (error) {
+          reject(error instanceof Error ? error : new Error(String(error)));
+        }
+      });
+    });
+    // Often nobody waits for it; a refusal reaches the caller through the promise returned.
     job.submission.catch(() => undefined);
-    const { hash, fee, cost } = await sent;
-    job.txHash = hash;
-    job.status = 'submitted';
-    this.counters.submitted += 1;
-    this.options.log.info('submitted', { id: job.id, chainId: job.chainId, txHash: job.txHash });
-    void this.watch(chain.backend, job, fee).finally(() => this.reserve(job.chainId, -cost));
+    return job.submission;
   }
 
   private async sendHeld(
@@ -441,16 +515,35 @@ export class Relayer {
     lowestFee: bigint,
   ): Promise<void> {
     try {
-      await this.send(chain, call, request, job, lowestFee);
+      await this.send(chain, call, request, job, lowestFee, true);
     } catch (error) {
-      job.status = 'failed';
-      job.code = 'dropped';
-      job.reason = error instanceof RelayError ? error.code : 'internal';
-      this.options.log.info('held transaction not sent', {
-        id: job.id,
-        chainId: job.chainId,
-        code: job.reason,
-      });
+      this.drop(job, error);
+    }
+  }
+
+  /** For a wallet that can wait: money tied up by others comes back, and a node that fails may answer again. */
+  private async submitPatiently(
+    chain: ChainRuntime,
+    call: Call,
+    request: AnyRequest,
+    job: Job,
+    lowestFee: bigint,
+    clock: WaitingClock,
+  ): Promise<{ hash: Hex; fee: bigint; cost: bigint }> {
+    const pauses = [...TRIED_AGAIN_MS];
+    for (;;) {
+      try {
+        return await this.submit(chain, call, request, job, lowestFee, clock);
+      } catch (error) {
+        const code = error instanceof RelayError ? error.code : undefined;
+        if (code === 'insufficient_relayer_balance' && this.onTheWay.get(job.chainId)! > 0n) {
+          await new Promise<void>((resolve) => this.freed.get(job.chainId)!.push(resolve));
+          continue;
+        }
+        const pause = code === 'unavailable' ? pauses.shift() : undefined;
+        if (pause === undefined) throw error;
+        await new Promise((resolve) => setTimeout(resolve, pause));
+      }
     }
   }
 
@@ -460,39 +553,43 @@ export class Relayer {
     request: AnyRequest,
     job: Job,
     lowestFee: bigint,
+    clock: WaitingClock,
   ): Promise<{ hash: Hex; fee: bigint; cost: bigint }> {
     const { config, backend } = chain;
     const { chainId } = job;
-    // Only the waiting counts. A slow node takes long over a check too, and the wallet may still be there after it.
-    let waitingSince = this.now();
-    let waited = 0;
-    const myTurn = () => {
-      waited += this.now() - waitingSince;
-      if (waited > MAX_QUEUE_WAIT_MS) {
-        throw new RelayError('unavailable', 'too busy to send this transaction in time');
-      }
-    };
     const { checked, gas, gasFees, fee, exposed, balance } = await this.checks
       .get(chainId)!
       .run(async () => {
-        myTurn();
+        clock.stop();
         return this.check(chain, call, request, lowestFee);
       });
     job.exposed = exposed;
-    waitingSince = this.now();
-    return this.exclusive(chainId, async () => {
-      myTurn();
-      const cost = gas * gasFees.maxFeePerGas;
+    clock.start();
+    const cost = gas * gasFees.maxFeePerGas;
+    const { sent } = await this.inTurn(chainId, () => {
+      clock.stop();
       // Others may have gone out since the check.
       if (this.spare(chainId, balance) < cost + config.minBalance) throw this.walletTooLow(config);
-      try {
-        const hash = await backend.send(checked, gas, gasFees);
-        this.reserve(chainId, cost);
-        return { hash, fee, cost };
-      } catch (error) {
-        throw this.asRelayError(error, config, request);
-      }
+      this.reserve(chainId, cost);
+      // Not waited for here, so that the next one can follow right behind.
+      return { sent: this.underWay(chainId, backend.send(checked, gas, gasFees)) };
     });
+    try {
+      return { hash: await sent, fee, cost };
+    } catch (error) {
+      this.reserve(chainId, -cost);
+      throw this.asRelayError(error, config, request);
+    }
+  }
+
+  private underWay<T>(chainId: number, sent: Promise<T>): Promise<T> {
+    const sending = this.sending.get(chainId)!;
+    const over: Promise<unknown> = sent.then(
+      () => sending.delete(over),
+      () => sending.delete(over),
+    );
+    sending.add(over);
+    return sent;
   }
 
   /** What is left of `balance` once everything on its way is paid for. */
@@ -502,6 +599,11 @@ export class Relayer {
 
   private reserve(chainId: number, cost: bigint): void {
     this.onTheWay.set(chainId, this.onTheWay.get(chainId)! + cost);
+    if (cost < 0n)
+      this.freed
+        .get(chainId)!
+        .splice(0)
+        .forEach((go) => go());
   }
 
   /**
@@ -745,6 +847,13 @@ export class Relayer {
 
   /** Runs `task` once everything else this wallet is sending on the chain has gone out, so nonces never clash. */
   exclusive<T>(chainId: number, task: () => Promise<T>): Promise<T> {
+    return this.inTurn(chainId, async () => {
+      await Promise.all(this.sending.get(chainId)!);
+      return task();
+    });
+  }
+
+  private inTurn<T>(chainId: number, task: () => T | Promise<T>): Promise<T> {
     const previous = this.queues.get(chainId) ?? Promise.resolve();
     const next = previous.then(task, task);
     this.queues.set(
@@ -756,14 +865,48 @@ export class Relayer {
 
   private sweep(): void {
     const cutoff = this.now() - JOB_TTL_MS;
-    for (const [id, job] of this.jobs) {
-      if (job.createdAt < cutoff && job.status !== 'pending') this.jobs.delete(id);
+    for (const job of this.jobs.values()) {
+      // They are in the order they came.
+      if (job.createdAt >= cutoff) break;
+      if (job.status !== 'pending') this.forget(job);
     }
   }
 
   private now(): number {
     return this.options.now?.() ?? Date.now();
   }
+}
+
+/** Counts how long a request has waited for others. A slow node takes long over a check too, which does not count. */
+class WaitingClock {
+  private waited = 0;
+  private since: number;
+
+  constructor(
+    private readonly now: () => number,
+    private readonly mostMs: number,
+  ) {
+    this.since = now();
+  }
+
+  start(): void {
+    this.since = this.now();
+  }
+
+  /** Its turn has come; fails when that took too long. */
+  stop(): void {
+    this.waited += this.now() - this.since;
+    if (this.waited > this.mostMs) {
+      throw new RelayError('unavailable', 'too busy to send this transaction in time');
+    }
+  }
+}
+
+/** Whether `task` ends within `ms`. Fails when it fails by then. */
+function within(task: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), ms)));
+  return Promise.race([task.then(() => true), late]).finally(() => clearTimeout(timer));
 }
 
 type AnyRequest = RelayRequest | RunRequest;

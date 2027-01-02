@@ -128,7 +128,7 @@ export function createRelayServer(options: ServerOptions): Server {
         req.resume();
         return sendError(res, new RelayError('paused', 'this relayer is paused; try another'));
       }
-      return relay(req, res);
+      return relay(req, res, searchParams.get('queue') === '1');
     }
     if (isSealed || forward) {
       if (method !== 'POST') return methodNotAllowed(res, 'POST');
@@ -255,7 +255,7 @@ export function createRelayServer(options: ServerOptions): Server {
     ) {
       throw new RelayError('bad_request', `hold must be 0 to ${MAX_HOLD_SECONDS} seconds`);
     }
-    return accept(parseRelay(inner.relay), hold);
+    return accept(parseRelay(inner.relay), { holdSeconds: hold });
   }
 
   function parseRelay(body: unknown): RelayRequest | RunRequest | WaitingRequest {
@@ -267,14 +267,18 @@ export function createRelayServer(options: ServerOptions): Server {
     }
   }
 
-  async function accept(request: RelayRequest | RunRequest | WaitingRequest, holdSeconds = 0) {
+  async function accept(
+    request: RelayRequest | RunRequest | WaitingRequest,
+    { holdSeconds = 0, canWait = false } = {},
+  ) {
     try {
-      const job = await options.relayer.relay(request, holdSeconds * 1000);
+      const job = await options.relayer.relay(request, holdSeconds * 1000, canWait);
       return {
         id: job.id,
         ...(job.txHash ? { txHash: job.txHash } : {}),
         ...(job.status === 'waiting' ? { status: job.status } : {}),
         ...(job.heldUntil && !job.txHash ? { held: true } : {}),
+        ...(job.queued && !job.txHash ? { queued: true } : {}),
       };
     } catch (error) {
       if (error instanceof RelayError) {
@@ -288,7 +292,7 @@ export function createRelayServer(options: ServerOptions): Server {
     }
   }
 
-  async function relay(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  async function relay(req: IncomingMessage, res: ServerResponse, canWait: boolean): Promise<void> {
     const type = req.headers['content-type'] ?? '';
     if (!/^application\/json(\s*;|$)/i.test(type)) {
       req.resume();
@@ -304,7 +308,7 @@ export function createRelayServer(options: ServerOptions): Server {
       );
     }
     try {
-      send(res, 200, await accept(parseRelay(parseJson(body.toString('utf8')))));
+      send(res, 200, await accept(parseRelay(parseJson(body.toString('utf8'))), { canWait }));
     } catch (error) {
       if (!(error instanceof RelayError)) throw error;
       sendError(res, error);
@@ -323,6 +327,7 @@ function statusOf(job: NonNullable<ReturnType<Relayer['job']>>) {
     ...(job.blockNumber !== undefined ? { blockNumber: job.blockNumber.toString() } : {}),
     ...(job.code ? { code: job.code } : {}),
     ...(job.reason ? { reason: job.reason } : {}),
+    ...(job.refusal ? errorBody(job.refusal) : {}),
   };
 }
 

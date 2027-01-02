@@ -546,12 +546,6 @@ describe('POST /v1/relay', () => {
     let now = 1_000_000;
     let unblock: () => void = () => undefined;
     const blocked = new Promise<void>((resolve) => (unblock = resolve));
-    const send = chain.send.bind(chain);
-    let calls = 0;
-    chain.send = async (...sent) => {
-      if (calls++ === 0) await blocked;
-      return send(...sent);
-    };
     const relayer = new Relayer({
       chains: new Map([[CHAIN_ID, { config: chainConfig, backend: chain }]]),
       minDeadlineSeconds: 60,
@@ -559,16 +553,16 @@ describe('POST /v1/relay', () => {
       log: createLogger('error', () => undefined),
       now: () => now,
     });
-    const first = relayer.relay(parseRelayRequest(relayBody()));
-    const second = relayer.relay(parseRelayRequest(relayBody({}, ['51', '52', '53'])));
-    // Let the first one start sending (and block) before the clock moves on.
-    await new Promise((r) => setTimeout(r, 0));
+    // The stake is topped up from the same wallet, and has it to itself.
+    void relayer.exclusive(CHAIN_ID, () => blocked);
+    const dropped = expect(
+      relayer.relay(parseRelayRequest(relayBody({}, ['51', '52', '53']))),
+    ).rejects.toMatchObject({ code: 'unavailable' });
+    await new Promise((r) => setTimeout(r, 5));
     now += 6_000;
     unblock();
-    const [sent, dropped] = await Promise.allSettled([first, second]);
-    expect(sent).toMatchObject({ status: 'fulfilled', value: { status: 'submitted' } });
-    expect(dropped).toMatchObject({ status: 'rejected', reason: { code: 'unavailable' } });
-    expect(chain.sent).toHaveLength(1);
+    await dropped;
+    expect(chain.sent).toHaveLength(0);
   });
 
   describe('with many requests at once', () => {
@@ -594,7 +588,7 @@ describe('POST /v1/relay', () => {
       return { checking, ask, soon };
     };
 
-    it('checks them side by side and sends them one after another', async () => {
+    it('checks and sends them side by side, in one order', async () => {
       const chain = new FakeChain();
       const { checking, ask, soon } = crowd(chain);
       const sending = { now: 0, most: 0 };
@@ -611,20 +605,22 @@ describe('POST /v1/relay', () => {
       checking.held.forEach((go) => go());
       const hashes = (await jobs).map((job) => job.txHash);
       expect(new Set(hashes).size).toBe(4);
-      expect(sending.most).toBe(1);
+      expect(sending.most).toBe(4);
+      expect(hashes).toEqual([...hashes].sort());
     });
 
-    it('does not ask the node about all of them at once', async () => {
+    it('asks the node about a few at first, and about more while it keeps up', async () => {
       const { checking, ask, soon } = crowd(new FakeChain());
       const jobs = Promise.all(Array.from({ length: 20 }, (_, i) => ask(i + 1)));
+      await soon();
+      expect(checking.now).toBe(5);
       let done = false;
       void jobs.then(() => (done = true));
       while (!done) {
-        await soon();
         checking.held.splice(0).forEach((go) => go());
+        await soon();
       }
-      expect(checking.most).toBeGreaterThan(4);
-      expect(checking.most).toBeLessThanOrEqual(8);
+      expect(checking.most).toBe(10);
     });
 
     it('asks for the price of gas and the balance once for all it looks at together', async () => {
@@ -737,6 +733,36 @@ describe('POST /v1/relay', () => {
       await soon();
       checking.held.forEach((go) => go());
       expect((await jobs).map((job) => job.status)).toEqual(['rejected', 'fulfilled', 'fulfilled']);
+    });
+  });
+
+  it('gives a wallet that can wait a place in line, and says later why it was not sent', async () => {
+    const chain = new FakeChain();
+    let answer: () => void = () => undefined;
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    const simulate = chain.simulate.bind(chain);
+    chain.simulate = async (...call) => {
+      await answered;
+      return simulate(...call);
+    };
+    const { base } = await start(chain);
+    const response = await fetch(`${base}/v1/relay?queue=1`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(relayBody()),
+    });
+    const ticket = (await response.json()) as { id: string };
+    expect(response.status).toBe(200);
+    expect(ticket).toEqual({ id: ticket.id, queued: true });
+    const status = async (): Promise<unknown> =>
+      (await fetch(`${base}/v1/status/${ticket.id}`)).json();
+    expect(await status()).toEqual({ id: ticket.id, status: 'pending' });
+    chain.revert = 'NullifierAlreadySpent';
+    answer();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await status()).toMatchObject({
+      ...{ status: 'failed', code: 'dropped' },
+      error: { code: 'simulation_failed', reason: 'NullifierAlreadySpent' },
     });
   });
 

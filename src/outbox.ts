@@ -1,7 +1,15 @@
 import { TransactionNotFoundError, keccak256 } from 'viem';
 import type { Hex, PublicClient, TransactionSerializableEIP1559 } from 'viem';
 import type { PrivateKeyAccount } from 'viem/accounts';
-import { MaybeSentError, isEndpointFailure, isNumberTaken, mayHaveActed, wasRead } from './rpc';
+import { Lanes } from './lanes';
+import {
+  MaybeSentError,
+  isEndpointFailure,
+  isNumberTaken,
+  isTooEarly,
+  mayHaveActed,
+  wasRead,
+} from './rpc';
 
 /** How long a node may take to count a transaction it has just taken in. */
 const COUNTED_WITHIN_MS = 10_000;
@@ -14,6 +22,14 @@ const RECEIPT_COUNTS_MS = 60_000;
 /** When a transaction whose receipt is awaited is handed in again, each pause counted from the one before. */
 const HAND_IN_AGAIN_MS = [2_000, 4_000, 8_000, 16_000, 32_000];
 const HAND_IN_AGAIN_LATER_MS = 60_000;
+/** Transactions on their way to the node together. Nodes keep this many of one wallet whatever else they hold. */
+const AT_ONCE = 16;
+/** Pauses before one that others follow is handed in again, when the node took it for too early or did not read it. */
+const OUT_OF_TURN_MS = [0, 250, 500, 1_000, 2_000];
+/** A number nobody took after its transaction was refused is used up by an empty one after this long. */
+const FILLED_AFTER_MS = 3_000;
+const FILLING_GAS = 100_000n;
+const PASSED_EVERY_MS = 250;
 
 export type Unnumbered = Omit<TransactionSerializableEIP1559, 'nonce'>;
 
@@ -43,24 +59,113 @@ export class Outbox {
   private started = false;
   /** A receipt showed that every number below `below` is used. */
   private used = { below: 0, at: -Infinity };
+  private readonly lanes = new Lanes(AT_ONCE);
+  /** Numbers are taken one after the other. */
+  private turn: Promise<unknown> = Promise.resolve();
+  private readonly onTheirWay = new Map<number, Promise<void>>();
+  /** Numbers whose transaction was refused while later ones were out. */
+  private readonly gaps = new Set<number>();
+  private readonly awaited: { nonce: number; resolve: () => void }[] = [];
 
   constructor(
     private readonly client: PublicClient,
     private readonly account: PrivateKeyAccount,
   ) {}
 
-  /** Returns the hash of `tx` once it is, or may be, on its way. Callers take turns. */
-  async send(tx: Unnumbered): Promise<Hex> {
-    const inARow = Date.now() - this.countedAt < COUNT_AGAIN_MS;
-    const nonce = inARow ? this.next : await this.nextNumber();
-    try {
-      return await this.sendAs(nonce, tx);
-    } catch (error) {
-      // The wallet can have sent something from elsewhere. Any other failure would only be repeated.
-      if (!inARow || !isNumberTaken(error)) throw error;
-      const free = await this.nextNumber();
-      if (free === nonce) throw error;
-      return this.sendAs(free, tx);
+  /** Returns the hash of `tx` once it is, or may be, on its way. Numbers are given in the order of the calls. */
+  send(tx: Unnumbered): Promise<Hex> {
+    return this.lanes.run(async () => {
+      const { nonce, inARow, over } = await this.take();
+      try {
+        return await this.sendAs(nonce, tx);
+      } catch (error) {
+        this.countedAt = -Infinity;
+        // The wallet can have sent something from elsewhere. Any other failure would only be repeated.
+        if (!inARow || !isNumberTaken(error)) {
+          if (this.next > nonce + 1 && !isNumberTaken(error)) this.fillLater(nonce, tx);
+          throw error;
+        }
+        over();
+        const free = await this.take();
+        try {
+          if (free.nonce === nonce) throw error;
+          return await this.sendAs(free.nonce, tx);
+        } finally {
+          free.over();
+        }
+      } finally {
+        over();
+      }
+    });
+  }
+
+  /** The number for the next transaction, which holds back a new count until `over` is called. */
+  private take(): Promise<{ nonce: number; inARow: boolean; over: () => void }> {
+    const taken = this.turn.then(async () => {
+      const isGap = this.gaps.size > 0;
+      const inARow = isGap || (this.started && Date.now() - this.countedAt < COUNT_AGAIN_MS);
+      if (!inARow) {
+        // A count says nothing while some are still on their way to the node.
+        await Promise.all(this.onTheirWay.values());
+        await this.nextNumber();
+      }
+      const nonce = isGap ? Math.min(...this.gaps) : this.next;
+      this.gaps.delete(nonce);
+      this.next = Math.max(this.next, nonce + 1, this.afterAll());
+      let over!: () => void;
+      const done = new Promise<void>((resolve) => (over = resolve));
+      this.onTheirWay.set(nonce, done);
+      void done.then(() => this.onTheirWay.delete(nonce));
+      return { nonce, inARow, over };
+    });
+    this.turn = taken.catch(() => undefined);
+    return taken;
+  }
+
+  /** The ones after a number that was never used are not mined, so without a next one an empty transaction takes it. */
+  private fillLater(nonce: number, { chainId, type, ...tx }: Unnumbered): void {
+    this.gaps.add(nonce);
+    const { maxFeePerGas, maxPriorityFeePerGas } = tx;
+    const filler: Unnumbered = {
+      ...{ type, chainId, maxFeePerGas, maxPriorityFeePerGas },
+      ...{ to: this.account.address, value: 0n, gas: FILLING_GAS },
+    };
+    setTimeout(() => {
+      if (!this.gaps.has(nonce)) return;
+      void this.send(filler).then(
+        async (hash) => {
+          const { stop } = this.follow(hash);
+          await this.passed(hash);
+          stop(true);
+        },
+        () => undefined,
+      );
+    }, FILLED_AFTER_MS);
+  }
+
+  /**
+   * Settles once the node counts the number of `hash` as used: until then there is no receipt to ask for. However many
+   * wait, the node is asked one question for all of them.
+   */
+  passed(hash: Hex): Promise<void> {
+    const one = [...this.sent.values()].find((s) => s.hash === hash);
+    if (!one) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.awaited.push({ nonce: one.nonce, resolve });
+      if (this.awaited.length === 1) void this.countUsed();
+    });
+  }
+
+  private async countUsed(): Promise<void> {
+    while (this.awaited.length > 0) {
+      const used = await this.client
+        .getTransactionCount({ address: this.account.address, blockTag: 'latest' })
+        .catch(() => 0);
+      const ready = this.awaited.filter(({ nonce }) => nonce < used);
+      const left = this.awaited.filter(({ nonce }) => nonce >= used);
+      this.awaited.splice(0, this.awaited.length, ...left);
+      ready.forEach(({ resolve }) => resolve());
+      if (left.length > 0) await new Promise((resolve) => setTimeout(resolve, PASSED_EVERY_MS));
     }
   }
 
@@ -99,21 +204,36 @@ export class Outbox {
   private async sendAs(nonce: number, tx: Unnumbered): Promise<Hex> {
     const signed = await this.account.signTransaction({ ...tx, nonce });
     const hash = keccak256(signed);
-    let sure = true;
-    try {
-      await this.client.sendRawTransaction({ serializedTransaction: signed });
-    } catch (error) {
-      const arrived = await this.hasArrived(error, hash, nonce);
-      if (arrived === false) throw error;
-      sure = arrived === true;
-    }
+    const sure = await this.deliver(signed, hash, nonce);
     const now = Date.now();
     this.sent.get(nonce)?.onGivenUp?.();
     this.sent.set(nonce, { nonce, hash, signed, first: now, at: now, sure });
-    this.next = this.afterAll();
     if (!sure || !this.started) this.countedAt = -Infinity;
     this.started = true;
     return hash;
+  }
+
+  /** Whether the node is sure to have it. Fails when it is sure not to. */
+  private async deliver(signed: Hex, hash: Hex, nonce: number): Promise<boolean> {
+    for (let turn = 0; ; turn++) {
+      try {
+        await this.client.sendRawTransaction({ serializedTransaction: signed });
+        return true;
+      } catch (error) {
+        const pause = OUT_OF_TURN_MS[turn];
+        const isUnread = isEndpointFailure(error) && !mayHaveActed(error) && !wasRead(error);
+        // Side by side they can overtake each other, and what follows a missing number is stuck.
+        if (pause !== undefined && (isTooEarly(error) || (isUnread && this.next > nonce + 1))) {
+          const before = [...this.onTheirWay].filter(([other]) => other < nonce);
+          await Promise.all(before.map(([, over]) => over));
+          await new Promise((resolve) => setTimeout(resolve, pause));
+          continue;
+        }
+        const arrived = await this.hasArrived(error, hash, nonce);
+        if (arrived === false) throw error;
+        return arrived === true;
+      }
+    }
   }
 
   /** Whether a transaction got through although handing it in failed; undefined when nobody can say. */

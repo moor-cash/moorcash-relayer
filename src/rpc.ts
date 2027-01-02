@@ -25,6 +25,8 @@ const GAVE_UP = /timed? ?-?out|deadline exceeded/i;
 /** What nodes say of a transaction they already have, and of one whose number is taken. */
 const HAS_IT = /already ?known|\bknown transaction|already imported/i;
 const NUMBER_TAKEN = /nonce (is )?too low|old ?nonce|underpriced|could not replace/i;
+/** One whose number comes after a number the node has not seen yet. */
+const TOO_EARLY = /nonce (is )?too high|nonce gap/i;
 /** Failures to get as far as the endpoint. */
 const NOT_REACHED = new Set([
   'ECONNREFUSED',
@@ -61,6 +63,8 @@ export class MaybeSentError extends BaseError {
 /** One chain's RPC endpoints, asked in order until one answers. The agent moves a sick one to the back. */
 export class RpcPool {
   private order: readonly number[];
+  /** Questions an endpoint turned away because it had too many. */
+  turnedAway = 0;
 
   constructor(private readonly urls: readonly string[]) {
     this.order = urls.map((_, i) => i);
@@ -110,6 +114,7 @@ export class RpcPool {
             throw error;
           }
           // A lone one gets another chance whatever ails it; of several, those that only had too many questions.
+          if (isOverLimit(error)) this.turnedAway++;
           if (requests.length === 1 || isOverLimit(error)) again.push(i);
           if (weight(error) >= weight(failure)) failure = error;
         }
@@ -154,6 +159,9 @@ const isReached = (failure: BaseError): boolean =>
 
 /** Whether a node refused a transaction because another one has its number. */
 export const isNumberTaken = (error: unknown): boolean => says(NUMBER_TAKEN, error);
+
+/** Whether a node refused a transaction because the ones before it had not arrived. */
+export const isTooEarly = (error: unknown): boolean => says(TOO_EARLY, error);
 
 const saysItHasIt = (error: unknown): boolean => says(HAS_IT, error);
 

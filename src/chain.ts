@@ -93,11 +93,17 @@ export interface ChainBackend {
   /** The share of a fee whose worth in stake `router` burns, in basis points. */
   burnShare(router: Address): Promise<number>;
   send(call: Call, gas: bigint, fees: GasFees): Promise<Hex>;
+  /** How many questions the node has turned away so far because it had too many. */
+  turnedAway?(): number;
   waitForReceipt(hash: Hex, confirmations: number): Promise<Receipt>;
 }
 
 const RECEIPT_TIMEOUT_MS = 15 * 60_000;
 const RECEIPT_RETRY_MS = 1_000;
+/** A receipt is asked for after this long even if the node does not count its transaction. */
+const COUNTED_BY_MS = 20_000;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * How far the base fee may rise before a transaction is mined. One that offers less than the block asks waits, and holds
@@ -222,7 +228,8 @@ export function viemBackend(
     burnShare(router) {
       return client.readContract({ address: router, abi: moorRelayAbi, functionName: 'burnBps' });
     },
-    /** Callers take turns: nothing else may be sent from this wallet in the meantime. */
+    turnedAway: () => rpc.turnedAway,
+    /** Calls may overlap, and go out in their order. Nothing else may be sent from this wallet in the meantime. */
     send(call, gas, { maxFeePerGas, maxPriorityFeePerGas }) {
       return outbox.send({
         type: 'eip1559',
@@ -250,9 +257,11 @@ export function viemBackend(
         }
       };
       const { stop, givenUp } = outbox.follow(hash);
+      // A node that counts wrongly must not keep a receipt from being seen.
+      const isDue = Promise.race([outbox.passed(hash), sleep(COUNTED_BY_MS)]);
       let mined = false;
       try {
-        const receipt = await Promise.race([receiptOf(), givenUp]);
+        const receipt = await Promise.race([isDue.then(receiptOf), givenUp]);
         if (receipt.transactionHash !== hash) throw new Error('replaced by another transaction');
         mined = true;
         const { status, blockNumber, gasUsed, effectiveGasPrice } = receipt;
