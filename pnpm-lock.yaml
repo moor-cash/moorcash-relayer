@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@moor/contracts':
-        specifier: github:moor-cash/moorcash-interface#e366c161814978fab9f708cdb866249f7945851f&path:packages/contracts
-        version: https://codeload.github.com/moor-cash/moorcash-interface/tar.gz/e366c161814978fab9f708cdb866249f7945851f#path:packages/contracts
+        specifier: github:moor-cash/moorcash-interface#46d9dc85510b9fee54e8f5d8bc1ffb11e7866c66&path:packages/contracts
+        version: https://codeload.github.com/moor-cash/moorcash-interface/tar.gz/46d9dc85510b9fee54e8f5d8bc1ffb11e7866c66#path:packages/contracts
       '@moor/shielded':
         specifier: link:../moor-interface/packages/shielded
         version: link:../moor-interface/packages/shielded
@@ -309,8 +309,8 @@ packages:
   '@keyv/serialize@1.1.1':
     resolution: {integrity: sha512-dXn3FZhPv0US+7dtJsIi2R+c7qWYiReoEh5zUntWCf4oSpMNib8FDhSoed6m3QyZdx5hK7iLFkYk3rNxwt8vTA==}
 
-  '@moor/contracts@https://codeload.github.com/moor-cash/moorcash-interface/tar.gz/e366c161814978fab9f708cdb866249f7945851f#path:packages/contracts':
-    resolution: {gitHosted: true, integrity: sha512-bOyylVAcljeUwEDKgoNpEmBZgWae2wvENa3gpfyo2DQ5HQVwYCjv9jazt2r0oBIr1BlaasYe1mG0QuT1Uvy1xA==, path: packages/contracts, tarball: https://codeload.github.com/moor-cash/moorcash-interface/tar.gz/e366c161814978fab9f708cdb866249f7945851f}
+  '@moor/contracts@https://codeload.github.com/moor-cash/moorcash-interface/tar.gz/46d9dc85510b9fee54e8f5d8bc1ffb11e7866c66#path:packages/contracts':
+    resolution: {gitHosted: true, integrity: sha512-E5fYqI4B1KVaCaR5FoQb3P1rVrs4YmM1jo2mmsURcvWMkfVwrAqE0TGW0B3RzU70ZPcTZzNOadOy0Q9U6wsyaQ==, path: packages/contracts, tarball: https://codeload.github.com/moor-cash/moorcash-interface/tar.gz/46d9dc85510b9fee54e8f5d8bc1ffb11e7866c66}
     version: 0.0.0
 
   '@noble/ciphers@1.3.0':
@@ -1298,7 +1298,7 @@ snapshots:
 
   '@keyv/serialize@1.1.1': {}
 
-  '@moor/contracts@https://codeload.github.com/moor-cash/moorcash-interface/tar.gz/e366c161814978fab9f708cdb866249f7945851f#path:packages/contracts': {}
+  '@moor/contracts@https://codeload.github.com/moor-cash/moorcash-interface/tar.gz/46d9dc85510b9fee54e8f5d8bc1ffb11e7866c66#path:packages/contracts': {}
 
   '@noble/ciphers@1.3.0': {}
 

@@ -22,7 +22,7 @@
     "format:check": "prettier --check ."
   },
   "dependencies": {
-    "@moor/contracts": "github:moor-cash/moorcash-interface#e366c161814978fab9f708cdb866249f7945851f&path:packages/contracts",
+    "@moor/contracts": "github:moor-cash/moorcash-interface#46d9dc85510b9fee54e8f5d8bc1ffb11e7866c66&path:packages/contracts",
     "@moor/shielded": "link:../moor-interface/packages/shielded",
     "@noble/curves": "1.9.1",
     "@noble/hashes": "1.8.0",
