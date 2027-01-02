@@ -93,8 +93,10 @@ export function createSolanaServer(options: SolanaServerOptions): Server {
     }
     if (req.method !== 'POST') throw new RelayError('method_not_allowed', 'use GET or POST');
     if (paused()) throw new RelayError('paused', 'this relayer is paused; try another');
-    if (path === `${PREFIX}/relay`)
-      return shown(await relayer.relay(relayRequest(await json(req)), client));
+    if (path === `${PREFIX}/relay`) {
+      const canWait = query.get('queue') === '1';
+      return shown(await relayer.relay(relayRequest(await json(req)), client, canWait));
+    }
     if (path === `${PREFIX}/sponsor`) {
       const body = await json(req);
       if (body.nonce === undefined && body.waitsFor === undefined)

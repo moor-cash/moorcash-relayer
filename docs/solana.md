@@ -118,6 +118,19 @@ The same request has one job for an hour, however often it is posted, also while
 the answer can post the same body again without a risk. A payment that failed for good can be posted again too, and is
 sent anew.
 
+### When many come at once
+
+Every payment writes to the same accounts of the pool, so the network takes about 13 of them a second. The relayer has up to
+64 on their way at a time, fewer while its node turns questions away, and the others wait their turn in the order they came.
+
+Ask for `POST /v1/solana/relay?queue=1` to wait for as long as that takes. A payment without a turn after 3 s is answered
+with the `status` `waiting`. Ask for its job every few seconds: it becomes `sending` when its turn comes, and `failed` with
+`deadline_too_soon` when its deadline comes first, in which case nothing was sent. A payment that no node takes is tried
+again by itself. After a restart the job is gone (`not_found`), and the same body can be posted again.
+
+Without `queue=1` the answer after 3 s says `sending`, without a `signature` until it is sent. After a minute in line such a
+payment is given up on and its job is `failed` with `unavailable`. With 7,000 in line the next one gets `unavailable` at once.
+
 Until its deadline, this relayer can still send a payment it was given. A wallet that wants to be sure that it is over
 waits for the deadline, or spends one of its notes in another payment.
 
@@ -210,7 +223,7 @@ about 0.0015 SOL. With all of them in use, a swap that has waited longer than ha
 
 | `status`  | Meaning                                                                                                  | More fields                 |
 | --------- | -------------------------------------------------------------------------------------------------------- | --------------------------- |
-| `waiting` | Kept until its money is there                                                                            |                             |
+| `waiting` | Kept until its money is there, or in line. Ask again in a few seconds                                    |                             |
 | `sending` | On its way. Ask again in a second                                                                        | `signature`                 |
 | `landed`  | On chain                                                                                                 | `signature`, `slot`         |
 | `failed`  | Not on chain, and this relayer sends it no more                                                          | `error`, mostly `signature` |
@@ -231,7 +244,7 @@ A job that hands money to a bridge also has `"departs": true`.
 }
 ```
 
-`signature` is there from the start of `sending`, so a wallet can follow the transaction itself. `error.reason` is the
+`signature` is there as soon as it is sent, so a wallet can follow the transaction itself. `error.reason` is the
 one of the table below. While a job is `unknown` its `error` is `{"code": "unavailable", "message": "..."}`: never treat
 that as a refusal, and look for the notes on chain. Jobs are kept for an hour and forgotten when the relayer is started
 again; posting the payment again finds it then.
